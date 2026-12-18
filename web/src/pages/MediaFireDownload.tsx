@@ -2,6 +2,12 @@ import { useEffect, useState } from "react";
 import { Download, FolderSearch } from "lucide-react";
 import { api, humanBytes, PasswordRow } from "../api";
 import { Field } from "../components/Modal";
+import {
+  ExternalProxyEntry,
+  parseProxiesFromSettings,
+  ProxyMode,
+  ProxyModeField,
+} from "../components/ProxyModeField";
 import { notify } from "../components/toast-provider";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
@@ -40,6 +46,9 @@ export default function MediaFireDownload({
   const [remotePath, setRemotePath] = useState("");
   const [keepLocal, setKeepLocal] = useState(false);
   const [extract, setExtract] = useState(false);
+  const [proxies, setProxies] = useState<ExternalProxyEntry[]>([]);
+  const [proxyMode, setProxyMode] = useState<ProxyMode>("direct");
+  const [proxyID, setProxyID] = useState("");
   const [pwMode, setPwMode] = useState<"none" | "vault">("none");
   const [pwIDs, setPwIDs] = useState<number[]>([]);
   const [passwords, setPasswords] = useState<PasswordRow[]>([]);
@@ -53,15 +62,29 @@ export default function MediaFireDownload({
       .then((d) => setRemotes(d.remotes ?? []))
       .catch(() => setRemotes([]));
     api
-      .get<{ upload?: { default_remote?: string } }>("/api/settings")
+      .get<{
+        upload?: { default_remote?: string };
+        external?: {
+          proxies?: ExternalProxyEntry[];
+          proxy?: string;
+          mediafire_proxy?: string;
+        };
+      }>("/api/settings")
       .then((s) => {
         const hasDef = !!s.upload?.default_remote;
         setHasDefaultTarget(hasDef);
         if (!hasDef) setUploadChoice("none");
+        const list = parseProxiesFromSettings(s);
+        setProxies(list);
+        if (list.length > 0) {
+          setProxyID(list[0].id);
+          setProxyMode("resolve_only");
+        }
       })
       .catch(() => {
         setHasDefaultTarget(false);
         setUploadChoice("none");
+        setProxies([]);
       });
     api
       .get<{ items: PasswordRow[] }>("/api/passwords")
@@ -81,6 +104,8 @@ export default function MediaFireDownload({
     try {
       const res = await api.post<MediaFireResolveResult>("/api/mediafire/resolve", {
         url: raw,
+        proxy_mode: proxyMode,
+        proxy_id: proxyMode === "direct" ? "" : proxyID,
       });
       const items = res.items ?? [];
       setResolved({ ...res, items });
@@ -143,6 +168,8 @@ export default function MediaFireDownload({
       urls: payloadURLs,
       keep_local: keepLocal,
       extract,
+      proxy_mode: proxyMode,
+      proxy_id: proxyMode === "direct" ? "" : proxyID,
     };
 
     if (uploadChoice === "none") {
@@ -188,7 +215,7 @@ export default function MediaFireDownload({
         支援 MediaFire 單檔（<code className="rounded bg-panel2 px-1">/file/...</code>）、資料夾（
         <code className="rounded bg-panel2 px-1">/folder/...</code>）以及瀏覽器取得的{" "}
         <code className="rounded bg-panel2 px-1">download*.mediafire.com</code>{" "}
-        直鏈；若伺服器 IP 觸發 Cloudflare 驗證，可於「設定 → MediaFire」配置代理（支援僅解析走代理、拿到直鏈後轉本機直連省流量）。
+        直鏈；若伺服器 IP 觸發 Cloudflare 驗證，請先於「設定 → 外部下載代理」填入出口代理，再於下方選擇本次代理模式。
       </p>
 
       <Field
@@ -206,6 +233,14 @@ export default function MediaFireDownload({
           placeholder={"https://www.mediafire.com/file/xxxxxxxxxxxxxxx/archive.7z/file\nhttps://www.mediafire.com/folder/xxxxxxxxxxxxx/my_folder"}
         />
       </Field>
+
+      <ProxyModeField
+        value={proxyMode}
+        onChange={setProxyMode}
+        proxies={proxies}
+        proxyID={proxyID}
+        onProxyIDChange={setProxyID}
+      />
 
       <div className="flex flex-wrap items-center gap-2">
         <Button

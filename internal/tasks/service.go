@@ -52,6 +52,23 @@ const (
 	TypeMediaFire  TaskType = "mediafire"
 )
 
+// ProxyMode 定義非 Telegram 外部下載任務的代理使用策略。
+const (
+	ProxyModeDirect      = "direct"       // 本次直連（不走代理）
+	ProxyModeResolveOnly = "resolve_only" // 僅解析分享頁／API 走代理，實際下載轉本機直連
+	ProxyModeAll         = "all"          // 解析與下載全程走代理
+)
+
+// ValidProxyMode 校驗任務代理模式是否合法（空值視為 direct）。
+func ValidProxyMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", ProxyModeDirect, ProxyModeResolveOnly, ProxyModeAll:
+		return true
+	default:
+		return false
+	}
+}
+
 // Config 為任務參數（序列化於 tasks.config JSON 欄位）。
 type Config struct {
 	TargetRemote string `json:"target_remote,omitempty"` // 空 = 僅下載不上傳（M5 起使用）
@@ -89,7 +106,11 @@ type Config struct {
 	SourceRemote   string `json:"source_remote,omitempty"`
 	TransferFilter string `json:"transfer_filter,omitempty"`
 
-	// 外部下載源參數（yt-dlp / HTTP 直鏈）
+	// 外部下載源參數（yt-dlp / HTTP 直鏈 / MediaFire / Telegraph / Aria2）
+	// ProxyMode 控制本次任務是否使用外部下載代理：direct（預設直連）| resolve_only（僅解析走代理）| all（全程走代理）
+	// ProxyID 指定使用哪一個已配置的外部代理（留空時於非直連模式下回退第一個代理）
+	ProxyMode    string            `json:"proxy_mode,omitempty"`
+	ProxyID      string            `json:"proxy_id,omitempty"`
 	YtdlpFormat  string            `json:"ytdlp_format,omitempty"`
 	ExtractAudio bool              `json:"extract_audio,omitempty"`
 	AudioFormat  string            `json:"audio_format,omitempty"`

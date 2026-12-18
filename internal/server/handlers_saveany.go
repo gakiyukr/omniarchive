@@ -163,11 +163,17 @@ func (s *Server) handleRcloneTransferCreate(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		URL  string   `json:"url"`
-		URLs []string `json:"urls"`
+		URL       string   `json:"url"`
+		URLs      []string `json:"urls"`
+		ProxyMode string   `json:"proxy_mode"`
+		ProxyID   string   `json:"proxy_id"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if !tasks.ValidProxyMode(req.ProxyMode) {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的代理模式（支援 direct / resolve_only / all）")
 		return
 	}
 	var rawList []string
@@ -187,10 +193,15 @@ func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "INVALID", "請輸入至少一個 MediaFire 連結")
 		return
 	}
+	extProxy, err := s.resolveProxyForMode(r.Context(), req.ProxyMode, req.ProxyID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
 	rctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	res, err := external.ResolveMediaFireMany(rctx, rawList, external.MediaFireOptions{
-		ProxyURL: s.settingString(r.Context(), "mediafire.proxy"),
+		ProxyURL: extProxy,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "MEDIAFIRE_RESOLVE_FAILED", err.Error())
@@ -214,6 +225,8 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 		SaveMetadata     bool                 `json:"save_metadata"`
 		ConflictPolicy   string               `json:"conflict_policy"`
 		FilenameTemplate string               `json:"filename_template"`
+		ProxyMode        string               `json:"proxy_mode"`
+		ProxyID          string               `json:"proxy_id"`
 		YtdlpFormat      string               `json:"ytdlp_format"`
 		ExtractAudio     bool                 `json:"extract_audio"`
 		AudioFormat      string               `json:"audio_format"`
@@ -222,6 +235,15 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if !tasks.ValidProxyMode(req.ProxyMode) {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的代理模式（支援 direct / resolve_only / all）")
+		return
+	}
+	extProxy, err := s.resolveProxyForMode(r.Context(), req.ProxyMode, req.ProxyID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
 	if req.Type == string(tasks.TypeYtdlp) {
@@ -246,7 +268,7 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 			if kind == "folder" || kind == "auto" || len(keys) > 1 {
 				rctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 				res, err := external.ResolveMediaFire(rctx, u, external.MediaFireOptions{
-					ProxyURL: s.settingString(r.Context(), "mediafire.proxy"),
+					ProxyURL: extProxy,
 				})
 				cancel()
 				if err != nil {
@@ -292,6 +314,8 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 			SaveMetadata:     req.SaveMetadata,
 			ConflictPolicy:   req.ConflictPolicy,
 			FilenameTemplate: req.FilenameTemplate,
+			ProxyMode:        strings.TrimSpace(req.ProxyMode),
+			ProxyID:          strings.TrimSpace(req.ProxyID),
 			YtdlpFormat:      req.YtdlpFormat,
 			ExtractAudio:     req.ExtractAudio,
 			AudioFormat:      req.AudioFormat,
@@ -397,19 +421,34 @@ func (s *Server) handleParsersDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleParsersResolve(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		URL    string `json:"url"`
-		Script string `json:"script"` // 可選：未保存腳本即時試跑
+		URL       string `json:"url"`
+		Script    string `json:"script"` // 可選：未保存腳本即時試跑
+		ProxyMode string `json:"proxy_mode"`
+		ProxyID   string `json:"proxy_id"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if !tasks.ValidProxyMode(req.ProxyMode) {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的代理模式（支援 direct / resolve_only / all）")
 		return
 	}
 	if strings.TrimSpace(req.URL) == "" {
 		writeError(w, http.StatusBadRequest, "INVALID", "請輸入欲解析的 URL")
 		return
 	}
+	pctx := r.Context()
+	if strings.TrimSpace(req.ProxyMode) != "" {
+		extProxy, err := s.resolveProxyForMode(r.Context(), req.ProxyMode, req.ProxyID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+			return
+		}
+		pctx = plugins.WithProxyOverride(pctx, extProxy)
+	}
 	if strings.TrimSpace(req.Script) != "" {
-		res, handled, err := s.parsers.Engine().Execute(r.Context(), req.Script, req.URL)
+		res, handled, err := s.parsers.Engine().Execute(pctx, req.Script, req.URL)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "PARSE_FAILED", err.Error())
 			return
@@ -421,7 +460,7 @@ func (s *Server) handleParsersResolve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, res)
 		return
 	}
-	res, err := s.parsers.ResolveURL(r.Context(), req.URL)
+	res, err := s.parsers.ResolveURL(pctx, req.URL)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "PARSE_FAILED", err.Error())
 		return

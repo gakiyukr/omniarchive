@@ -1,10 +1,13 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
 	"github.com/gakiyukr/tg-archive/internal/telegraph"
 )
@@ -18,22 +21,38 @@ import (
 // telegraphPreviewLimit 限制解析回應中的圖片預覽筆數（頁面可能有上百張）。
 const telegraphPreviewLimit = 60
 
-// telegraphClient 建立 Telegraph 客戶端（測試可覆蓋 API 前綴）。
-func (s *Server) telegraphClient() *telegraph.Client {
+// telegraphClient 建立 Telegraph 客戶端（測試可覆蓋 API 前綴；依本次代理模式與指定代理決定是否走外部下載代理）。
+func (s *Server) telegraphClient(ctx context.Context, proxyMode, proxyID string) (*telegraph.Client, error) {
 	c := telegraph.NewClient()
 	if s.telegraphAPIBase != "" {
 		c.APIBase = s.telegraphAPIBase
+		return c, nil
 	}
-	return c
+	proxyURL, err := s.resolveProxyForMode(ctx, proxyMode, proxyID)
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL != "" {
+		if hc, err := external.NewSafeHTTPClientWithProxy(30*time.Second, false, proxyURL, false, true); err == nil {
+			c.HTTP = hc
+		}
+	}
+	return c, nil
 }
 
 // handleTelegraphResolve 解析頁面但不建立任務：回傳標題、圖片數量與建議資料夾名。
 func (s *Server) handleTelegraphResolve(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		URL string `json:"url"`
+		URL       string `json:"url"`
+		ProxyMode string `json:"proxy_mode"`
+		ProxyID   string `json:"proxy_id"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if !tasks.ValidProxyMode(req.ProxyMode) {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的代理模式（支援 direct / resolve_only / all）")
 		return
 	}
 
@@ -42,7 +61,12 @@ func (s *Server) handleTelegraphResolve(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	page, err := s.telegraphClient().GetPage(r.Context(), pagePath)
+	tc, err := s.telegraphClient(r.Context(), req.ProxyMode, req.ProxyID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	page, err := tc.GetPage(r.Context(), pagePath)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "FETCH_FAILED", err.Error())
 		return
@@ -73,10 +97,16 @@ func (s *Server) handleTelegraphCreate(w http.ResponseWriter, r *http.Request) {
 			TargetRemote string `json:"target_remote"`
 			AutoUpload   *bool  `json:"auto_upload"`
 			KeepLocal    *bool  `json:"keep_local"`
+			ProxyMode    string `json:"proxy_mode"`
+			ProxyID      string `json:"proxy_id"`
 		} `json:"config"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if !tasks.ValidProxyMode(req.Config.ProxyMode) {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的代理模式（支援 direct / resolve_only / all）")
 		return
 	}
 
@@ -85,7 +115,12 @@ func (s *Server) handleTelegraphCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	page, err := s.telegraphClient().GetPage(r.Context(), pagePath)
+	tc, err := s.telegraphClient(r.Context(), req.Config.ProxyMode, req.Config.ProxyID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	page, err := tc.GetPage(r.Context(), pagePath)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "FETCH_FAILED", err.Error())
 		return
@@ -123,6 +158,8 @@ func (s *Server) handleTelegraphCreate(w http.ResponseWriter, r *http.Request) {
 			AutoUpload:   autoUpload,
 			KeepLocal:    keepLocal,
 			DestName:     destName,
+			ProxyMode:    strings.TrimSpace(req.Config.ProxyMode),
+			ProxyID:      strings.TrimSpace(req.Config.ProxyID),
 		},
 	})
 	if errors.Is(err, tasks.ErrDuplicate) {

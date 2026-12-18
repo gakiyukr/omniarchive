@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -238,9 +239,14 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 	var finalPath string
 	var fileName string
 
+	resolveProxy, downloadProxy := w.resolveTaskProxy(ctx, t.Config)
+
 	switch t.Type {
 	case TypeYtdlp:
 		proxies := w.readSettingLines(ctx, "ytdlp.proxies")
+		if len(proxies) == 0 && downloadProxy != "" {
+			proxies = []string{downloadProxy}
+		}
 		bin := w.readSettingString(ctx, "ytdlp.path")
 		produced, err := external.RunYtdlp(ctx, external.YtdlpRequest{
 			BinaryPath:   bin,
@@ -264,6 +270,7 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 			URL:      item.SourceURL,
 			PartPath: partPath,
 			Headers:  t.Config.Headers,
+			ProxyURL: downloadProxy,
 			OnProgress: func(done, total int64) {
 				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
 			},
@@ -290,8 +297,9 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 	case TypeAria2:
 		secret := w.readAria2Secret(ctx)
 		client := &external.Aria2Client{
-			RPCURL: w.readSettingString(ctx, "aria2.rpc_url"),
-			Secret: secret,
+			RPCURL:   w.readSettingString(ctx, "aria2.rpc_url"),
+			Secret:   secret,
+			ProxyURL: downloadProxy,
 		}
 		files, err := client.AddAndWait(ctx, item.SourceURL, destDir, func(done, total int64) {
 			_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
@@ -319,13 +327,11 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 			}
 		}
 		partPath := filepath.Join(w.partDir(t.ID), fmt.Sprintf("mf-%d.part", item.ID))
-		mfProxy := strings.TrimSpace(w.readSettingString(ctx, "mediafire.proxy"))
-		mfProxyDownload := strings.EqualFold(strings.TrimSpace(w.readSettingString(ctx, "mediafire.proxy_download")), "true")
 		res, err := external.DownloadMediaFire(ctx, external.MediaFireDownloadRequest{
 			PageURL:       item.SourceURL,
 			PartPath:      partPath,
-			ProxyURL:      mfProxy,
-			ProxyDownload: mfProxyDownload,
+			ProxyURL:      resolveProxy,
+			ProxyDownload: downloadProxy != "",
 			OnProgress: func(done, total int64) {
 				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
 			},
@@ -583,7 +589,7 @@ func (w *Worker) effectiveConflictPolicy(ctx context.Context, cfg Config) string
 	return strings.TrimSpace(w.readSettingString(ctx, "archive.conflict_policy"))
 }
 
-func (w *Worker) readSettingString(ctx context.Context, key string) string {
+func (w *Worker) readSettingRaw(ctx context.Context, key string) string {
 	if w.svc == nil || w.svc.db == nil {
 		return ""
 	}
@@ -591,11 +597,62 @@ func (w *Worker) readSettingString(ctx context.Context, key string) string {
 	if err := w.svc.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", key).Scan(&raw); err != nil {
 		return ""
 	}
+	return strings.TrimSpace(raw)
+}
+
+func (w *Worker) readSettingString(ctx context.Context, key string) string {
+	raw := w.readSettingRaw(ctx, key)
+	if raw == "" {
+		return ""
+	}
 	var s string
 	if json.Unmarshal([]byte(raw), &s) == nil {
 		return s
 	}
 	return strings.Trim(raw, `"`)
+}
+
+func (w *Worker) externalProxyEntries(ctx context.Context) []external.ProxyEntry {
+	rawList := w.readSettingRaw(ctx, "external.proxies")
+	legacy := strings.TrimSpace(w.readSettingString(ctx, "external.proxy"))
+	if legacy == "" {
+		legacy = strings.TrimSpace(w.readSettingString(ctx, "mediafire.proxy"))
+	}
+	return external.ParseProxyListJSON(rawList, legacy)
+}
+
+// resolveTaskProxy 依任務級 ProxyMode（direct / resolve_only / all）與 ProxyID 決定解析階段與下載階段各自使用的外部代理。
+func (w *Worker) resolveTaskProxy(ctx context.Context, cfg Config) (resolveProxy, downloadProxy string) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.ProxyMode))
+	if mode != ProxyModeResolveOnly && mode != ProxyModeAll {
+		return "", ""
+	}
+	entries := w.externalProxyEntries(ctx)
+	entry, ok := external.ResolveProxyEntry(entries, cfg.ProxyID)
+	if !ok || strings.TrimSpace(entry.URL) == "" {
+		if strings.TrimSpace(cfg.ProxyID) != "" && w.log != nil {
+			w.log.Warn("任務指定的外部代理不存在或已刪除，將以直連繼續", "proxy_id", cfg.ProxyID)
+		}
+		return "", ""
+	}
+	if mode == ProxyModeAll {
+		return entry.URL, entry.URL
+	}
+	return entry.URL, ""
+}
+
+// telegraphHTTPClient 依任務級 ProxyMode 決定下載 Telegraph 圖片時走外部代理或預設直連 w.httpc。
+func (w *Worker) telegraphHTTPClient(ctx context.Context, cfg Config) *http.Client {
+	_, downloadProxy := w.resolveTaskProxy(ctx, cfg)
+	if downloadProxy == "" {
+		return w.httpc
+	}
+	c, err := external.NewSafeHTTPClientWithProxy(3*time.Minute, len(w.allowedImageHosts) > 0, downloadProxy, false, false)
+	if err != nil {
+		return w.httpc
+	}
+	c.CheckRedirect = w.httpc.CheckRedirect
+	return c
 }
 
 func (w *Worker) readAria2Secret(ctx context.Context) string {

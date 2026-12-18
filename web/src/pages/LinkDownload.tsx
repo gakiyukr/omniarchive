@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, humanBytes, PasswordRow } from "../api";
 import { Field, inputClass, primaryBtn } from "../components/Modal";
+import {
+  ExternalProxyEntry,
+  parseProxiesFromSettings,
+  ProxyMode,
+  ProxyModeField,
+} from "../components/ProxyModeField";
 import { Checkbox } from "../components/ui/checkbox";
 import { CustomSelect } from "../components/ui/select";
 
@@ -187,6 +193,10 @@ export default function LinkDownload({
   const [saveMetadata, setSaveMetadata] = useState(false);
   const [conflictPolicy, setConflictPolicy] = useState("");
   const [filenameTemplate, setFilenameTemplate] = useState("");
+  // 貼文正文偵測到 MediaFire 連結時的單次代理模式與選定代理
+  const [proxies, setProxies] = useState<ExternalProxyEntry[]>([]);
+  const [mfProxyMode, setMfProxyMode] = useState<ProxyMode>("direct");
+  const [mfProxyID, setMfProxyID] = useState("");
 
   useEffect(() => {
     api
@@ -194,9 +204,27 @@ export default function LinkDownload({
       .then((d) => setRemotes(d.remotes ?? []))
       .catch(() => setRemotes([]));
     api
-      .get<{ upload?: { default_remote?: string } }>("/api/settings")
-      .then((s) => setHasDefaultTarget(!!s.upload?.default_remote))
-      .catch(() => setHasDefaultTarget(false));
+      .get<{
+        upload?: { default_remote?: string };
+        external?: {
+          proxies?: ExternalProxyEntry[];
+          proxy?: string;
+          mediafire_proxy?: string;
+        };
+      }>("/api/settings")
+      .then((s) => {
+        setHasDefaultTarget(!!s.upload?.default_remote);
+        const list = parseProxiesFromSettings(s);
+        setProxies(list);
+        if (list.length > 0) {
+          setMfProxyID(list[0].id);
+          setMfProxyMode("resolve_only");
+        }
+      })
+      .catch(() => {
+        setHasDefaultTarget(false);
+        setProxies([]);
+      });
     api
       .get<{ items: PasswordRow[] }>("/api/passwords")
       .then((d) => setPasswords(d.items ?? []))
@@ -522,6 +550,8 @@ export default function LinkDownload({
         dest_name: folder,
         urls: urls.map((u) => ({ url: u, file_name: "" })),
         extract: withExtract,
+        proxy_mode: mfProxyMode,
+        proxy_id: mfProxyMode === "direct" ? "" : mfProxyID,
       };
       if (uploadChoice === "none") {
         body.auto_upload = false;
@@ -687,6 +717,15 @@ export default function LinkDownload({
                   </li>
                 ))}
               </ul>
+              <ProxyModeField
+                compact
+                label="MediaFire 代理模式"
+                value={mfProxyMode}
+                onChange={setMfProxyMode}
+                proxies={proxies}
+                proxyID={mfProxyID}
+                onProxyIDChange={setMfProxyID}
+              />
             </div>
           )}
 

@@ -14,9 +14,10 @@ import (
 
 // Aria2Client 封裝 Aria2 JSON-RPC 2.0 介面，支援直鏈與磁力連結下載並輪詢進度。
 type Aria2Client struct {
-	RPCURL string // 例如 http://127.0.0.1:6800/jsonrpc
-	Secret string // Aria2 rpc-secret（可空）
-	HTTP   *http.Client
+	RPCURL   string // 例如 http://127.0.0.1:6800/jsonrpc
+	Secret   string // Aria2 rpc-secret（可空）
+	ProxyURL string // 選填：僅 http/https 代理會轉為 Aria2 all-proxy（Aria2 不支援 socks5）
+	HTTP     *http.Client
 }
 
 func (c *Aria2Client) httpClient() *http.Client {
@@ -118,6 +119,12 @@ func (c *Aria2Client) AddAndWait(ctx context.Context, uri, outputDir string, onP
 	opts := map[string]string{}
 	if strings.TrimSpace(outputDir) != "" {
 		opts["dir"] = outputDir
+	}
+	if p := strings.TrimSpace(c.ProxyURL); p != "" {
+		lower := strings.ToLower(p)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			opts["all-proxy"] = p
+		}
 	}
 	rawGID, err := c.call(ctx, "aria2.addUri", []string{uri}, opts)
 	if err != nil {

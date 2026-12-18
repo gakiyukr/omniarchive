@@ -476,7 +476,7 @@ func (w *Worker) downloadTelegraphItem(ctx context.Context, t *Task, item Item) 
 		partOffset = 0
 	}
 
-	size, contentType, err := w.fetchToPart(ctx, item, partPath, partOffset)
+	size, contentType, err := w.fetchToPart(ctx, t.Config, item, partPath, partOffset)
 	if err != nil {
 		return fmt.Errorf("下載失敗: %w", err)
 	}
@@ -590,7 +590,7 @@ func (w *Worker) allowedImageURL(raw string) bool {
 // fetchToPart 以 HTTP GET 下載到 .part 檔（offset > 0 時用 Range 續傳），
 // 回傳檔案最終位元組數與 Content-Type。每 200ms 落一次 part_offset，
 // 暫停/斷線後可續傳。
-func (w *Worker) fetchToPart(ctx context.Context, item Item, partPath string, offset int64) (int64, string, error) {
+func (w *Worker) fetchToPart(ctx context.Context, cfg Config, item Item, partPath string, offset int64) (int64, string, error) {
 	// 防禦舊資料：source_url 可能是在加上白名單之前寫入的任意 URL。
 	if !w.allowedImageURL(item.SourceURL) {
 		return 0, "", fmt.Errorf("圖片 URL 不在允許的 Telegraph 站台：%s", item.SourceURL)
@@ -604,7 +604,8 @@ func (w *Worker) fetchToPart(ctx context.Context, item Item, partPath string, of
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
 
-	resp, err := w.httpc.Do(req)
+	httpClient := w.telegraphHTTPClient(ctx, cfg)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return 0, "", err
 	}

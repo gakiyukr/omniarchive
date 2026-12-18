@@ -372,7 +372,7 @@ func TestFetchToPartCumulativeResumeLimit(t *testing.T) {
 	}
 	f.Close()
 
-	_, _, err = w.fetchToPart(ctx, Item{ID: 1, SourceURL: srv.URL + "/big.jpg"}, partPath, maxTelegraphImageBytes-5)
+	_, _, err = w.fetchToPart(ctx, Config{}, Item{ID: 1, SourceURL: srv.URL + "/big.jpg"}, partPath, maxTelegraphImageBytes-5)
 	if err == nil || !strings.Contains(err.Error(), "上限") {
 		t.Errorf("多次續傳總大小超過 32 MiB 時應報上限錯誤，得 %v", err)
 	}

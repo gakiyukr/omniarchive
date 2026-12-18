@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { Field, inputClass, primaryBtn } from "../components/Modal";
+import {
+  ExternalProxyEntry,
+  parseProxiesFromSettings,
+  ProxyMode,
+  ProxyModeField,
+} from "../components/ProxyModeField";
 import { CustomSelect } from "../components/ui/select";
 
 // Telegraph（telegra.ph）圖片下載表單：貼頁面連結 → 後端解析頁面內容 →
@@ -37,6 +43,9 @@ export default function TelegraphDownload({
   const [uploadChoice, setUploadChoice] = useState<string>("none");
   const [remotePath, setRemotePath] = useState(""); // 僅具體 Remote 時顯示
   const [hasDefaultTarget, setHasDefaultTarget] = useState(false);
+  const [proxies, setProxies] = useState<ExternalProxyEntry[]>([]);
+  const [proxyMode, setProxyMode] = useState<ProxyMode>("direct");
+  const [proxyID, setProxyID] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -47,9 +56,24 @@ export default function TelegraphDownload({
       .then((d) => setRemotes(d.remotes ?? []))
       .catch(() => setRemotes([]));
     api
-      .get<{ upload?: { default_remote?: string } }>("/api/settings")
-      .then((s) => setHasDefaultTarget(!!s.upload?.default_remote))
-      .catch(() => setHasDefaultTarget(false));
+      .get<{
+        upload?: { default_remote?: string };
+        external?: {
+          proxies?: ExternalProxyEntry[];
+          proxy?: string;
+          mediafire_proxy?: string;
+        };
+      }>("/api/settings")
+      .then((s) => {
+        setHasDefaultTarget(!!s.upload?.default_remote);
+        const list = parseProxiesFromSettings(s);
+        setProxies(list);
+        if (list.length > 0) setProxyID(list[0].id);
+      })
+      .catch(() => {
+        setHasDefaultTarget(false);
+        setProxies([]);
+      });
   }, []);
 
   const resolve = async () => {
@@ -59,7 +83,11 @@ export default function TelegraphDownload({
     setMessage("");
     setPage(null);
     try {
-      const p = await api.post<TelegraphPage>("/api/telegraph/resolve", { url });
+      const p = await api.post<TelegraphPage>("/api/telegraph/resolve", {
+        url,
+        proxy_mode: proxyMode,
+        proxy_id: proxyMode === "direct" ? "" : proxyID,
+      });
       setPage(p);
       // 預填資料夾名：每次解析新頁面重設為建議資料夾名
       setDestName(p.suggested_folder);
@@ -80,7 +108,11 @@ export default function TelegraphDownload({
     setError("");
     setMessage("");
     try {
-      const config: Record<string, unknown> = { dest_name: destName.trim() };
+      const config: Record<string, unknown> = {
+        dest_name: destName.trim(),
+        proxy_mode: proxyMode,
+        proxy_id: proxyMode === "direct" ? "" : proxyID,
+      };
       if (uploadChoice === "default") {
         // 預設位置：不帶 target_remote / auto_upload，由後端套用
         // 上傳頁保存的預設目標並隱含自動上傳。
@@ -134,6 +166,14 @@ export default function TelegraphDownload({
           </button>
         </div>
       </Field>
+
+      <ProxyModeField
+        value={proxyMode}
+        onChange={setProxyMode}
+        proxies={proxies}
+        proxyID={proxyID}
+        onProxyIDChange={setProxyID}
+      />
 
       {error && <p className="text-sm text-red-400">{error}</p>}
       {message && <p className="text-sm text-emerald-400">{message}</p>}

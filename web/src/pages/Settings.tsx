@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { StatusChip } from "../components/chip";
+import {
+  ExternalProxyEntry,
+  parseProxiesFromSettings,
+  redactProxyURL,
+} from "../components/ProxyModeField";
 import { notify } from "../components/toast-provider";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
@@ -36,8 +41,11 @@ interface SettingsView {
     ytdlp_proxies: string;
     aria2_rpc_url: string;
     aria2_has_secret: boolean;
-    mediafire_proxy: string;
-    mediafire_proxy_download: boolean;
+    proxies?: ExternalProxyEntry[];
+    proxy: string;
+    proxy_download: boolean;
+    mediafire_proxy?: string;
+    mediafire_proxy_download?: boolean;
   };
 }
 
@@ -46,9 +54,9 @@ type SectionKey =
   | "archive"
   | "rclone"
   | "extract"
+  | "proxy"
   | "aria2"
   | "ytdlp"
-  | "mediafire"
   | "telegram";
 
 const SECTIONS: { key: SectionKey; label: string }[] = [
@@ -56,17 +64,16 @@ const SECTIONS: { key: SectionKey; label: string }[] = [
   { key: "archive", label: "歸檔與元資料" },
   { key: "rclone", label: "上傳（rclone）" },
   { key: "extract", label: "解壓（7zz）" },
+  { key: "proxy", label: "外部下載代理" },
   { key: "aria2", label: "Aria2" },
   { key: "ytdlp", label: "yt-dlp" },
-  { key: "mediafire", label: "MediaFire" },
   { key: "telegram", label: "Telegram 憑證" },
 ];
 
 function sectionFromURL(): SectionKey {
-  const seg = parseRoute(window.location.pathname).subPath.split("/")[0]?.toLowerCase() as
-    | SectionKey
-    | undefined;
-  return seg && SECTIONS.some((s) => s.key === seg) ? seg : "core";
+  const seg = parseRoute(window.location.pathname).subPath.split("/")[0]?.toLowerCase();
+  if (seg === "mediafire") return "proxy";
+  return seg && SECTIONS.some((s) => s.key === seg) ? (seg as SectionKey) : "core";
 }
 
 function SettingField({
@@ -123,10 +130,13 @@ export default function SettingsPage() {
 
     ytdlp_path: "yt-dlp",
     ytdlp_proxies: "",
-
-    mediafire_proxy: "",
-    mediafire_proxy_download: false,
   });
+
+  // 多外部下載代理清單管理（即時透過 PUT /api/settings 保存 external.proxies）
+  const [externalProxies, setExternalProxies] = useState<ExternalProxyEntry[]>([]);
+  const [editingProxyID, setEditingProxyID] = useState<string | null>(null);
+  const [proxyFormName, setProxyFormName] = useState("");
+  const [proxyFormURL, setProxyFormURL] = useState("");
 
   useEffect(() => {
     return subscribeRoute(() => setSection(sectionFromURL()));
@@ -159,10 +169,8 @@ export default function SettingsPage() {
 
       ytdlp_path: s.external?.ytdlp_path ?? "yt-dlp",
       ytdlp_proxies: s.external?.ytdlp_proxies ?? "",
-
-      mediafire_proxy: s.external?.mediafire_proxy ?? "",
-      mediafire_proxy_download: Boolean(s.external?.mediafire_proxy_download),
     });
+    setExternalProxies(parseProxiesFromSettings(s));
   };
 
   const loadSettings = useCallback(async () => {
@@ -251,11 +259,6 @@ export default function SettingsPage() {
         payload["ytdlp.proxies"] = draft.ytdlp_proxies;
         break;
       }
-      case "mediafire": {
-        payload["mediafire.proxy"] = draft.mediafire_proxy.trim();
-        payload["mediafire.proxy_download"] = String(draft.mediafire_proxy_download);
-        break;
-      }
       default:
         return;
     }
@@ -282,6 +285,76 @@ export default function SettingsPage() {
       notify.error(e.message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const persistExternalProxies = async (
+    nextList: ExternalProxyEntry[],
+    successMsg: string,
+  ): Promise<boolean> => {
+    setSaving(true);
+    try {
+      const fresh = await api.put<SettingsView>("/api/settings", {
+        "external.proxies": nextList,
+      });
+      hydrate(fresh);
+      notify.success(successMsg);
+      return true;
+    } catch (e: any) {
+      notify.error(e.message);
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const submitProxyForm = async () => {
+    const name = proxyFormName.trim();
+    const url = proxyFormURL.trim();
+    if (!name) {
+      notify.error("請輸入代理名稱（例如：日本住宅節點）");
+      return;
+    }
+    if (!url) {
+      notify.error("請輸入代理位址");
+      return;
+    }
+    let nextList: ExternalProxyEntry[];
+    if (editingProxyID) {
+      nextList = externalProxies.map((it) =>
+        it.id === editingProxyID ? { ...it, name, url } : it,
+      );
+    } else {
+      nextList = [...externalProxies, { id: "", name, url }];
+    }
+    const ok = await persistExternalProxies(
+      nextList,
+      editingProxyID ? "已更新外部代理" : "已新增外部代理",
+    );
+    if (ok) {
+      setEditingProxyID(null);
+      setProxyFormName("");
+      setProxyFormURL("");
+    }
+  };
+
+  const startEditProxy = (entry: ExternalProxyEntry) => {
+    setEditingProxyID(entry.id);
+    setProxyFormName(entry.name);
+    setProxyFormURL(entry.url);
+  };
+
+  const cancelEditProxy = () => {
+    setEditingProxyID(null);
+    setProxyFormName("");
+    setProxyFormURL("");
+  };
+
+  const removeProxy = async (entry: ExternalProxyEntry) => {
+    const nextList = externalProxies.filter((it) => it.id !== entry.id);
+    const ok = await persistExternalProxies(nextList, `已刪除代理「${entry.name}」`);
+    if (ok && editingProxyID === entry.id) {
+      cancelEditProxy();
     }
   };
 
@@ -639,52 +712,147 @@ export default function SettingsPage() {
                 </div>
               )}
 
-              {section === "mediafire" && (
-                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField
-                    label="MediaFire 出口代理（選填）"
-                    hint="支援 http://、https://、socks5://、socks5h://（可帶帳密）。留空代表直連；設定後即時生效免重啟。"
-                    spanFull
-                  >
-                    <Input
-                      className="font-mono text-xs"
-                      value={draft.mediafire_proxy}
-                      onChange={(e) =>
-                        setDraft({ ...draft, mediafire_proxy: e.target.value })
-                      }
-                      placeholder="socks5://127.0.0.1:1080 或 http://user:pass@host:port"
-                    />
-                  </SettingField>
+              {section === "proxy" && (
+                <div className="space-y-5">
+                  <div className="rounded-xl border border-line bg-panel2/40 px-4 py-3 text-xs leading-relaxed text-soft">
+                    可在此管理多個外部下載出口代理，統一供除 Telegram MTProto 以外的所有下載與解析引擎選用：
+                    <span className="font-medium text-main">
+                      {" "}MediaFire、安全 HTTP 直鏈、Telegraph 圖片、JS 解析器插件、yt-dlp（未設獨立代理池時回退）與 Aria2（HTTP/HTTPS 代理）
+                    </span>
+                    ；絕不影響 Telegram 帳號連線與下載。
+                    <br />
+                    每次建立任務時，可單獨選擇走
+                    <span className="font-medium text-main">「直連」</span>、
+                    <span className="font-medium text-main">「僅解析走代理、下載轉直連」</span>或
+                    <span className="font-medium text-main">「解析與下載全程走代理」</span>
+                    ，並從下方清單任選本次要用的代理節點。
+                  </div>
 
-                  <SettingField
-                    label="代理使用範圍（流量控制）"
-                    hint={
-                      draft.mediafire_proxy_download
-                        ? "目前為全程代理：解析分享頁與下載檔案本體都會透過上方代理（適合直鏈綁定來源 IP 或本機直連較慢時）。"
-                        : "目前為省流量模式：僅解析分享頁取得 download*.mediafire.com 直鏈時走代理，拿到直鏈後立即切回伺服器本機直連下載，不消耗代理流量。"
-                    }
-                    spanFull
-                  >
-                    <CustomSelect
-                      value={draft.mediafire_proxy_download ? "both" : "resolve_only"}
-                      onValueChange={(v) =>
-                        setDraft({
-                          ...draft,
-                          mediafire_proxy_download: v === "both",
-                        })
-                      }
-                      options={[
-                        {
-                          value: "resolve_only",
-                          label: "僅解析直鏈走代理，下載轉本機直連（省代理流量・推薦）",
-                        },
-                        {
-                          value: "both",
-                          label: "解析直鏈與檔案下載全程走代理",
-                        },
-                      ]}
-                    />
-                  </SettingField>
+                  {/* 新增 / 編輯代理表單 */}
+                  <div className="space-y-3 rounded-xl border border-line bg-panel2/30 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-main">
+                        {editingProxyID ? "編輯外部代理" : "新增外部代理"}
+                      </p>
+                      {editingProxyID && (
+                        <button
+                          type="button"
+                          onClick={cancelEditProxy}
+                          className="text-xs text-dim hover:text-main"
+                        >
+                          取消編輯
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid gap-3 md:grid-cols-3">
+                      <SettingField label="代理名稱">
+                        <Input
+                          value={proxyFormName}
+                          onChange={(e) => setProxyFormName(e.target.value)}
+                          placeholder="例如：日本住宅節點"
+                        />
+                      </SettingField>
+                      <SettingField
+                        label="代理位址（支援 http / https / socks5 / socks5h）"
+                        spanFull
+                      >
+                        <div className="flex flex-wrap gap-2">
+                          <Input
+                            className="flex-1 font-mono text-xs"
+                            value={proxyFormURL}
+                            onChange={(e) => setProxyFormURL(e.target.value)}
+                            placeholder="socks5://127.0.0.1:1080 或 http://user:pass@host:port"
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !saving) {
+                                e.preventDefault();
+                                submitProxyForm();
+                              }
+                            }}
+                          />
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            isDisabled={saving}
+                            onPress={submitProxyForm}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            <span>
+                              {saving
+                                ? "保存中…"
+                                : editingProxyID
+                                  ? "更新代理"
+                                  : "新增代理"}
+                            </span>
+                          </Button>
+                        </div>
+                      </SettingField>
+                    </div>
+                  </div>
+
+                  {/* 已配置的代理清單 */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs text-dim">
+                      <span>已配置的外部代理（共 {externalProxies.length} 個）</span>
+                      <span>增刪改立即生效免重啟</span>
+                    </div>
+                    {externalProxies.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-line py-8 text-center text-xs text-dim">
+                        尚未新增任何外部下載代理；目前所有外部任務將使用伺服器本機直連。
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {externalProxies.map((entry) => {
+                          const scheme = (entry.url.split("://")[0] || "proxy").toUpperCase();
+                          const isEditing = editingProxyID === entry.id;
+                          return (
+                            <div
+                              key={entry.id}
+                              className={cn(
+                                "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors",
+                                isEditing
+                                  ? "border-main/50 bg-panel2/60"
+                                  : "border-line bg-panel hover:bg-panel2/30",
+                              )}
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-sm font-medium text-main">
+                                    {entry.name}
+                                  </span>
+                                  <span className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[10px] font-medium text-soft">
+                                    {scheme}
+                                  </span>
+                                </div>
+                                <p className="truncate font-mono text-xs text-dim">
+                                  {redactProxyURL(entry.url)}
+                                </p>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  isDisabled={saving}
+                                  onPress={() => startEditProxy(entry)}
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                  <span>編輯</span>
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  isDisabled={saving}
+                                  onPress={() => removeProxy(entry)}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                                  <span className="text-red-500">刪除</span>
+                                </Button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -715,7 +883,7 @@ export default function SettingsPage() {
               )}
             </Card.Content>
 
-            {section !== "telegram" && (
+            {section !== "telegram" && section !== "proxy" && (
               <Card.Footer className="justify-end">
                 <Button
                   variant="primary"

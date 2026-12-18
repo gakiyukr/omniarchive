@@ -665,7 +665,7 @@ func fetchAndParseMediaFirePage(ctx context.Context, client *http.Client, pageUR
 		return "", "", fmt.Errorf("external: 讀取 MediaFire 頁面失敗: %w", err)
 	}
 	if cfMit := strings.TrimSpace(resp.Header.Get("Cf-Mitigated")); strings.EqualFold(cfMit, "challenge") {
-		return "", "", errors.New("external: MediaFire 觸發 Cloudflare 人機驗證（cf-mitigated: challenge），請於「設定 → MediaFire」配置出口代理，或於瀏覽器取得 download*.mediafire.com 直鏈後貼入")
+		return "", "", errors.New("external: MediaFire 觸發 Cloudflare 人機驗證（cf-mitigated: challenge），請於「設定 → 外部下載代理」配置出口代理，並在新增任務時選擇「僅解析走代理」或「全程走代理」")
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
@@ -829,7 +829,7 @@ func DownloadMediaFire(ctx context.Context, req MediaFireDownloadRequest) (*Dire
 		if proxyURL != "" {
 			msg = strings.ReplaceAll(msg, proxyURL, RedactProxyURL(proxyURL))
 			if !req.ProxyDownload && (strings.Contains(msg, "HTTP 403") || strings.Contains(msg, "HTTP 410") || strings.Contains(msg, "HTML")) {
-				msg += "（此 MediaFire 直鏈可能綁定解析來源 IP，可於「設定 → MediaFire」勾選『下載檔案本體也走代理』後重試）"
+				msg += "（此 MediaFire 直鏈可能綁定解析來源 IP，建議重新建立任務並選擇『解析與下載全程走代理』）"
 			}
 		}
 		return nil, errors.New(msg)

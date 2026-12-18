@@ -211,6 +211,7 @@ type DirectRequest struct {
 	URL          string
 	PartPath     string
 	Headers      map[string]string
+	ProxyURL     string // 選填：出口代理（http/https/socks5/socks5h），未傳 HTTPClient 時生效
 	HTTPClient   *http.Client
 	AllowPrivate bool
 	RejectHTML   bool // 若為 true，當回應 Content-Type 為 text/html 時拒絕寫入（防止網盤驗證頁覆蓋檔案）
@@ -241,8 +242,17 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 	}
 
 	client := req.HTTPClient
+	proxyStr := strings.TrimSpace(req.ProxyURL)
 	if client == nil {
-		client = NewSafeHTTPClient(0, req.AllowPrivate)
+		if proxyStr != "" {
+			var cerr error
+			client, cerr = NewSafeHTTPClientWithProxy(0, req.AllowPrivate, proxyStr, false, true)
+			if cerr != nil {
+				return nil, cerr
+			}
+		} else {
+			client = NewSafeHTTPClient(0, req.AllowPrivate)
+		}
 	} else if !req.AllowPrivate {
 		// 若呼叫端提供自訂 client，仍強制複製並包覆 CheckRedirect 防止重定向 SSRF
 		cloned := *client
@@ -281,7 +291,11 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 
 	resp, err := doGet(offset)
 	if err != nil {
-		return nil, fmt.Errorf("external: HTTP 請求失敗: %w", err)
+		msg := err.Error()
+		if proxyStr != "" {
+			msg = strings.ReplaceAll(msg, proxyStr, RedactProxyURL(proxyStr))
+		}
+		return nil, fmt.Errorf("external: HTTP 請求失敗: %s", msg)
 	}
 
 	// 收到 416：校驗 Content-Range: bytes */<total> 與本地 offset 一致才視為已完成，否則截斷重下

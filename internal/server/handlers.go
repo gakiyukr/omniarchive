@@ -667,12 +667,15 @@ type settingsData struct {
 		KeepMessages bool   `json:"keep_messages"`
 	} `json:"relay"`
 	External struct {
-		YtdlpPath              string `json:"ytdlp_path"`
-		YtdlpProxies           string `json:"ytdlp_proxies"`
-		Aria2RPCURL            string `json:"aria2_rpc_url"`
-		Aria2HasSec            bool   `json:"aria2_has_secret"`
-		MediaFireProxy         string `json:"mediafire_proxy"`
-		MediaFireProxyDownload bool   `json:"mediafire_proxy_download"`
+		YtdlpPath              string                `json:"ytdlp_path"`
+		YtdlpProxies           string                `json:"ytdlp_proxies"`
+		Aria2RPCURL            string                `json:"aria2_rpc_url"`
+		Aria2HasSec            bool                  `json:"aria2_has_secret"`
+		Proxies                []external.ProxyEntry `json:"proxies"`
+		Proxy                  string                `json:"proxy"`
+		ProxyDownload          bool                  `json:"proxy_download"`
+		MediaFireProxy         string                `json:"mediafire_proxy"`
+		MediaFireProxyDownload bool                  `json:"mediafire_proxy_download"`
 	} `json:"external"`
 }
 
@@ -735,9 +738,65 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.External.YtdlpProxies = s.settingString(ctx, "ytdlp.proxies")
 	v.External.Aria2RPCURL = s.settingString(ctx, "aria2.rpc_url")
 	v.External.Aria2HasSec = s.settingString(ctx, "aria2.secret_enc") != "" || s.settingString(ctx, "aria2.secret") != ""
-	v.External.MediaFireProxy = s.settingString(ctx, "mediafire.proxy")
-	v.External.MediaFireProxyDownload = strings.EqualFold(s.settingString(ctx, "mediafire.proxy_download"), "true")
+	extProxies := s.externalProxyEntries(ctx)
+	extProxy := ""
+	if len(extProxies) > 0 {
+		extProxy = extProxies[0].URL
+	}
+	_, extProxyDownload := s.externalProxyConfig(ctx)
+	v.External.Proxies = extProxies
+	v.External.Proxy = extProxy
+	v.External.ProxyDownload = extProxyDownload
+	v.External.MediaFireProxy = extProxy
+	v.External.MediaFireProxyDownload = extProxyDownload
 	return v
+}
+
+// externalProxyEntries 讀取已命名的外部下載出口代理清單（向下相容舊單一 external.proxy / mediafire.proxy 鍵）。
+func (s *Server) externalProxyEntries(ctx context.Context) []external.ProxyEntry {
+	var rawList string
+	_ = s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = 'external.proxies'").Scan(&rawList)
+	legacy := strings.TrimSpace(s.settingString(ctx, "external.proxy"))
+	if legacy == "" {
+		legacy = strings.TrimSpace(s.settingString(ctx, "mediafire.proxy"))
+	}
+	return external.ParseProxyListJSON(rawList, legacy)
+}
+
+// externalProxyConfig 讀取通用外部下載代理設定（供相容舊介面查詢）。
+func (s *Server) externalProxyConfig(ctx context.Context) (string, bool) {
+	entries := s.externalProxyEntries(ctx)
+	proxyURL := ""
+	if len(entries) > 0 {
+		proxyURL = entries[0].URL
+	}
+	var proxyDownload bool
+	if v := strings.TrimSpace(s.settingString(ctx, "external.proxy_download")); v != "" {
+		proxyDownload = strings.EqualFold(v, "true")
+	} else {
+		proxyDownload = strings.EqualFold(strings.TrimSpace(s.settingString(ctx, "mediafire.proxy_download")), "true")
+	}
+	return proxyURL, proxyDownload
+}
+
+// resolveProxyForMode 依呼叫方指定的本次代理模式（direct / resolve_only / all）與 proxyID 回傳應使用的代理位址。
+// 若明確指定 proxyID 卻在代理清單找不到，回傳錯誤以避免靜默退回其他節點或暴露本機 IP。
+func (s *Server) resolveProxyForMode(ctx context.Context, mode, proxyID string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case tasks.ProxyModeResolveOnly, tasks.ProxyModeAll:
+		entries := s.externalProxyEntries(ctx)
+		id := strings.TrimSpace(proxyID)
+		entry, ok := external.ResolveProxyEntry(entries, id)
+		if !ok {
+			if id != "" {
+				return "", fmt.Errorf("指定的外部代理（%s）不存在或已刪除", id)
+			}
+			return "", nil
+		}
+		return entry.URL, nil
+	default:
+		return "", nil
+	}
 }
 
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
@@ -796,6 +855,21 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 					return err
 				}
 				continue
+			}
+			if key == "external.proxies" {
+				if _, err := tx.ExecContext(r.Context(), `DELETE FROM settings WHERE key IN ('external.proxy', 'mediafire.proxy')`); err != nil {
+					return err
+				}
+			}
+			if key == "external.proxy" {
+				if _, err := tx.ExecContext(r.Context(), `DELETE FROM settings WHERE key = 'mediafire.proxy'`); err != nil {
+					return err
+				}
+			}
+			if key == "external.proxy_download" {
+				if _, err := tx.ExecContext(r.Context(), `DELETE FROM settings WHERE key = 'mediafire.proxy_download'`); err != nil {
+					return err
+				}
 			}
 			if _, err := tx.ExecContext(r.Context(),
 				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
@@ -874,7 +948,7 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		return decodeInt64(0, 0)
 	case "limits.events_retention_days":
 		return decodeInt64(1, 0)
-	case "archive.save_metadata", "relay.keep_messages", "mediafire.proxy_download":
+	case "archive.save_metadata", "relay.keep_messages", "external.proxy_download", "mediafire.proxy_download":
 		var b bool
 		if err := json.Unmarshal(raw, &b); err == nil {
 			out, _ := json.Marshal(fmt.Sprint(b))
@@ -897,7 +971,18 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		}
 		out, _ := json.Marshal(v)
 		return string(out), nil
-	case "mediafire.proxy":
+	case "external.proxies":
+		var list []external.ProxyEntry
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return "", fmt.Errorf("設定項 %q 必須為代理陣列", key)
+		}
+		norm, err := external.NormalizeProxyEntries(list)
+		if err != nil {
+			return "", err
+		}
+		out, err := json.Marshal(norm)
+		return string(out), err
+	case "external.proxy", "mediafire.proxy":
 		var v string
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return "", fmt.Errorf("設定項 %q 必須為字串", key)

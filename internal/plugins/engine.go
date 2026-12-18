@@ -64,10 +64,11 @@ type ParseResult struct {
 
 // Engine 負責在隔離的 goja VM 沙盒中驗證與執行 JS 插件。
 type Engine struct {
-	Log          *slog.Logger
-	HTTPClient   *http.Client
-	Timeout      time.Duration
-	AllowPrivate bool // 測試環境允許存取 httptest.Server
+	Log           *slog.Logger
+	HTTPClient    *http.Client
+	Timeout       time.Duration
+	AllowPrivate  bool // 測試環境允許存取 httptest.Server
+	ProxyProvider func(ctx context.Context) string
 }
 
 func (e *Engine) timeout() time.Duration {
@@ -77,9 +78,34 @@ func (e *Engine) timeout() time.Duration {
 	return 15 * time.Second
 }
 
-func (e *Engine) httpClient() *http.Client {
+type proxyOverrideKey struct{}
+
+// WithProxyOverride 於單次插件解析請求中明確覆寫代理位址（空字串代表本次強制直連）。
+func WithProxyOverride(ctx context.Context, proxyURL string) context.Context {
+	return context.WithValue(ctx, proxyOverrideKey{}, strings.TrimSpace(proxyURL))
+}
+
+func (e *Engine) httpClient(ctx context.Context) *http.Client {
 	if e.HTTPClient != nil {
 		return e.HTTPClient
+	}
+	if ov, ok := ctx.Value(proxyOverrideKey{}).(string); ok {
+		if ov != "" {
+			if c, err := external.NewSafeHTTPClientWithProxy(e.timeout(), e.AllowPrivate, ov, false, true); err == nil {
+				return c
+			}
+		}
+		// 明確要求直連（ov == ""）時強制不走代理
+		if c, err := external.NewSafeHTTPClientWithProxy(e.timeout(), e.AllowPrivate, "", true, true); err == nil {
+			return c
+		}
+	}
+	if e.ProxyProvider != nil {
+		if proxyURL := strings.TrimSpace(e.ProxyProvider(ctx)); proxyURL != "" {
+			if c, err := external.NewSafeHTTPClientWithProxy(e.timeout(), e.AllowPrivate, proxyURL, false, true); err == nil {
+				return c
+			}
+		}
 	}
 	return external.NewSafeHTTPClient(e.timeout(), e.AllowPrivate)
 }
@@ -218,7 +244,7 @@ func (e *Engine) installGHTTP(ctx context.Context, vm *goja.Runtime) {
 				}
 			}
 		}
-		resp, err := e.httpClient().Do(req)
+		resp, err := e.httpClient(ctx).Do(req)
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}
@@ -310,10 +336,43 @@ type Service struct {
 }
 
 func NewService(db *database.DB, log *slog.Logger) *Service {
-	return &Service{
+	svc := &Service{
 		db:     db,
 		engine: &Engine{Log: log},
 	}
+	svc.engine.ProxyProvider = svc.readExternalProxy
+	return svc
+}
+
+func (s *Service) readExternalProxy(ctx context.Context) string {
+	if s.db == nil {
+		return ""
+	}
+	var rawList string
+	_ = s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key='external.proxies'").Scan(&rawList)
+	var legacy string
+	for _, key := range []string{"external.proxy", "mediafire.proxy"} {
+		var raw string
+		if err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", key).Scan(&raw); err != nil {
+			continue
+		}
+		var v string
+		if json.Unmarshal([]byte(raw), &v) == nil {
+			if t := strings.TrimSpace(v); t != "" {
+				legacy = t
+				break
+			}
+			continue
+		}
+		if t := strings.TrimSpace(strings.Trim(raw, `"`)); t != "" {
+			legacy = t
+			break
+		}
+	}
+	if entry, ok := external.ResolveProxyEntry(external.ParseProxyListJSON(rawList, legacy), ""); ok {
+		return entry.URL
+	}
+	return ""
 }
 
 func (s *Service) Engine() *Engine { return s.engine }

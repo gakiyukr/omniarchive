@@ -836,3 +836,72 @@ func TestPurgeByStatusDeletesAllRelatedRowsAndRejectsActive(t *testing.T) {
 		t.Fatal("失敗任務未清除或誤刪待處理任務")
 	}
 }
+
+func TestValidProxyModeAndResolveTaskProxy(t *testing.T) {
+	for _, valid := range []string{"", "direct", "resolve_only", "all", " direct "} {
+		if !ValidProxyMode(valid) {
+			t.Errorf("ValidProxyMode(%q) 應回傳 true", valid)
+		}
+	}
+	for _, invalid := range []string{"both", "proxy", "socks5"} {
+		if ValidProxyMode(invalid) {
+			t.Errorf("ValidProxyMode(%q) 應回傳 false", invalid)
+		}
+	}
+
+	svc, db := newTestService(t)
+	ctx := context.Background()
+	w := &Worker{svc: svc}
+
+	// 1. 尚未設定外部代理時一律直連
+	if r, d := w.resolveTaskProxy(ctx, Config{ProxyMode: ProxyModeAll}); r != "" || d != "" {
+		t.Fatalf("未設定代理時應全直連，得 resolve=%q download=%q", r, d)
+	}
+
+	// 2. 僅存在舊鍵 mediafire.proxy 時向下相容
+	if _, err := db.ExecContext(ctx, `INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES ('mediafire.proxy', '"http://127.0.0.1:7890"', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if r, d := w.resolveTaskProxy(ctx, Config{ProxyMode: ProxyModeResolveOnly}); r != "http://127.0.0.1:7890" || d != "" {
+		t.Fatalf("舊鍵 mediafire.proxy 在 resolve_only 下應僅解析走代理，得 resolve=%q download=%q", r, d)
+	}
+
+	// 3. 新鍵 external.proxy 優先於舊鍵，且依逐任務 ProxyMode 精準分流
+	if _, err := db.ExecContext(ctx, `INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES ('external.proxy', '"socks5://127.0.0.1:1080"', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		mode     string
+		wantRes  string
+		wantDown string
+	}{
+		{"", "", ""},
+		{ProxyModeDirect, "", ""},
+		{ProxyModeResolveOnly, "socks5://127.0.0.1:1080", ""},
+		{ProxyModeAll, "socks5://127.0.0.1:1080", "socks5://127.0.0.1:1080"},
+	}
+	for _, tc := range cases {
+		gotR, gotD := w.resolveTaskProxy(ctx, Config{ProxyMode: tc.mode})
+		if gotR != tc.wantRes || gotD != tc.wantDown {
+			t.Errorf("ProxyMode=%q: 得 (%q, %q)，預期 (%q, %q)", tc.mode, gotR, gotD, tc.wantRes, tc.wantDown)
+		}
+	}
+
+	// 4. 多代理清單 external.proxies：支援逐任務依 ProxyID 精準挑選指定代理
+	if _, err := db.ExecContext(ctx, `INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES (
+		'external.proxies',
+		'[{"id":"jp","name":"日本節點","url":"socks5://127.0.0.1:1081"},{"id":"de","name":"德國節點","url":"http://127.0.0.1:8082"}]',
+		0
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if r, d := w.resolveTaskProxy(ctx, Config{ProxyMode: ProxyModeResolveOnly, ProxyID: "de"}); r != "http://127.0.0.1:8082" || d != "" {
+		t.Fatalf("指定 ProxyID=de 在 resolve_only 下應命中德國節點，得 (%q, %q)", r, d)
+	}
+	if r, d := w.resolveTaskProxy(ctx, Config{ProxyMode: ProxyModeAll, ProxyID: "jp"}); r != "socks5://127.0.0.1:1081" || d != "socks5://127.0.0.1:1081" {
+		t.Fatalf("指定 ProxyID=jp 在 all 下應全程命中日本節點，得 (%q, %q)", r, d)
+	}
+	if r, d := w.resolveTaskProxy(ctx, Config{ProxyMode: ProxyModeAll, ProxyID: "missing"}); r != "" || d != "" {
+		t.Fatalf("指定不存在的 ProxyID 應不靜默退回其他代理，得 (%q, %q)", r, d)
+	}
+}

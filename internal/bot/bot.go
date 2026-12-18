@@ -452,7 +452,7 @@ func (c *Controller) handleIncomingURL(ctx context.Context, token string, chatID
 	if external.IsMediaFireURL(rawURL) {
 		rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		res, err := external.ResolveMediaFire(rctx, rawURL, external.MediaFireOptions{
-			ProxyURL: c.readSettingString(ctx, "mediafire.proxy"),
+			ProxyURL: c.externalProxyURL(ctx),
 		})
 		cancel()
 		if err != nil {
@@ -569,6 +569,11 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 			return
 		}
 		client := telegraph.NewClient()
+		if proxyURL := c.externalProxyURL(ctx); proxyURL != "" {
+			if hc, herr := external.NewSafeHTTPClientWithProxy(30*time.Second, false, proxyURL, false, true); herr == nil {
+				client.HTTP = hc
+			}
+		}
 		page, err := client.GetPage(ctx, pagePath)
 		if err != nil {
 			_ = c.sendMessage(ctx, token, chatID, "❌ 解析 Telegraph 失敗："+err.Error(), nil)
@@ -607,12 +612,17 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 		}
 		autoUp := mode != "local" && defRemote != ""
 		extract := mode == "ext"
+		proxyMode := tasks.ProxyModeDirect
+		if c.externalProxyURL(ctx) != "" {
+			proxyMode = tasks.ProxyModeResolveOnly
+		}
 		cfg := tasks.Config{
 			TargetRemote: defRemote,
 			AutoUpload:   autoUp,
 			KeepLocal:    !autoUp,
 			Extract:      extract,
 			DestName:     dest,
+			ProxyMode:    proxyMode,
 		}
 		if extract {
 			// 自動載入密碼庫全部條目（按成功次數排序）作為候選
@@ -817,6 +827,19 @@ func (c *Controller) readSettingString(ctx context.Context, key string) string {
 		return strings.TrimSpace(s)
 	}
 	return strings.TrimSpace(raw)
+}
+
+func (c *Controller) externalProxyURL(ctx context.Context) string {
+	var rawList string
+	_ = c.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key='external.proxies'").Scan(&rawList)
+	legacy := c.readSettingString(ctx, "external.proxy")
+	if legacy == "" {
+		legacy = c.readSettingString(ctx, "mediafire.proxy")
+	}
+	if entry, ok := external.ResolveProxyEntry(external.ParseProxyListJSON(rawList, legacy), ""); ok {
+		return entry.URL
+	}
+	return ""
 }
 
 func (c *Controller) defaultUploadRemote(ctx context.Context) string {

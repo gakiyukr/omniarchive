@@ -1,7 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Sparkles } from "lucide-react";
 import { api, ParseResult } from "../api";
 import { Field } from "../components/Modal";
+import {
+  ExternalProxyEntry,
+  parseProxiesFromSettings,
+  ProxyMode,
+  ProxyModeField,
+} from "../components/ProxyModeField";
 import { notify } from "../components/toast-provider";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
@@ -29,6 +35,26 @@ export default function ExternalDownload({
   const [resolving, setResolving] = useState(false);
   const [parsedHint, setParsedHint] = useState("");
   const [customHeaders, setCustomHeaders] = useState<Record<string, string> | undefined>(undefined);
+  const [proxies, setProxies] = useState<ExternalProxyEntry[]>([]);
+  const [proxyMode, setProxyMode] = useState<ProxyMode>("direct");
+  const [proxyID, setProxyID] = useState("");
+
+  useEffect(() => {
+    api
+      .get<{
+        external?: {
+          proxies?: ExternalProxyEntry[];
+          proxy?: string;
+          mediafire_proxy?: string;
+        };
+      }>("/api/settings")
+      .then((s) => {
+        const list = parseProxiesFromSettings(s);
+        setProxies(list);
+        if (list.length > 0) setProxyID(list[0].id);
+      })
+      .catch(() => setProxies([]));
+  }, []);
 
   // 透過已啟用的 JS 解析器插件預先展開單一網址
   const resolveByPlugin = async () => {
@@ -45,6 +71,8 @@ export default function ExternalDownload({
     try {
       const res = await api.post<ParseResult>("/api/parsers/resolve", {
         url: firstURL,
+        proxy_mode: proxyMode,
+        proxy_id: proxyMode === "direct" ? "" : proxyID,
       });
       if (!res.resources || res.resources.length === 0) {
         notify.error("插件未解析出任何媒體資源");
@@ -99,6 +127,8 @@ export default function ExternalDownload({
         auto_upload: autoUpload,
         keep_local: keepLocal,
         extract,
+        proxy_mode: proxyMode,
+        proxy_id: proxyMode === "direct" ? "" : proxyID,
         ytdlp_format: kind === "ytdlp" ? ytdlpFormat.trim() : "",
         extract_audio: kind === "ytdlp" && extractAudio,
         audio_format: kind === "ytdlp" && extractAudio ? audioFormat : "",
@@ -159,6 +189,14 @@ export default function ExternalDownload({
           {parsedHint}
         </p>
       )}
+
+      <ProxyModeField
+        value={proxyMode}
+        onChange={setProxyMode}
+        proxies={proxies}
+        proxyID={proxyID}
+        onProxyIDChange={setProxyID}
+      />
 
       {kind === "ytdlp" && (
         <div className="grid gap-3 rounded-xl border border-line bg-panel2/40 p-3.5 sm:grid-cols-2">
