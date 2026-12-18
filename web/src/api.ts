@@ -288,6 +288,7 @@ export interface Stats {
   tasks_total: number;
   tasks_active: number;
   tasks_completed: number;
+  tasks_cancelled?: number;
   tasks_failed: number;
   chats: number;
   messages: number;

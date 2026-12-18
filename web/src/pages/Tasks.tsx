@@ -74,13 +74,15 @@ export default function TasksPage() {
     if (!purgeTarget) return;
     setPurging(true);
     try {
+      const statuses =
+        purgeTarget === "completed" ? ["completed", "cancelled"] : ["failed"];
       const res = await api.post<{
         deleted_tasks: number;
         deleted_items: number;
         deleted_uploads: number;
         deleted_events: number;
-      }>("/api/tasks/purge", { statuses: [purgeTarget] });
-      const label = purgeTarget === "completed" ? "已完成" : "失敗";
+      }>("/api/tasks/purge", { statuses });
+      const label = purgeTarget === "completed" ? "已完成／已取消" : "失敗";
       if (res.deleted_tasks === 0) {
         notify.info(`目前沒有可清除的${label}任務`);
       } else {
@@ -339,10 +341,10 @@ export default function TasksPage() {
       />
       <ConfirmDialog
         open={purgeTarget !== null}
-        title={purgeTarget === "completed" ? "清除所有已完成任務" : "清除所有失敗任務"}
+        title={purgeTarget === "completed" ? "清除所有已完成／已取消任務" : "清除所有失敗任務"}
         description={
           purgeTarget === "completed"
-            ? `將從資料庫徹底刪除全部 ${stats?.tasks_completed ?? 0} 筆已完成任務及其項目、上傳、解壓與事件日誌記錄以釋放空間（不會刪除已保存的本機成品檔案）。`
+            ? `將從資料庫徹底刪除全部 ${stats?.tasks_completed ?? 0} 筆已完成／已取消任務及其項目、上傳、解壓、事件日誌記錄與殘留 .part 暫存檔以釋放空間（不會刪除已保存的本機成品檔案）。`
             : `將從資料庫徹底刪除全部 ${stats?.tasks_failed ?? 0} 筆失敗任務及其關聯記錄與殘留 .part 暫存檔（不會刪除已保存的本機成品檔案）。`
         }
         confirmLabel="確認徹底清除"

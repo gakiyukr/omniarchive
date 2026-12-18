@@ -762,10 +762,12 @@ func TestPurgeByStatusDeletesAllRelatedRowsAndRejectsActive(t *testing.T) {
 	ctx := context.Background()
 
 	tDone := seedTask(t, svc, []int64{1001})
+	tCancel := seedTask(t, svc, []int64{1001, 1002})
 	tFail := seedTask(t, svc, []int64{1002})
 	tPend := seedTask(t, svc, []int64{1003})
 
 	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status = 'completed' WHERE id = ?", tDone.ID)
+	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status = 'cancelled' WHERE id = ?", tCancel.ID)
 	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status = 'failed' WHERE id = ?", tFail.ID)
 
 	now := time.Now().UnixMilli()
@@ -788,6 +790,7 @@ func TestPurgeByStatusDeletesAllRelatedRowsAndRejectsActive(t *testing.T) {
 		svc.recordEvent(ctx, taskID, StatusCompleted, "test")
 	}
 	seedRelated(tDone.ID)
+	seedRelated(tCancel.ID)
 	seedRelated(tFail.ID)
 	seedRelated(tPend.ID)
 
@@ -796,13 +799,13 @@ func TestPurgeByStatusDeletesAllRelatedRowsAndRejectsActive(t *testing.T) {
 		t.Fatal("應拒絕清除 pending 任務")
 	}
 
-	// 清除已完成任務
-	res, err := svc.PurgeByStatus(ctx, []Status{StatusCompleted})
+	// 清除已完成與已取消任務
+	res, err := svc.PurgeByStatus(ctx, []Status{StatusCompleted, StatusCancelled})
 	if err != nil {
-		t.Fatalf("PurgeByStatus(completed) 失敗: %v", err)
+		t.Fatalf("PurgeByStatus(completed, cancelled) 失敗: %v", err)
 	}
-	if res.DeletedTasks != 1 || res.DeletedItems != 1 || res.DeletedUploads != 1 || res.DeletedArchives != 1 || res.DeletedEvents == 0 {
-		t.Fatalf("清除已完成統計不符: %+v", res)
+	if res.DeletedTasks != 2 || res.DeletedItems != 3 || res.DeletedUploads != 2 || res.DeletedArchives != 2 || res.DeletedEvents == 0 {
+		t.Fatalf("清除已完成／已取消統計不符: %+v", res)
 	}
 
 	countFor := func(table string, taskID int64) int {
@@ -816,9 +819,10 @@ func TestPurgeByStatusDeletesAllRelatedRowsAndRejectsActive(t *testing.T) {
 		}
 		return n
 	}
-	if countFor("tasks", tDone.ID) != 0 || countFor("task_items", tDone.ID) != 0 ||
-		countFor("uploads", tDone.ID) != 0 || countFor("events", tDone.ID) != 0 {
-		t.Fatal("已完成任務或其關聯記錄未從資料庫徹底刪除")
+	if countFor("tasks", tDone.ID) != 0 || countFor("tasks", tCancel.ID) != 0 ||
+		countFor("task_items", tDone.ID) != 0 || countFor("task_items", tCancel.ID) != 0 ||
+		countFor("uploads", tDone.ID) != 0 || countFor("events", tCancel.ID) != 0 {
+		t.Fatal("已完成或已取消任務及其關聯記錄未從資料庫徹底刪除")
 	}
 	if countFor("tasks", tFail.ID) != 1 || countFor("tasks", tPend.ID) != 1 {
 		t.Fatal("不應誤刪失敗或待處理任務")
