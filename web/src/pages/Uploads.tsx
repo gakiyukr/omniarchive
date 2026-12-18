@@ -261,13 +261,13 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
   );
 }
 
-// Uploads 頁：上傳記錄、速度、重試（架構 §9.1）。
-export default function Uploads() {
+// 上傳記錄列表獨立為子元件：讓 3 秒進度輪詢僅重繪記錄表，
+// 絕不波及上方的預設目標表單與 rclone 可視化／原始 INI 編輯器。
+function UploadRecordsSection() {
   const [rows, setRows] = useState<UploadRow[]>([]);
   const [filter, setFilter] = useState("");
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
-  const [remotesVersion, setRemotesVersion] = useState(0);
   const pageSize = 50;
 
   const load = useCallback(async () => {
@@ -321,10 +321,6 @@ export default function Uploads() {
 
   return (
     <div className="space-y-4">
-      <h1 className="text-lg font-semibold">上傳</h1>
-      <UploadTargetSettings reloadKey={remotesVersion} />
-      <RcloneConfigEditor onChanged={() => setRemotesVersion((v) => v + 1)} />
-
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-base font-semibold">上傳記錄</h2>
@@ -445,6 +441,21 @@ export default function Uploads() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// Uploads 頁：預設目標 + rclone 配置編輯器 + 獨立輪詢的上傳記錄表。
+export default function Uploads() {
+  const [remotesVersion, setRemotesVersion] = useState(0);
+  const bumpRemotes = useCallback(() => setRemotesVersion((v) => v + 1), []);
+
+  return (
+    <div className="space-y-4">
+      <h1 className="text-lg font-semibold">上傳</h1>
+      <UploadTargetSettings reloadKey={remotesVersion} />
+      <RcloneConfigEditor onChanged={bumpRemotes} />
+      <UploadRecordsSection />
     </div>
   );
 }

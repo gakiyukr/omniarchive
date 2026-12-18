@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import {
@@ -655,22 +655,33 @@ function RawIniModal({
   const [configPath, setConfigPath] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
+  // 僅在彈窗開啟時讀取一次原始 INI；絕不依賴父層回調引用，避免背景輪詢把使用者編輯內容清空。
   useEffect(() => {
     if (!open) return;
+    let alive = true;
     setLoading(true);
     api
       .get<RcloneRawConfig>("/api/rclone/config/raw")
       .then((res) => {
+        if (!alive) return;
         setContent(res.content ?? "");
         setConfigPath(res.config_path ?? "");
       })
       .catch((e: any) => {
+        if (!alive) return;
         notify.error(e.message);
-        onClose();
+        onCloseRef.current();
       })
-      .finally(() => setLoading(false));
-  }, [open, onClose]);
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open]);
 
   const save = async () => {
     setSaving(true);
@@ -766,6 +777,9 @@ export default function RcloneConfigEditor({
     setTestResults({});
     onChanged?.();
   };
+
+  const closeForm = useCallback(() => setFormOpen(false), []);
+  const closeRaw = useCallback(() => setRawOpen(false), []);
 
   const openCreate = () => {
     setFormMode("create");
@@ -1012,13 +1026,13 @@ export default function RcloneConfigEditor({
         open={formOpen}
         mode={formMode}
         initial={editing}
-        onClose={() => setFormOpen(false)}
+        onClose={closeForm}
         onSaved={handleSaved}
       />
 
       <RawIniModal
         open={rawOpen}
-        onClose={() => setRawOpen(false)}
+        onClose={closeRaw}
         onSaved={handleSaved}
       />
 

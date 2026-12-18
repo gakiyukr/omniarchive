@@ -150,13 +150,15 @@ function RulesTab() {
       setRules(rRes.items ?? []);
       const names = (rcRes.remotes ?? []).map((x) => x.name);
       setRemotes(names);
-      if (!presetRemote && names.length > 0) setPresetRemote(names[0]);
+      if (names.length > 0) {
+        setPresetRemote((cur) => cur || names[0]);
+      }
     } catch (e: any) {
       notify.error(e.message);
     } finally {
       setLoading(false);
     }
-  }, [presetRemote]);
+  }, []);
 
   useEffect(() => {
     load();

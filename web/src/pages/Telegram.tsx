@@ -778,7 +778,7 @@ function ChatList({ onLoggedOut }: { onLoggedOut: () => void }) {
     try {
       const r = await api.post<{ synced: number }>("/api/chats/sync");
       await load();
-      alert(`同步完成：${r.synced} 個聊天`);
+      notify.success(`同步完成：${r.synced} 個聊天`);
     } catch (e: any) {
       setError(e.message);
     } finally {
