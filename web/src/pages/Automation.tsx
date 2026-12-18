@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from "react";
-import { Card } from "@heroui/react/card";
 import {
   Bell,
   Bot,
@@ -25,9 +24,11 @@ import Modal, {
   inputClass,
   primaryBtn,
   secondaryBtn,
-  selectClass,
 } from "../components/Modal";
 import { notify } from "../components/toast-provider";
+import { Card } from "../components/ui/card";
+import { Checkbox } from "../components/ui/checkbox";
+import { CustomSelect } from "../components/ui/select";
 import { navigatePath, parseRoute, subscribeRoute } from "../lib/router";
 
 type Tab = "rules" | "parsers" | "webhooks" | "bot";
@@ -383,15 +384,15 @@ function RulesTab() {
             />
           </Field>
           <Field label="匹配類型">
-            <select
-              className={selectClass}
+            <CustomSelect
               value={form.rule_type}
-              onChange={(e) => setForm({ ...form, rule_type: e.target.value })}
-            >
-              <option value="filename_regex">檔名正則（filename_regex）</option>
-              <option value="message_regex">訊息正文正則（message_regex）</option>
-              <option value="is_album">是否相冊組（is_album）</option>
-            </select>
+              onValueChange={(v) => setForm({ ...form, rule_type: v })}
+              options={[
+                { value: "filename_regex", label: "檔名正則（filename_regex）" },
+                { value: "message_regex", label: "訊息正文正則（message_regex）" },
+                { value: "is_album", label: "是否相冊組（is_album）" },
+              ]}
+            />
           </Field>
           <Field
             label={
@@ -436,39 +437,33 @@ function RulesTab() {
         </div>
 
         <div className="flex flex-wrap gap-4 pt-1 text-xs text-soft">
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
+          <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox
               checked={form.enabled}
-              onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+              onCheckedChange={(c) => setForm({ ...form, enabled: c })}
             />
-            啟用此規則
+            <span>啟用此規則</span>
           </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
+          <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox
               checked={form.extract}
-              onChange={(e) => setForm({ ...form, extract: e.target.checked })}
+              onCheckedChange={(c) => setForm({ ...form, extract: c })}
             />
-            自動解壓壓縮包
+            <span>自動解壓壓縮包</span>
           </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
+          <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox
               checked={form.keep_local}
-              onChange={(e) =>
-                setForm({ ...form, keep_local: e.target.checked })
-              }
+              onCheckedChange={(c) => setForm({ ...form, keep_local: c })}
             />
-            上傳後保留本機檔案
+            <span>上傳後保留本機檔案</span>
           </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
+          <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox
               checked={form.stream}
-              onChange={(e) => setForm({ ...form, stream: e.target.checked })}
+              onCheckedChange={(c) => setForm({ ...form, stream: c })}
             />
-            流式直傳雲端（零磁碟落地）
+            <span>流式直傳雲端（零磁碟落地）</span>
           </label>
         </div>
       </Modal>
@@ -803,13 +798,12 @@ function ParsersTab() {
             placeholder={`registerParser({\n  metadata: { name: "my-site", version: "1.0.0", apiVersion: "1", description: "..." },\n  canHandle: function(url) { return false; },\n  parse: function(url) { return { title: "", resources: [] }; }\n});`}
           />
           <div className="flex items-center justify-between">
-            <label className="flex items-center gap-1.5 text-xs text-soft">
-              <input
-                type="checkbox"
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
+              <Checkbox
                 checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
+                onCheckedChange={(c) => setEnabled(c)}
               />
-              保存後立即啟用
+              <span>保存後立即啟用</span>
             </label>
             <button
               type="button"
@@ -1040,14 +1034,14 @@ function WebhooksTab() {
             />
           </Field>
           <Field label="管道類型">
-            <select
-              className={selectClass}
+            <CustomSelect
               value={form.kind}
-              onChange={(e) => setForm({ ...form, kind: e.target.value })}
-            >
-              <option value="webhook">HTTP Webhook（POST JSON）</option>
-              <option value="exec">本機腳本（Exec Hook）</option>
-            </select>
+              onValueChange={(v) => setForm({ ...form, kind: v })}
+              options={[
+                { value: "webhook", label: "HTTP Webhook（POST JSON）" },
+                { value: "exec", label: "本機腳本（Exec Hook）" },
+              ]}
+            />
           </Field>
         </div>
 
@@ -1091,25 +1085,23 @@ function WebhooksTab() {
           <span className="block text-xs font-medium text-soft">訂閱事件</span>
           <div className="flex flex-wrap gap-3 text-xs text-soft">
             {ALL_EVENTS.map((ev) => (
-              <label key={ev.key} className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
+              <label key={ev.key} className="flex cursor-pointer items-center gap-2">
+                <Checkbox
                   checked={form.events.includes(ev.key)}
-                  onChange={() => toggleEv(ev.key)}
+                  onCheckedChange={() => toggleEv(ev.key)}
                 />
-                {ev.label}
+                <span>{ev.label}</span>
               </label>
             ))}
           </div>
         </div>
 
-        <label className="flex items-center gap-1.5 text-xs text-soft">
-          <input
-            type="checkbox"
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
+          <Checkbox
             checked={form.enabled}
-            onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+            onCheckedChange={(c) => setForm({ ...form, enabled: c })}
           />
-          啟用此通知管道
+          <span>啟用此通知管道</span>
         </label>
       </Modal>
     </div>
@@ -1192,21 +1184,19 @@ function BotConfigTab() {
         </Card.Header>
         <Card.Content className="space-y-4">
           <div className="flex flex-wrap gap-6 text-sm text-soft">
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
+            <label className="flex cursor-pointer items-center gap-2">
+              <Checkbox
                 checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
+                onCheckedChange={(c) => setEnabled(c)}
               />
-              啟用 Bot 遙控器
+              <span>啟用 Bot 遙控器</span>
             </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
+            <label className="flex cursor-pointer items-center gap-2">
+              <Checkbox
                 checked={notifyEnabled}
-                onChange={(e) => setNotifyEnabled(e.target.checked)}
+                onCheckedChange={(c) => setNotifyEnabled(c)}
               />
-              任務完成／失敗時主動私訊通知管理員
+              <span>任務完成／失敗時主動私訊通知管理員</span>
             </label>
           </div>
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { Button } from "@heroui/react/button";
-import { Card } from "@heroui/react/card";
+import { Button } from "../components/ui/button";
+import { Card } from "../components/ui/card";
 import { ArrowRightLeft, FolderOpen, RefreshCw, RotateCcw, Upload } from "lucide-react";
 import { api, humanBytes, UploadRow } from "../api";
 import { StatusChip } from "../components/chip";

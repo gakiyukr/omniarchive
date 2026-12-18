@@ -1,7 +1,6 @@
 @import "tailwindcss";
-@import "@heroui/react/styles";
 
-/* 語意顏色 token 與黑白單色 HeroUI 3 覆寫 */
+/* 語意設計 Token：極簡高對比亮暗雙主題（零外部 UI 框架樣式衝突） */
 @theme inline {
   --font-sans: "Inter", "Noto Sans TC", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
@@ -23,49 +22,81 @@
   --color-btn-hover: var(--c-btn-hover);
 }
 
-/* 淺色（預設）：HeroUI --accent 覆寫為近黑，衍生灰階 */
+/* 淺色主題（預設） */
 :root,
 html.light,
 [data-theme="light"] {
-  --accent: oklch(0.145 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --c-app: #f4f5f7;
+  --c-app: #f5f6f8;
   --c-panel: #ffffff;
-  --c-panel2: #eef0f3;
-  --c-panel2h: #e2e5ea;
-  --c-line: #e3e6eb;
+  --c-panel2: #f0f2f5;
+  --c-panel2h: #e4e7ec;
+  --c-line: #e2e6ec;
   --c-input: #ffffff;
-  --c-main: #141414;
-  --c-soft: #4a5058;
+  --c-main: #111827;
+  --c-soft: #4b5563;
   --c-dim: #6b7280;
-  --c-dim2: #98a0a8;
-  --c-btn: #141414;
+  --c-dim2: #9ca3af;
+  --c-btn: #111827;
   --c-btn-text: #ffffff;
-  --c-btn-hover: #2d2d2d;
+  --c-btn-hover: #272f3f;
   color-scheme: light;
 }
 
-/* 深色：HeroUI --accent 反轉為近白 */
+/* 深色主題 */
 html.dark,
 [data-theme="dark"] {
-  --accent: oklch(0.922 0 0);
-  --accent-foreground: oklch(0.145 0 0);
-  --c-app: #0a0a0a;
-  --c-panel: #171717;
-  --c-panel2: #262626;
-  --c-panel2h: #404040;
-  --c-line: #262626;
-  --c-input: #1f1f1f;
-  --c-main: #ededed;
-  --c-soft: #a3a3a3;
-  --c-dim: #737373;
-  --c-dim2: #525252;
-  --c-btn: #ededed;
-  --c-btn-text: #141414;
+  --c-app: #0b0c0e;
+  --c-panel: #14161a;
+  --c-panel2: #1e2128;
+  --c-panel2h: #2b303a;
+  --c-line: #272b34;
+  --c-input: #191c22;
+  --c-main: #f3f4f6;
+  --c-soft: #a1a8b3;
+  --c-dim: #7b8391;
+  --c-dim2: #555c68;
+  --c-btn: #f3f4f6;
+  --c-btn-text: #111827;
   --c-btn-hover: #ffffff;
   color-scheme: dark;
 }
 
+html,
 body {
   @apply bg-app text-main font-sans antialiased;
+  overflow-x: clip;
+}
+
+/* 美化深淺色捲軸 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line) transparent;
+}
+
+@keyframes tgarch-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes tgarch-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-fade-in {
+  animation: tgarch-fade-in 0.14s ease-out both;
+}
+
+.animate-pop-in {
+  animation: tgarch-pop-in 0.16s cubic-bezier(0.16, 1, 0.3, 1) both;
 }

@@ -1,1 +1,1 @@
-export { Table } from "@heroui/react/table";
+export { Table } from "./ui/table";

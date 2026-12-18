@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Button } from "@heroui/react/button";
+import { Button } from "../components/ui/button";
 import { Account, api, ChatRow, fmtTime } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
@@ -129,12 +129,13 @@ export default function TelegramPage() {
                 下載任務自動在啟用的賬號間逐任務輪詢分流，攤平 API 調用量避免封號。
               </p>
             </div>
-            <button
-              onClick={() => setAdding((v) => !v)}
-              className="rounded-md bg-sky-600 px-3 py-1.5 text-sm hover:bg-sky-500"
+            <Button
+              variant="primary"
+              size="sm"
+              onPress={() => setAdding((v) => !v)}
             >
               {adding ? "收起登入表單" : "+ 新增賬號"}
-            </button>
+            </Button>
           </div>
 
           {/* 賬號卡片網格 */}

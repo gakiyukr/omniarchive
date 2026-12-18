@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { Card } from "@heroui/react/card";
 import { CheckCircle2, Plus, Trash2, Zap } from "lucide-react";
 import { api, HelperBotRow } from "../api";
 import { StatusChip } from "../components/chip";
-import { inputClass, primaryBtn, secondaryBtn } from "../components/Modal";
 import { notify } from "../components/toast-provider";
+import { Button } from "../components/ui/button";
+import { Card } from "../components/ui/card";
+import { Checkbox } from "../components/ui/checkbox";
+import { Input } from "../components/ui/input";
 
 interface RelaySettingsView {
   relay?: {
@@ -116,80 +118,80 @@ export default function HelperBotsSection() {
   };
 
   return (
-    <Card className="border border-line bg-panel">
+    <Card>
       <Card.Header>
-        <Card.Title className="flex items-center gap-1.5 text-sm font-medium">
-          <Zap className="h-4 w-4 text-amber-400" />
-          Helper Bots 中轉頻道分塊加速池（{bots.filter((b) => b.enabled).length}/{bots.length} 啟用）
+        <Card.Title className="flex items-center gap-1.5">
+          <Zap className="h-4 w-4 text-amber-500" />
+          <span>
+            Helper Bots 中轉頻道分塊加速池（{bots.filter((b) => b.enabled).length}/{bots.length} 啟用）
+          </span>
         </Card.Title>
-        <Card.Description className="text-xs text-dim">
+        <Card.Description>
           設定一個私有中轉頻道並將下方 ≥ 2 個輔助 Bot 加入為管理員後，超過門檻大小的大檔會先轉發至中轉頻道，由多 Bot 並行分塊下載後自動刪除中轉訊息（禁止轉發的受限頻道將自動回退原單帳號下載）。
         </Card.Description>
       </Card.Header>
       <Card.Content className="space-y-4">
-        <div className="grid gap-3 rounded-lg border border-line bg-panel2/40 p-3 sm:grid-cols-3">
-          <label className="space-y-1 text-xs">
-            <span className="block text-soft">中轉頻道 ID（如 -1001234567890）</span>
-            <input
-              className={inputClass}
+        <div className="grid gap-3 rounded-xl border border-line bg-panel2/40 p-3.5 sm:grid-cols-3">
+          <div className="space-y-1.5 text-xs">
+            <span className="block font-medium text-soft">中轉頻道 ID（如 -1001234567890）</span>
+            <Input
               value={channelID}
               onChange={(e) => setChannelID(e.target.value)}
               placeholder="-100..."
             />
-          </label>
-          <label className="space-y-1 text-xs">
-            <span className="block text-soft">啟用加速門檻（MB）</span>
-            <input
+          </div>
+          <div className="space-y-1.5 text-xs">
+            <span className="block font-medium text-soft">啟用加速門檻（MB）</span>
+            <Input
               type="number"
-              className={inputClass}
               value={minSizeMB}
               onChange={(e) => setMinSizeMB(Number(e.target.value) || 50)}
             />
-          </label>
+          </div>
           <div className="flex flex-col justify-between gap-2 text-xs">
-            <label className="flex items-center gap-1.5 pt-4 text-soft">
-              <input
-                type="checkbox"
+            <label className="flex cursor-pointer items-center gap-2 pt-5 text-soft">
+              <Checkbox
                 checked={keepMessages}
-                onChange={(e) => setKeepMessages(e.target.checked)}
+                onCheckedChange={(c) => setKeepMessages(c)}
               />
-              下載後保留中轉訊息（預設自動清理）
+              <span>下載後保留中轉訊息（預設自動清理）</span>
             </label>
-            <button
-              type="button"
-              disabled={busy}
-              className={`${primaryBtn} self-start text-xs`}
-              onClick={saveRelaySettings}
+            <Button
+              size="sm"
+              variant="primary"
+              className="self-start"
+              isDisabled={busy}
+              onPress={saveRelaySettings}
             >
               保存中轉設定
-            </button>
+            </Button>
           </div>
         </div>
 
         {/* 新增 Helper Bot 表單 */}
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            className={`${inputClass} w-40`}
+          <Input
+            className="w-40"
             value={label}
             onChange={(e) => setLabel(e.target.value)}
             placeholder="備註名（如 Bot-1）"
           />
-          <input
+          <Input
             type="password"
-            className={`${inputClass} min-w-60 flex-1`}
+            className="min-w-60 flex-1"
             value={token}
             onChange={(e) => setToken(e.target.value)}
             placeholder="Helper Bot Token（AES-GCM 加密儲存）"
           />
-          <button
-            type="button"
-            disabled={busy}
-            className={`${primaryBtn} inline-flex items-center gap-1 text-xs`}
-            onClick={addBot}
+          <Button
+            size="sm"
+            variant="primary"
+            isDisabled={busy}
+            onPress={addBot}
           >
             <Plus className="h-3.5 w-3.5" />
-            新增 Helper Bot
-          </button>
+            <span>新增 Helper Bot</span>
+          </Button>
         </div>
 
         {/* Bot 清單 */}
@@ -202,10 +204,10 @@ export default function HelperBotsSection() {
             {bots.map((b) => (
               <div
                 key={b.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-panel2/30 px-3 py-2 text-xs"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-panel2/30 px-3.5 py-2.5 text-xs"
               >
-                <div className="flex items-center gap-2">
-                  <span className="font-medium text-main">{b.label}</span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-medium text-main">{b.label}</span>
                   {b.username && <span className="text-dim">@{b.username}</span>}
                   <StatusChip
                     status={b.enabled ? "enabled" : "disabled"}
@@ -213,28 +215,21 @@ export default function HelperBotsSection() {
                   />
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    className={`${secondaryBtn} inline-flex items-center gap-1 px-2 py-1 text-xs`}
-                    onClick={() => testBot(b)}
-                  >
+                  <Button size="sm" variant="secondary" onPress={() => testBot(b)}>
                     <CheckCircle2 className="h-3 w-3" />
-                    驗證
-                  </button>
-                  <button
-                    type="button"
-                    className={`${secondaryBtn} px-2 py-1 text-xs`}
-                    onClick={() => toggleBot(b)}
-                  >
+                    <span>驗證</span>
+                  </Button>
+                  <Button size="sm" variant="secondary" onPress={() => toggleBot(b)}>
                     {b.enabled ? "停用" : "啟用"}
-                  </button>
-                  <button
-                    type="button"
-                    className="rounded-lg border border-red-500/30 p-1 text-red-400 hover:bg-red-500/10"
-                    onClick={() => delBot(b.id)}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-red-500 hover:bg-red-500/10 hover:text-red-500"
+                    onPress={() => delBot(b.id)}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  </Button>
                 </div>
               </div>
             ))}

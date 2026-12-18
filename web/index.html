@@ -4,22 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>tg-archive 管理介面</title>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
-    <script>
-      // 主題防閃爍：React 掛載前先行設定（支援 .light/.dark 與 data-theme）
-      (function () {
-        var saved = localStorage.getItem("tgarch_theme");
-        var theme =
-          saved === "dark" || saved === "light"
-            ? saved
-            : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
-              ? "dark"
-              : "light";
-        document.documentElement.classList.add(theme);
-        document.documentElement.setAttribute("data-theme", theme);
-      })();
-    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

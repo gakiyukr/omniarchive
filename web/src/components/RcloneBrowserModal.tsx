@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, File, Folder, FolderUp, RefreshCw } from "lucide-react";
 import { api, humanBytes, RemoteEntry } from "../api";
-import Modal, { primaryBtn, secondaryBtn, selectClass } from "./Modal";
+import Modal from "./Modal";
 import { notify } from "./toast-provider";
+import { Button } from "./ui/button";
+import { Checkbox } from "./ui/checkbox";
+import { CustomSelect } from "./ui/select";
 
 interface RcloneBrowserModalProps {
   open: boolean;
@@ -30,11 +33,15 @@ export default function RcloneBrowserModal({
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [errMsg, setErrMsg] = useState("");
+  const prevOpenRef = useRef(false);
 
+  // 僅在彈窗從關閉變開啟的瞬間初始化目標，避免父元件定時輪詢導致使用者瀏覽到一半跳回根目錄
   useEffect(() => {
-    if (!open) return;
-    setRemote(initialRemote || remotes[0] || "");
-    setPath(initialPath.replace(/^\/+|\/+$/g, ""));
+    if (open && !prevOpenRef.current) {
+      setRemote(initialRemote || remotes[0] || "");
+      setPath(initialPath.replace(/^\/+|\/+$/g, ""));
+    }
+    prevOpenRef.current = open;
   }, [open, initialRemote, initialPath, remotes]);
 
   const load = useCallback(async (r: string, p: string, onlyDirs: boolean) => {
@@ -92,6 +99,11 @@ export default function RcloneBrowserModal({
     onClose();
   };
 
+  const remoteOptions =
+    remotes.length > 0
+      ? remotes.map((r) => ({ value: r, label: r }))
+      : [{ value: "", label: "（無可用 Remote）", disabled: true }];
+
   return (
     <Modal
       open={open}
@@ -101,62 +113,51 @@ export default function RcloneBrowserModal({
       size="lg"
       footer={
         <>
-          <button type="button" className={secondaryBtn} onClick={onClose}>
+          <Button variant="secondary" onPress={onClose}>
             取消
-          </button>
-          <button
-            type="button"
-            className={primaryBtn}
-            disabled={!remote}
-            onClick={handleConfirm}
-          >
+          </Button>
+          <Button variant="primary" isDisabled={!remote} onPress={handleConfirm}>
             選定此目錄（{remote ? `${remote}:${path || "/"}` : "-"}）
-          </button>
+          </Button>
         </>
       }
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <select
-          className={`${selectClass} w-44`}
+      <div className="flex flex-wrap items-center gap-3">
+        <CustomSelect
+          className="w-48"
           value={remote}
-          onChange={(e) => {
-            setRemote(e.target.value);
+          options={remoteOptions}
+          onValueChange={(v) => {
+            setRemote(v);
             setPath("");
           }}
-        >
-          {remotes.length === 0 && <option value="">（無可用 Remote）</option>}
-          {remotes.map((r) => (
-            <option key={r} value={r}>
-              {r}
-            </option>
-          ))}
-        </select>
+        />
 
-        <label className="flex items-center gap-1.5 text-xs text-soft">
-          <input
-            type="checkbox"
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
+          <Checkbox
             checked={dirsOnly}
-            onChange={(e) => setDirsOnly(e.target.checked)}
+            onCheckedChange={(c) => setDirsOnly(c)}
           />
-          僅顯示資料夾
+          <span>僅顯示資料夾</span>
         </label>
 
-        <button
-          type="button"
-          className={`${secondaryBtn} ml-auto inline-flex items-center gap-1 text-xs`}
-          disabled={loading || !remote}
-          onClick={() => load(remote, path, dirsOnly)}
+        <Button
+          size="sm"
+          variant="secondary"
+          className="ml-auto"
+          isDisabled={loading || !remote}
+          onPress={() => load(remote, path, dirsOnly)}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          重新整理
-        </button>
+          <span>重新整理</span>
+        </Button>
       </div>
 
       {/* 麵包屑導覽 */}
-      <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-panel2/50 px-3 py-1.5 text-xs">
+      <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-panel2/50 px-3 py-2 text-xs">
         <button
           type="button"
-          className="font-medium text-main hover:underline"
+          className="cursor-pointer font-medium text-main hover:underline"
           onClick={() => setPath("")}
         >
           {remote || "根目錄"}:
@@ -166,7 +167,7 @@ export default function RcloneBrowserModal({
             <ChevronRight className="h-3 w-3 text-dim" />
             <button
               type="button"
-              className="text-soft hover:text-main hover:underline"
+              className="cursor-pointer text-soft hover:text-main hover:underline"
               onClick={() => setPath(segments.slice(0, idx + 1).join("/"))}
             >
               {seg}
@@ -176,17 +177,17 @@ export default function RcloneBrowserModal({
       </div>
 
       {errMsg && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500 dark:text-red-400">
           {errMsg}
         </div>
       )}
 
-      <div className="max-h-72 overflow-y-auto rounded-lg border border-line divide-y divide-line">
+      <div className="max-h-72 overflow-y-auto divide-y divide-line rounded-xl border border-line">
         {path !== "" && (
           <button
             type="button"
             onClick={goParent}
-            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-soft hover:bg-panel2"
+            className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs text-soft transition-colors hover:bg-panel2"
           >
             <FolderUp className="h-4 w-4 text-dim" />
             <span>..（返回上一層）</span>
@@ -203,7 +204,7 @@ export default function RcloneBrowserModal({
           entries.map((entry) => (
             <div
               key={entry.path || entry.name}
-              className={`flex items-center justify-between px-3 py-2 text-xs ${
+              className={`flex min-w-0 items-center justify-between px-3 py-2 text-xs transition-colors ${
                 entry.is_dir ? "cursor-pointer hover:bg-panel2" : "text-soft"
               }`}
               onClick={() => {
@@ -212,11 +213,11 @@ export default function RcloneBrowserModal({
             >
               <div className="flex min-w-0 items-center gap-2">
                 {entry.is_dir ? (
-                  <Folder className="h-4 w-4 shrink-0 text-amber-400" />
+                  <Folder className="h-4 w-4 shrink-0 text-amber-500" />
                 ) : (
                   <File className="h-4 w-4 shrink-0 text-dim" />
                 )}
-                <span className="truncate font-medium text-main">{entry.name}</span>
+                <span className="min-w-0 truncate font-medium text-main">{entry.name}</span>
               </div>
               <span className="ml-3 shrink-0 text-dim">
                 {entry.is_dir ? "資料夾" : humanBytes(entry.size)}

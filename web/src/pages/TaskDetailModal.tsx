@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button } from "@heroui/react/button";
+import { Button } from "../components/ui/button";
 import {
   api,
   fmtTime,
@@ -118,6 +118,7 @@ export default function TaskDetailModal({
   );
 
   return (
+    <>
     <Modal
       open={taskId !== null}
       onClose={onClose}
@@ -331,29 +332,31 @@ export default function TaskDetailModal({
         }}
         onClose={() => setConfirmCancelOpen(false)}
       />
-      <Modal
-        open={metaPreview !== null}
-        onClose={() => setMetaPreview(null)}
-        title={`元資料 Sidecar：${metaPreview?.name ?? ""}`}
-        size="lg"
-        footer={
-          <Button variant="secondary" onPress={() => setMetaPreview(null)}>
-            關閉
-          </Button>
-        }
-      >
-        <pre className="max-h-96 overflow-auto rounded-lg border border-line bg-panel2/60 p-3 font-mono text-xs text-main">
-          {metaPreview
-            ? (() => {
-                try {
-                  return JSON.stringify(JSON.parse(metaPreview.raw), null, 2);
-                } catch {
-                  return metaPreview.raw;
-                }
-              })()
-            : ""}
-        </pre>
-      </Modal>
     </Modal>
+    <Modal
+      open={metaPreview !== null}
+      onClose={() => setMetaPreview(null)}
+      title={`元資料 Sidecar：${metaPreview?.name ?? ""}`}
+      size="lg"
+      zIndex={70}
+      footer={
+        <Button variant="secondary" onPress={() => setMetaPreview(null)}>
+          關閉
+        </Button>
+      }
+    >
+      <pre className="max-h-96 overflow-auto rounded-lg border border-line bg-panel2/60 p-3 font-mono text-xs text-main">
+        {metaPreview
+          ? (() => {
+              try {
+                return JSON.stringify(JSON.parse(metaPreview.raw), null, 2);
+              } catch {
+                return metaPreview.raw;
+              }
+            })()
+          : ""}
+      </pre>
+    </Modal>
+    </>
   );
 }

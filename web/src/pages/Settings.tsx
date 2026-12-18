@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
-import { Button } from "@heroui/react/button";
-import { Card } from "@heroui/react/card";
 import { DownloadCloud, RefreshCw } from "lucide-react";
 import { api, UpdateCheckResult } from "../api";
 import { StatusChip } from "../components/chip";
-import { inputClass, selectClass } from "../components/Modal";
 import { notify } from "../components/toast-provider";
+import { Button } from "../components/ui/button";
+import { Card } from "../components/ui/card";
+import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
+import { CustomSelect } from "../components/ui/select";
+import { Textarea } from "../components/ui/textarea";
 
 interface SettingsView {
   upload: { config_mode: string; transfers: number; bwlimit: string };
@@ -163,8 +165,8 @@ export default function SettingsPage() {
 
       {/* 系統一鍵線上自我更新 */}
       <Card className="border border-line bg-panel">
-        <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-2">
-          <div>
+        <Card.Header className="flex flex-row items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
             <Card.Title className="text-sm font-medium">
               系統線上更新（GitHub Releases）
             </Card.Title>
@@ -247,12 +249,11 @@ export default function SettingsPage() {
             <Label htmlFor="archive.save_metadata" className="text-sm font-normal text-main">
               預設寫入元資料 Sidecar（.meta.json，含 #標籤 與原帖連結）
             </Label>
-            <input
+            <Checkbox
               id="archive.save_metadata"
-              type="checkbox"
               checked={Boolean(settings.archive?.save_metadata)}
-              onChange={(e) =>
-                save("archive.save_metadata", String(e.target.checked))
+              onCheckedChange={(checked) =>
+                save("archive.save_metadata", String(checked))
               }
             />
           </div>
@@ -266,16 +267,17 @@ export default function SettingsPage() {
             <Label htmlFor="archive.conflict_policy" className="text-sm font-normal text-main">
               同名檔案衝突策略
             </Label>
-            <select
+            <CustomSelect
               id="archive.conflict_policy"
-              className={`${selectClass} w-60`}
+              className="w-60"
               value={settings.archive?.conflict_policy || "rename"}
-              onChange={(e) => save("archive.conflict_policy", e.target.value)}
-            >
-              <option value="rename">自動重命名（_1 / _2 保留雙方）</option>
-              <option value="overwrite">覆蓋既有檔案（overwrite）</option>
-              <option value="skip">跳過已存在檔案（skip / --ignore-existing）</option>
-            </select>
+              onValueChange={(v) => save("archive.conflict_policy", v)}
+              options={[
+                { value: "rename", label: "自動重命名（_1 / _2 保留雙方）" },
+                { value: "overwrite", label: "覆蓋既有檔案（overwrite）" },
+                { value: "skip", label: "跳過已存在檔案（skip）" },
+              ]}
+            />
           </div>
         </Card.Content>
       </Card>
@@ -301,10 +303,10 @@ export default function SettingsPage() {
             <Label htmlFor="ytdlp.proxies" className="text-sm font-normal text-main">
               yt-dlp 代理輪換清單（每行一個，如 http://127.0.0.1:7890 或 socks5://...）
             </Label>
-            <textarea
+            <Textarea
               id="ytdlp.proxies"
               rows={3}
-              className={`${inputClass} font-mono text-xs`}
+              className="font-mono text-xs"
               value={proxiesDraft}
               onChange={(e) => setProxiesDraft(e.target.value)}
               onBlur={() => {

@@ -877,16 +877,16 @@ export default function LinkDownload({
                   onChange={(e) => setFilenameTemplate(e.target.value)}
                   placeholder="檔名模板（留空用全域，如 {date}_{msg_id}_{name}{ext}）"
                 />
-                <select
-                  className={inputClass}
+                <CustomSelect
                   value={conflictPolicy}
-                  onChange={(e) => setConflictPolicy(e.target.value)}
-                >
-                  <option value="">衝突策略：沿用全域預設</option>
-                  <option value="rename">自動重命名（rename）</option>
-                  <option value="overwrite">覆蓋既有檔案（overwrite）</option>
-                  <option value="skip">跳過已存在檔案（skip）</option>
-                </select>
+                  onValueChange={setConflictPolicy}
+                  options={[
+                    { value: "", label: "衝突策略：沿用全域預設" },
+                    { value: "rename", label: "自動重命名（rename）" },
+                    { value: "overwrite", label: "覆蓋既有檔案（overwrite）" },
+                    { value: "skip", label: "跳過已存在檔案（skip）" },
+                  ]}
+                />
               </div>
             </div>
           </details>

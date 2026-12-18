@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Button } from "@heroui/react/button";
-import { Card } from "@heroui/react/card";
+import { Button } from "../components/ui/button";
+import { Card } from "../components/ui/card";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -890,32 +890,34 @@ export default function RcloneConfigEditor({
               return (
                 <div
                   key={r.name}
-                  className="flex flex-col justify-between rounded-xl border border-line bg-panel2/40 p-3.5"
+                  className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-line bg-panel2/40 p-3.5"
                 >
-                  <div className="space-y-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="truncate font-mono text-sm font-semibold text-main">
+                  <div className="min-w-0 space-y-2.5">
+                    <div className="flex min-w-0 items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="min-w-0 truncate font-mono text-sm font-semibold text-main">
                             {r.name}
                           </span>
-                          <span className="rounded-md border border-line bg-panel px-1.5 py-0.5 text-[11px] text-soft">
+                          <span className="shrink-0 rounded-md border border-line bg-panel px-1.5 py-0.5 text-[11px] text-soft">
                             {backendBadgeLabel(r)}
                           </span>
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-dim">
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-dim">
                           type = {r.type || "-"}
                         </div>
                       </div>
                     </div>
 
-                    {/* 脫敏參數預覽（最多顯示 6 項，避免單卡過長） */}
+                    {/* 脫敏參數預覽（最多顯示 6 項；強制 min-w-0 杜絕長字串撐爆 Grid 欄位） */}
                     {r.fields.length > 0 && (
-                      <dl className="space-y-1 rounded-lg bg-panel/70 p-2.5 text-xs">
+                      <dl className="min-w-0 space-y-1 overflow-hidden rounded-lg bg-panel/80 p-2.5 text-xs">
                         {r.fields.slice(0, 6).map((f) => (
-                          <div key={f.key} className="flex items-center justify-between gap-2">
-                            <dt className="shrink-0 font-mono text-[11px] text-dim">{f.key}</dt>
-                            <dd className="truncate font-mono text-[11px] text-soft">
+                          <div key={f.key} className="flex min-w-0 items-center justify-between gap-3">
+                            <dt className="max-w-[42%] shrink-0 truncate font-mono text-[11px] text-dim" title={f.key}>
+                              {f.key}
+                            </dt>
+                            <dd className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-soft">
                               {f.sensitive ? (
                                 <span className="text-dim">••••••••（已設定）</span>
                               ) : (

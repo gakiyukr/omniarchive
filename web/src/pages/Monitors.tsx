@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { Button } from "@heroui/react/button";
-import { Card } from "@heroui/react/card";
+import { Button } from "../components/ui/button";
+import { Card } from "../components/ui/card";
 import { Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, fmtTime, MonitorRow, PasswordRow } from "../api";
 import { StatusChip } from "../components/chip";

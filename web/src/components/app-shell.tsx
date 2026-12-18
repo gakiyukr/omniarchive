@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useState } from "react";
-import { Button } from "@heroui/react/button";
+import { Button } from "./ui/button";
 import {
   Archive,
   CloudUpload,
@@ -163,7 +163,7 @@ export function AppShell({
 
       {/* 行動裝置側邊欄遮罩 */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
+        <div className="fixed inset-0 z-40 flex lg:hidden">
           <div
             className="fixed inset-0 bg-black/50"
             onClick={() => setMobileOpen(false)}

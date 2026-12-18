@@ -1,21 +1,32 @@
-import { ReactNode } from "react";
-import { Modal as HeroModal } from "@heroui/react/modal";
+import { ReactNode, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { X } from "lucide-react";
+import { cn } from "../lib/utils";
 
 export interface ModalProps {
   open: boolean;
   onClose: () => void;
   title: string;
   subtitle?: string;
-  size?: "md" | "lg" | "xl";
+  size?: "sm" | "md" | "lg" | "xl";
+  dismissable?: boolean;
+  /** 覆寫 z-index（預設依開啟堆疊層級自動遞增，從 50 起算） */
+  zIndex?: number;
   footer?: ReactNode;
   children: ReactNode;
 }
 
-const SIZE_MAP = {
-  md: "md",
-  lg: "lg",
-  xl: "cover",
-} as const;
+const SIZE_CLASSES: Record<NonNullable<ModalProps["size"]>, string> = {
+  sm: "max-w-md",
+  md: "max-w-lg",
+  lg: "max-w-2xl",
+  xl: "max-w-4xl",
+};
+
+// 全域 Modal 堆疊追蹤：確保多層 Modal 同時開啟時，ESC 僅關閉最頂層、
+// 且只在全部 Modal 關閉後才恢復 document.body 捲動。
+const openModalStack: number[] = [];
+let nextModalToken = 1;
 
 export default function Modal({
   open,
@@ -23,48 +34,119 @@ export default function Modal({
   title,
   subtitle,
   size = "lg",
+  dismissable = true,
+  zIndex,
   footer,
   children,
 }: ModalProps) {
-  return (
-    <HeroModal.Backdrop
-      isOpen={open}
-      onOpenChange={(isOpen) => {
-        if (!isOpen) onClose();
-      }}
+  const tokenRef = useRef<number>(0);
+  const [layerIndex, setLayerIndex] = useState(0);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    const tok = nextModalToken++;
+    tokenRef.current = tok;
+    openModalStack.push(tok);
+    setLayerIndex(openModalStack.length - 1);
+
+    const prevOverflow = document.body.style.overflow;
+    if (openModalStack.length === 1) {
+      document.body.style.overflow = "hidden";
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (openModalStack[openModalStack.length - 1] !== tok) return;
+      if (!dismissable) return;
+      e.preventDefault();
+      onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      const idx = openModalStack.indexOf(tok);
+      if (idx >= 0) openModalStack.splice(idx, 1);
+      if (openModalStack.length === 0) {
+        document.body.style.overflow = prevOverflow || "";
+      }
+    };
+  }, [open, dismissable]);
+
+  if (!open) return null;
+
+  const computedZ = zIndex ?? 50 + layerIndex * 10;
+
+  return createPortal(
+    <div
+      style={{ zIndex: computedZ }}
+      className="animate-fade-in fixed inset-0 flex items-center justify-center p-4 sm:p-6"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
     >
-      <HeroModal.Container
-        size={SIZE_MAP[size]}
-        placement="center"
-        scroll="inside"
+      {/* 半透明背景遮罩 */}
+      <div
+        className="fixed inset-0 bg-black/55 backdrop-blur-[2px]"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget && dismissable) {
+            onClose();
+          }
+        }}
+      />
+
+      {/* 彈窗主體：固定最大高度、內部彈性捲動、絕不遮擋 z-[90] 下拉選單 */}
+      <div
+        className={cn(
+          "animate-pop-in relative flex max-h-[88vh] w-full min-w-0 flex-col overflow-hidden rounded-2xl border border-line bg-panel text-main shadow-2xl ring-1 ring-black/5 dark:ring-white/10",
+          SIZE_CLASSES[size],
+        )}
       >
-        <HeroModal.Dialog className={size === "xl" ? "max-w-4xl" : undefined}>
-          <HeroModal.CloseTrigger />
-          <HeroModal.Header>
-            <HeroModal.Heading>{title}</HeroModal.Heading>
+        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-line px-6 py-4">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-semibold leading-snug text-main">
+              {title}
+            </h2>
             {subtitle && (
-              <p className="mt-0.5 truncate text-xs text-dim">{subtitle}</p>
+              <p className="mt-1 text-xs leading-relaxed text-dim">{subtitle}</p>
             )}
-          </HeroModal.Header>
-          <HeroModal.Body className="space-y-4">{children}</HeroModal.Body>
-          {footer && (
-            <HeroModal.Footer className="flex flex-wrap justify-end gap-2">
-              {footer}
-            </HeroModal.Footer>
+          </div>
+          {dismissable && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="關閉彈窗"
+              className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-dim transition-colors hover:bg-panel2 hover:text-main"
+            >
+              <X className="h-4 w-4" />
+            </button>
           )}
-        </HeroModal.Dialog>
-      </HeroModal.Container>
-    </HeroModal.Backdrop>
+        </div>
+
+        <div className="min-w-0 flex-1 space-y-4 overflow-y-auto px-6 py-5">
+          {children}
+        </div>
+
+        {footer && (
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line bg-panel2/30 px-6 py-3.5">
+            {footer}
+          </div>
+        )}
+      </div>
+    </div>,
+    document.body,
   );
 }
 
 export const inputClass =
-  "w-full rounded-lg border border-line bg-input px-3 py-1.5 text-sm text-main outline-none focus:ring-2 focus:ring-main/25";
+  "flex h-9 w-full min-w-0 rounded-lg border border-line bg-input px-3 py-1.5 text-sm text-main placeholder:text-dim2 outline-none transition-colors focus:border-main/40 focus:ring-2 focus:ring-main/20 disabled:cursor-not-allowed disabled:opacity-50";
 export const selectClass = inputClass;
 export const primaryBtn =
-  "rounded-lg bg-btn px-3 py-1.5 text-sm font-medium text-btn-text transition hover:bg-btn-hover disabled:opacity-50";
+  "inline-flex h-9 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-btn px-3.5 text-sm font-medium text-btn-text transition hover:bg-btn-hover disabled:pointer-events-none disabled:opacity-45";
 export const secondaryBtn =
-  "rounded-lg border border-line bg-panel px-3 py-1.5 text-sm text-soft transition hover:bg-panel2 disabled:opacity-50";
+  "inline-flex h-9 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-line bg-panel px-3.5 text-sm font-medium text-main transition hover:bg-panel2 disabled:pointer-events-none disabled:opacity-45";
 
 export function Field({
   label,
@@ -76,10 +158,10 @@ export function Field({
   children: ReactNode;
 }) {
   return (
-    <label className="block space-y-1 text-sm">
-      <span className="block text-xs font-medium text-soft">{label}</span>
+    <div className="min-w-0 space-y-1.5 text-sm">
+      <div className="text-xs font-medium text-soft">{label}</div>
       {children}
-      {hint && <span className="block text-xs text-dim">{hint}</span>}
-    </label>
+      {hint && <p className="break-words text-[11px] leading-relaxed text-dim">{hint}</p>}
+    </div>
   );
 }

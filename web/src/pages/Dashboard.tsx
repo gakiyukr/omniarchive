@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Card } from "@heroui/react/card";
+import { Card } from "../components/ui/card";
 import { api, humanBytes, Stats } from "../api";
 import { StatusChip } from "../components/chip";
 import { StatusPage } from "../components/status-page";

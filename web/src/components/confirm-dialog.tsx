@@ -1,5 +1,5 @@
-import { Button } from "@heroui/react/button";
-import { Modal } from "@heroui/react/modal";
+import Modal from "./Modal";
+import { Button } from "./ui/button";
 
 export function ConfirmDialog({
   open,
@@ -23,35 +23,31 @@ export function ConfirmDialog({
   onClose: () => void;
 }) {
   return (
-    <Modal.Backdrop
-      isOpen={open}
-      onOpenChange={(isOpen) => {
-        if (!isOpen && !busy) onClose();
+    <Modal
+      open={open}
+      onClose={() => {
+        if (!busy) onClose();
       }}
-      isDismissable={!busy}
+      dismissable={!busy}
+      title={title}
+      size="sm"
+      zIndex={75}
+      footer={
+        <>
+          <Button variant="secondary" isDisabled={busy} onPress={onClose}>
+            {cancelLabel}
+          </Button>
+          <Button
+            variant={danger ? "danger" : "primary"}
+            isDisabled={busy}
+            onPress={onConfirm}
+          >
+            {busy ? "處理中…" : confirmLabel}
+          </Button>
+        </>
+      }
     >
-      <Modal.Container size="sm" placement="center">
-        <Modal.Dialog>
-          <Modal.Header>
-            <Modal.Heading>{title}</Modal.Heading>
-          </Modal.Header>
-          <Modal.Body>
-            <p className="text-sm text-soft">{description}</p>
-          </Modal.Body>
-          <Modal.Footer className="flex justify-end gap-2">
-            <Button variant="secondary" isDisabled={busy} onPress={onClose}>
-              {cancelLabel}
-            </Button>
-            <Button
-              variant={danger ? "danger" : "primary"}
-              isDisabled={busy}
-              onPress={onConfirm}
-            >
-              {busy ? "處理中…" : confirmLabel}
-            </Button>
-          </Modal.Footer>
-        </Modal.Dialog>
-      </Modal.Container>
-    </Modal.Backdrop>
+      <p className="text-sm leading-relaxed text-soft">{description}</p>
+    </Modal>
   );
 }

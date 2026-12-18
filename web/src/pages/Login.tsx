@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Button } from "@heroui/react/button";
-import { Card } from "@heroui/react/card";
+import { Button } from "../components/ui/button";
+import { Card } from "../components/ui/card";
 import { Lock } from "lucide-react";
 import { api } from "../api";
 import { Input } from "../components/ui/input";

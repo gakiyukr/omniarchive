@@ -1,14 +1,13 @@
 import { useState } from "react";
 import { Sparkles } from "lucide-react";
 import { api, ParseResult } from "../api";
-import {
-  Field,
-  inputClass,
-  primaryBtn,
-  secondaryBtn,
-  selectClass,
-} from "../components/Modal";
+import { Field } from "../components/Modal";
 import { notify } from "../components/toast-provider";
+import { Button } from "../components/ui/button";
+import { Checkbox } from "../components/ui/checkbox";
+import { Input } from "../components/ui/input";
+import { CustomSelect } from "../components/ui/select";
+import { Textarea } from "../components/ui/textarea";
 
 type ExtKind = "ytdlp" | "direct_link" | "aria2";
 
@@ -115,22 +114,21 @@ export default function ExternalDownload({
   };
 
   return (
-    <div className="space-y-3 text-sm">
+    <div className="space-y-4 text-sm">
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="下載引擎">
-          <select
-            className={selectClass}
+          <CustomSelect
             value={kind}
-            onChange={(e) => setKind(e.target.value as ExtKind)}
-          >
-            <option value="ytdlp">yt-dlp（YouTube / B站 / X 等千站音視頻）</option>
-            <option value="direct_link">安全 HTTP 直鏈（SSRF 防護 + 斷點續傳）</option>
-            <option value="aria2">Aria2 JSON-RPC（磁力連結 / 多執行緒直鏈）</option>
-          </select>
+            onValueChange={(v) => setKind(v as ExtKind)}
+            options={[
+              { value: "ytdlp", label: "yt-dlp（YouTube / B站 / X 等千站音視頻）" },
+              { value: "direct_link", label: "安全 HTTP 直鏈（SSRF 防護 + 續傳）" },
+              { value: "aria2", label: "Aria2 JSON-RPC（磁力連結 / 直鏈）" },
+            ]}
+          />
         </Field>
         <Field label="保存資料夾名（本機與雲端共用）">
-          <input
-            className={inputClass}
+          <Input
             value={destName}
             onChange={(e) => setDestName(e.target.value)}
             placeholder="例如：yt_archive_2026"
@@ -142,9 +140,9 @@ export default function ExternalDownload({
         label="下載網址清單（每行一個；直鏈模式可用「URL | 檔名」指定檔名）"
         hint="可點擊下方按鈕先交由已啟用的 JS 解析器插件自動抓取媒體直鏈"
       >
-        <textarea
+        <Textarea
           rows={4}
-          className={`${inputClass} font-mono text-xs`}
+          className="font-mono text-xs"
           value={urlsText}
           onChange={(e) => setUrlsText(e.target.value)}
           placeholder={
@@ -156,92 +154,86 @@ export default function ExternalDownload({
       </Field>
 
       {parsedHint && (
-        <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-400">
+        <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-600 dark:text-emerald-400">
           {parsedHint}
         </p>
       )}
 
       {kind === "ytdlp" && (
-        <div className="grid gap-3 rounded-lg border border-line bg-panel2/40 p-3 sm:grid-cols-2">
+        <div className="grid gap-3 rounded-xl border border-line bg-panel2/40 p-3.5 sm:grid-cols-2">
           <Field label="格式選擇器（選填，對應 yt-dlp -f）">
-            <input
-              className={inputClass}
+            <Input
               value={ytdlpFormat}
               onChange={(e) => setYtdlpFormat(e.target.value)}
               placeholder="留空預設最佳，或填 bestvideo+bestaudio"
             />
           </Field>
           <div className="space-y-2 pt-1">
-            <label className="flex items-center gap-2 text-xs text-soft">
-              <input
-                type="checkbox"
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
+              <Checkbox
                 checked={extractAudio}
-                onChange={(e) => setExtractAudio(e.target.checked)}
+                onCheckedChange={(c) => setExtractAudio(c)}
               />
-              僅抽取音訊（-x）
+              <span>僅抽取音訊（-x）</span>
             </label>
             {extractAudio && (
-              <select
-                className={selectClass}
+              <CustomSelect
                 value={audioFormat}
-                onChange={(e) => setAudioFormat(e.target.value)}
-              >
-                <option value="mp3">mp3</option>
-                <option value="m4a">m4a</option>
-                <option value="opus">opus</option>
-                <option value="flac">flac</option>
-              </select>
+                onValueChange={setAudioFormat}
+                options={[
+                  { value: "mp3", label: "mp3" },
+                  { value: "m4a", label: "m4a" },
+                  { value: "opus", label: "opus" },
+                  { value: "flac", label: "flac" },
+                ]}
+              />
             )}
           </div>
         </div>
       )}
 
       <div className="flex flex-wrap gap-4 text-xs text-soft">
-        <label className="flex items-center gap-1.5">
-          <input
-            type="checkbox"
+        <label className="flex cursor-pointer items-center gap-2">
+          <Checkbox
             checked={autoUpload}
-            onChange={(e) => setAutoUpload(e.target.checked)}
+            onCheckedChange={(c) => setAutoUpload(c)}
           />
-          下載後自動上傳預設 Rclone 目標
+          <span>下載後自動上傳預設 Rclone 目標</span>
         </label>
-        <label className="flex items-center gap-1.5">
-          <input
-            type="checkbox"
+        <label className="flex cursor-pointer items-center gap-2">
+          <Checkbox
             checked={keepLocal}
-            onChange={(e) => setKeepLocal(e.target.checked)}
+            onCheckedChange={(c) => setKeepLocal(c)}
           />
-          上傳後保留本機檔案
+          <span>上傳後保留本機檔案</span>
         </label>
-        <label className="flex items-center gap-1.5">
-          <input
-            type="checkbox"
+        <label className="flex cursor-pointer items-center gap-2">
+          <Checkbox
             checked={extract}
-            onChange={(e) => setExtract(e.target.checked)}
+            onCheckedChange={(c) => setExtract(c)}
           />
-          若為壓縮包自動解壓
+          <span>若為壓縮包自動解壓</span>
         </label>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-        <button
-          type="button"
-          disabled={resolving}
-          className={`${secondaryBtn} inline-flex items-center gap-1.5 text-xs`}
-          onClick={resolveByPlugin}
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={resolving}
+          onPress={resolveByPlugin}
         >
           <Sparkles className="h-3.5 w-3.5" />
-          {resolving ? "插件解析中…" : "用 JS 插件展開直鏈"}
-        </button>
+          <span>{resolving ? "插件解析中…" : "用 JS 插件展開直鏈"}</span>
+        </Button>
 
-        <button
-          type="button"
-          disabled={busy}
-          className={primaryBtn}
-          onClick={submit}
+        <Button
+          variant="primary"
+          isDisabled={busy}
+          onPress={submit}
         >
           {busy ? "建立中…" : "建立外部下載任務"}
-        </button>
+        </Button>
       </div>
     </div>
   );
