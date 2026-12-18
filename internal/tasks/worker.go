@@ -1,0 +1,2001 @@
+package tasks
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gakiyukr/tg-archive/internal/archive"
+	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/tg-archive/internal/telegraph"
+	"github.com/gakiyukr/tg-archive/internal/upload"
+)
+
+// PasswordCandidate 為解壓密碼候選（明文僅存在於進程內存，不入庫不入日誌）。
+type PasswordCandidate struct {
+	ID       int64
+	Password string
+}
+
+// PasswordProvider 提供解壓密碼候選（由 service.PasswordService 實現；
+// 以接口解耦，tasks 包不直接依賴 service 包）。
+type PasswordProvider interface {
+	PasswordCandidates(ctx context.Context, ids []int64) ([]PasswordCandidate, error)
+	MarkPasswordSuccess(ctx context.Context, id int64)
+}
+
+// AccountPool 為逐任務賬號分流接口（由 service.AccountPool 實現；
+// 以接口解耦，tasks 包不直接依賴 database/service）。
+// NextFetcher 輪詢返回 (賬號 ID, Fetcher)；無多賬號或全部不可用時
+// 回 (0, nil, nil)——Worker 回退默認賬號。
+type AccountPool interface {
+	NextFetcher(ctx context.Context) (accountID int64, fetcher telegram.Fetcher, err error)
+}
+
+// Worker 執行任務的各階段（下載 → 解壓；上傳由 M5 擴充）。
+//
+// 執行契約（架構 §6.5）：
+//   - ctx 取消（暫停 / 取消 / 關機）時，項目停在當前管道位置或 failed_*，
+//     已下載的 .part、part_offset、已解壓產物一律保留；
+//   - 已到達 downloaded/extracted/done/skipped 的項目絕不重做；
+//   - 上傳失敗絕不回頭重新下載（R1 由 Retry 的重排規則保證）。
+type Worker struct {
+	mgr telegram.Fetcher
+	svc *Service
+
+	downloadsDir string // <data_dir>/downloads
+	tempDir      string // <data_dir>/tmp（.part 暫存）
+	extractDir   string // <data_dir>/extract（解壓產物根目錄）
+	filesDir     string // 用戶檔案根目錄（dest_name 任務產物落此）
+
+	threads int
+	log     *slog.Logger
+
+	// 解壓階段依賴（archive 任務）；pw 為 nil 表示無密碼庫
+	sevenZipPath   string
+	maxExtractSize int64
+	maxFileCount   int
+	pw             PasswordProvider
+
+	// accounts 為多賬號分流池（nil = 單賬號模式，下載一律用 mgr）。
+	accounts AccountPool
+
+	// 上傳階段依賴（rclone 模板配置；任務 config 提供目標 remote）
+	uploadCfg upload.Config
+
+	// minFreeSpace 為下載目錄最低可用空間（位元組；0 = 不檢查）。
+	minFreeSpace int64
+
+	// httpc 為 Telegraph 圖片等下載用的 HTTP 客戶端（不經 MTProto）。
+	// 設有整體 Timeout，避免異常伺服器用慢串流長時間佔住 worker。
+	httpc *http.Client
+
+	// allowedImageHosts 為額外允許的圖片 host（自建 Telegraph 鏡像 / 測試用）。
+	// 官方站台由 telegraph.AllowedImageHost 判定，此處僅為補充。
+	allowedImageHosts []string
+
+	// finalPathMu 序列化「找空檔名 → 發布檔案」：多個並行任務可能共用同一個
+	// dest_name 資料夾，若 stat 與 rename 之間被另一任務插入同名檔，
+	// Linux 會靜默覆蓋、Windows 會直接報錯。
+	finalPathMu sync.Mutex
+}
+
+// WorkerOptions 為 Worker 構建參數。
+type WorkerOptions struct {
+	DownloadsDir string
+	TempDir      string
+	ExtractDir   string
+	FilesDir     string
+	Threads      int
+	// 解壓相關（archive 任務）
+	SevenZipPath   string
+	MaxExtractSize int64
+	MaxFileCount   int
+	Passwords      PasswordProvider
+	Log            *slog.Logger
+	// Accounts 為多賬號分流池（nil = 單賬號，全部下載用 mgr）。
+	Accounts AccountPool
+	// 上傳相關（rclone 模板；任務 config.target_remote 提供目標）
+	Upload upload.Config
+	// MinFreeSpace 為下載目錄最低可用空間（位元組；0 = 不檢查）
+	MinFreeSpace int64
+	// AllowedImageHosts 為額外允許的 Telegraph 圖片 host（自建鏡像 / 測試用）；
+	// 官方 telegra.ph / telegraph.org 永遠允許，不需列在此處。
+	AllowedImageHosts []string
+}
+
+// NewWorker 建立任務 Worker。
+func NewWorker(mgr telegram.Fetcher, svc *Service, opt WorkerOptions) *Worker {
+	if opt.Threads <= 0 {
+		opt.Threads = 4
+	}
+	if opt.Log == nil {
+		opt.Log = slog.Default()
+	}
+	w := &Worker{
+		mgr:               mgr,
+		svc:               svc,
+		downloadsDir:      opt.DownloadsDir,
+		tempDir:           opt.TempDir,
+		extractDir:        opt.ExtractDir,
+		filesDir:          opt.FilesDir,
+		threads:           opt.Threads,
+		log:               opt.Log,
+		sevenZipPath:      opt.SevenZipPath,
+		maxExtractSize:    opt.MaxExtractSize,
+		maxFileCount:      opt.MaxFileCount,
+		pw:                opt.Passwords,
+		accounts:          opt.Accounts,
+		uploadCfg:         opt.Upload,
+		minFreeSpace:      opt.MinFreeSpace,
+		allowedImageHosts: opt.AllowedImageHosts,
+	}
+	w.httpc = &http.Client{
+		// 整體逾時：避免惡意／異常伺服器用極慢串流長時間佔住 worker
+		Timeout: 3 * time.Minute,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		// 跳轉目標必須通過與初始請求相同的 SSRF / 域名檢查，防止 3xx 繞過
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("telegraph: 重新導向次數過多")
+			}
+			if !w.allowedImageURL(req.URL.String()) {
+				return fmt.Errorf("telegraph: 拒絕重新導向至未允許的 URL %q", req.URL.Hostname())
+			}
+			return nil
+		},
+	}
+	return w
+}
+
+// ErrDiskFull 表示磁碟可用空間低於閾值——任務應「暫停」而非「失敗」
+// （架構風險 #13：等用戶騰出空間後 resume 續跑）。
+var ErrDiskFull = errors.New("tasks: 磁碟可用空間不足")
+
+// RunTask 執行單一任務至當前可完成的所有階段（下載 + 解壓 + 上傳）。
+// 呼叫前任務必須為 PENDING；以原子 Claim 領取（多 Worker 競爭安全）。
+// 回傳 nil 表示任務進入終態或被 context 取消（進度已持久化）。
+func (w *Worker) RunTask(ctx context.Context, taskID int64) error {
+	t, err := w.svc.Get(ctx, taskID)
+	if err != nil {
+		return err
+	}
+
+	// 原子領取：規則 R2 推斷起始階段並直接轉移（競爭失敗者直接返回）
+	start, claimed, err := w.svc.Claim(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return nil
+	}
+
+	// 建立可由 Pause/Cancel 即時中斷的子 context，避免大檔下載、解壓或上傳無法即時停下
+	runCtx, cancel := context.WithCancel(ctx)
+	cancelToken := w.svc.registerCancel(taskID, cancel)
+	defer func() {
+		w.svc.unregisterCancel(taskID, cancelToken)
+		cancel()
+	}()
+
+	// 關閉 Claim 與註冊取消之間的窗口：若 Pause/Cancel 恰在兩者之間生效，
+	// cancelActive 當時找不到登記項，必須在此自行發現並停止，避免繼續執行。
+	if w.taskStopped(runCtx, taskID) {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	// 只有「需要 MTProto 的下載階段」才需要 Fetcher。
+	// Telegraph 圖片、純上傳、解壓/上傳階段都不需要——若全域 mgr 為 nil
+	// （例如只用賬號卡片憑證，或純 Telegraph 部署），不應因此卡住任務。
+	var (
+		accountID int64
+		fetcher   telegram.Fetcher
+	)
+	if start == StatusDownloading && t.Type != TypeTelegraph {
+		accountID, fetcher, err = w.taskFetcher(runCtx, taskID)
+		if err != nil {
+			if runCtx.Err() != nil {
+				return nil
+			}
+			// 沒有可用連線（可能发生在調度後連線才失效）：回到 PENDING 待命，
+			// 而不是標 failed——填入憑證／啟用賬號卡片後即可自動執行。
+			now := time.Now().UnixMilli()
+			_, _ = w.svc.db.ExecContext(ctx,
+				"UPDATE tasks SET status = 'pending', phase = '', error = ?, updated_at = ? WHERE id = ?",
+				err.Error(), now, taskID)
+			w.svc.recordEvent(ctx, taskID, StatusPending, err.Error())
+			return nil
+		}
+	}
+
+	switch start {
+	case StatusDownloading:
+		if err := w.runDownloadPhase(runCtx, taskID, accountID, fetcher); err != nil {
+			return err
+		}
+		if runCtx.Err() != nil {
+			return nil
+		}
+		return w.maybeExtractPhase(runCtx, t)
+	case StatusExtracting:
+		if err := w.runExtractPhase(runCtx, t); err != nil {
+			return err
+		}
+		if runCtx.Err() != nil {
+			return nil
+		}
+		return w.maybeUploadPhase(runCtx, t)
+	case StatusUploading:
+		return w.runUploadPhase(runCtx, t)
+	case StatusCompleted:
+		return nil // Claim 已轉移終態
+	default:
+		return fmt.Errorf("任務 %d 的起始階段為 %s，無對應執行邏輯", taskID, start)
+	}
+}
+
+// taskFetcher 決定本任務的下載賬號：多賬號池輪詢選定並記錄到任務；
+// 無池或無可用賬號時回退默認 mgr（單賬號模式）。兩者都沒有時回錯，
+// 由 RunTask 回退 PENDING 並寫入明確原因，而非回傳 nil 造成 panic。
+func (w *Worker) taskFetcher(ctx context.Context, taskID int64) (int64, telegram.Fetcher, error) {
+	if w.accounts != nil {
+		accID, f, err := w.accounts.NextFetcher(ctx)
+		if err == nil && accID > 0 && f != nil {
+			if err := w.svc.SetAccount(ctx, taskID, accID); err != nil {
+				w.log.Warn("記錄任務賬號失敗", "task_id", taskID, "account_id", accID, "error", err)
+			}
+			w.log.Info("任務已分流至賬號", "task_id", taskID, "account_id", accID)
+			return accID, f, nil
+		}
+		if err != nil {
+			w.log.Warn("賬號分流失敗，回退默認賬號", "task_id", taskID, "error", err)
+		}
+	}
+	if w.mgr != nil {
+		return 0, w.mgr, nil
+	}
+	return 0, nil, fmt.Errorf("telegram: 無可用下載連線（請設定全域 API 憑證或新增並啟用賬號卡片）")
+}
+
+// taskStopped 回報任務是否已被使用者暫停或取消。
+// Worker 在項目／階段交界處檢查 DB 狀態，讓 Web / CLI 的 pause、cancel
+// 能及時生效——否則 worker 會一路跑到下一個 Transition 才發現狀態已變，
+// 並因 paused/cancelled 不在合法轉移表而報錯、任務卡住。
+// 讀取失敗時回 false（由既有錯誤路徑處理，不擅自中斷任務）。
+func (w *Worker) taskStopped(ctx context.Context, taskID int64) bool {
+	t, err := w.svc.Get(ctx, taskID)
+	if err != nil {
+		return false
+	}
+	return t.Status == StatusPaused || t.Status == StatusCancelled
+}
+
+// transitionTask 包裝 Worker 的階段狀態轉移。若因併發的暫停／取消／終態
+// 競爭使目標轉移已不合法，重讀確認任務已停止或已終態時視為乾淨停止，
+// 不再把合法的競爭回報為執行錯誤（避免 RunTask 回錯留下無人處理的任務）。
+func (w *Worker) transitionTask(ctx context.Context, taskID int64, to Status, errMsg string) error {
+	if err := w.svc.Transition(ctx, taskID, to, errMsg); err != nil {
+		if errors.Is(err, ErrInvalidTransition) {
+			if w.taskStopped(context.Background(), taskID) {
+				return nil
+			}
+			if t, gerr := w.svc.Get(context.Background(), taskID); gerr == nil {
+				switch t.Status {
+				case StatusCompleted, StatusFailed, StatusCancelled:
+					return nil
+				}
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// runDownloadPhase 執行下載階段（逐項處理，單項失敗不中斷）。
+func (w *Worker) runDownloadPhase(ctx context.Context, taskID, accountID int64, fetcher telegram.Fetcher) error {
+	t, err := w.svc.Get(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if t.Config.RetryItemID > 0 {
+		return nil // 單項上傳重試不重跑下載階段
+	}
+	// Telegraph 圖片為一般 HTTP 下載，不經 MTProto（無 peer / file_reference）
+	if t.Type == TypeTelegraph {
+		return w.runTelegraphDownloadPhase(ctx, t)
+	}
+	items, err := w.svc.Items(ctx, taskID, "")
+	if err != nil {
+		return err
+	}
+
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return nil // 進度已由各步驟持久化
+		}
+		if w.taskStopped(ctx, taskID) {
+			return nil // 使用者暫停／取消：乾淨停止，保留已入庫進度
+		}
+
+		// 已到達位置或終態的項目：絕不重做（R1）
+		switch item.Status {
+		case ItemDone, ItemSkipped, ItemDownloaded, ItemExtracted:
+			continue
+		case ItemFailedEX, ItemExtracting, ItemFailedUP, ItemUploading:
+			continue
+		}
+
+		if err := w.downloadItemWithAccount(ctx, accountID, item, t.Config.DestName, t.Config.AutoUpload, t.Type == TypeArchive && t.Config.Extract, fetcher); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil
+			}
+			// 磁碟空間不足：任務暫停（非失敗），等用戶騰出空間後 resume
+			if errors.Is(err, ErrDiskFull) {
+				w.log.Warn("磁碟空間不足，任務暫停", "task_id", taskID, "error", err)
+				return w.transitionTask(ctx, taskID, StatusPaused, err.Error())
+			}
+			w.log.Warn("任務項目下載失敗",
+				"task_id", taskID, "item_id", item.ID, "message_id", item.MessageID, "error", err)
+			if uerr := w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+				Status: ItemFailedDL,
+				Error:  err.Error(),
+			}); uerr != nil {
+				return uerr
+			}
+		}
+		_ = w.svc.RefreshCounters(ctx, taskID)
+	}
+
+	// 下載階段完成：終態交由 finalizeTask 統一判定（避免雙重標記）
+	_ = w.svc.RefreshCounters(ctx, taskID)
+	return nil
+}
+
+// ── Telegraph 圖片下載 ──
+
+// runTelegraphDownloadPhase 執行 Telegraph 圖片下載（HTTP，逐項處理）。
+// 狀態語意與 Telegram 下載一致：失敗標 failed_dl（retry 只重試失敗項）、
+// 磁碟不足則暫停任務、已到達位置（downloaded/done/skipped）絕不重做。
+func (w *Worker) runTelegraphDownloadPhase(ctx context.Context, t *Task) error {
+	items, err := w.svc.Items(ctx, t.ID, "")
+	if err != nil {
+		return err
+	}
+
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+		if w.taskStopped(ctx, t.ID) {
+			return nil // 使用者暫停／取消
+		}
+		switch item.Status {
+		case ItemDone, ItemSkipped, ItemDownloaded, ItemExtracted:
+			continue
+		case ItemFailedEX, ItemExtracting, ItemFailedUP, ItemUploading:
+			continue
+		}
+
+		if err := w.downloadTelegraphItem(ctx, t, item); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil
+			}
+			if errors.Is(err, ErrDiskFull) {
+				w.log.Warn("磁碟空間不足，任務暫停", "task_id", t.ID, "error", err)
+				return w.transitionTask(ctx, t.ID, StatusPaused, err.Error())
+			}
+			w.log.Warn("Telegraph 圖片下載失敗",
+				"task_id", t.ID, "item_id", item.ID, "url", item.SourceURL, "error", err)
+			if uerr := w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+				Status: ItemFailedDL,
+				Error:  err.Error(),
+			}); uerr != nil {
+				return uerr
+			}
+		}
+		_ = w.svc.RefreshCounters(ctx, t.ID)
+	}
+	_ = w.svc.RefreshCounters(ctx, t.ID)
+	return nil
+}
+
+// downloadTelegraphItem 下載單張圖片：.part 續傳 → rename → SHA-256 → 登記。
+// 產物落 <files_dir>/<dest_name>/（與 Telegram 任務同一套資料夾規則），
+// 因此後續上傳階段、本地檔案管理都能直接沿用。
+func (w *Worker) downloadTelegraphItem(ctx context.Context, t *Task, item Item) error {
+	if item.SourceURL == "" {
+		return fmt.Errorf("項目缺少圖片 URL")
+	}
+	if w.minFreeSpace > 0 {
+		free, ferr := FreeSpace(w.downloadsDir)
+		if ferr == nil && free < w.minFreeSpace {
+			return fmt.Errorf("%w：下載目錄可用空間 %d 位元組，低於閾值 %d",
+				ErrDiskFull, free, w.minFreeSpace)
+		}
+	}
+
+	if item.Status != ItemDownloading {
+		if err := w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading}); err != nil {
+			return err
+		}
+	}
+
+	partPath := filepath.Join(w.partDir(t.ID), fmt.Sprintf("%d.part", item.ID))
+	if err := os.MkdirAll(filepath.Dir(partPath), 0o750); err != nil {
+		return fmt.Errorf("建立暫存目錄失敗: %w", err)
+	}
+	partOffset := item.PartOffset
+	if st, statErr := os.Stat(partPath); statErr == nil {
+		partOffset = st.Size() // crash 殘留以實際檔案大小為準
+	} else {
+		// .part 不存在（已 rename 發布、被清理或從未寫入）時絕不能沿用
+		// DB 的 part_offset 續傳：以空檔 + 全檔 offset 續傳會產出幾乎全 0
+		// 的空洞檔案（或 Telegraph 對 416 永遠重試）。從頭重新下載。
+		partOffset = 0
+	}
+
+	size, contentType, err := w.fetchToPart(ctx, item, partPath, partOffset)
+	if err != nil {
+		return fmt.Errorf("下載失敗: %w", err)
+	}
+	if size == 0 {
+		return fmt.Errorf("下載內容為空（HTTP 回應 0 位元組）")
+	}
+
+	fileName := item.FileName
+	if fileName == "" {
+		fileName = telegraph.FileNameFromURL(item.SourceURL)
+	}
+	// URL 沒有副檔名時（如 /image/png）依 Content-Type 補上，避免產出無類型檔案
+	if filepath.Ext(fileName) == "" {
+		if ext := extForContentType(contentType); ext != "" {
+			fileName += ext
+		}
+	}
+	finalPath, err := w.finalizeAndRename(partPath, t.ID, t.Config.DestName, fileName)
+	if err != nil {
+		return err
+	}
+
+	hash, err := sha256File(finalPath)
+	if err != nil {
+		return fmt.Errorf("計算 SHA-256 失敗: %w", err)
+	}
+	key := item.MediaKey
+	if key == "" {
+		key = telegraphMediaKey(item.SourceURL)
+	}
+	info := telegram.MediaInfo{
+		Key:      key,
+		Kind:     telegram.MediaPhoto,
+		FileName: fileName,
+		Size:     size,
+		MimeType: telegraph.MimeType(fileName),
+	}
+	dupPath, err := w.findContentDup(ctx, hash, key)
+	if err != nil {
+		return err
+	}
+	if dupPath != "" && t.Config.DestName == "" {
+		// 無資料夾名（防禦路徑）：沿用既有檔案，不重複佔磁碟。
+		// 仍為此 media_key 登記 alias 列指向共用實體檔，供上傳標記／
+		// 後續身份去重與引用追蹤使用。
+		if err := os.Remove(finalPath); err != nil {
+			return fmt.Errorf("移除重複檔案失敗: %w", err)
+		}
+		if err := w.registerFile(ctx, info, dupPath, hash); err != nil {
+			return err
+		}
+		return w.settleItem(ctx, item, ItemUpdate{
+			Status:      ItemSkipped,
+			SkipReason:  "duplicate_content",
+			ContentHash: hash,
+		})
+	}
+
+	if err := w.registerFile(ctx, info, finalPath, hash); err != nil {
+		return err
+	}
+	// 回填大小與最終檔名（可能因 Content-Type 補了副檔名）：任務統計與 UI
+	// 才會顯示正確位元組數與實際落地檔名
+	if _, err := w.svc.db.ExecContext(ctx,
+		"UPDATE task_items SET file_size = ?, file_name = ? WHERE id = ?",
+		size, fileName, item.ID); err != nil {
+		return err
+	}
+
+	next := ItemDone
+	if w.taskHasUpload(ctx, t.ID) {
+		next = ItemDownloaded // 上傳階段接手
+	}
+	return w.settleItem(ctx, item, ItemUpdate{
+		Status:      next,
+		LocalPath:   finalPath,
+		ContentHash: hash,
+	})
+}
+
+// maxTelegraphImageBytes 為單張 Telegraph 圖片的下載上限（防磁碟 DoS）。
+const maxTelegraphImageBytes = 32 << 20
+
+// allowedImageURL 判定來源 URL 是否可下載：官方 Telegraph 站台永遠允許，
+// WorkerOptions.AllowedImageHosts 可補充自建鏡像／測試用的 host。
+func (w *Worker) allowedImageURL(raw string) bool {
+	if telegraph.AllowedImageHost(raw) {
+		return true
+	}
+	if len(w.allowedImageHosts) == 0 {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, allowed := range w.allowedImageHosts {
+		allowed = strings.ToLower(strings.TrimSpace(allowed))
+		if allowed != "" && (host == allowed || strings.HasSuffix(host, "."+allowed)) {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchToPart 以 HTTP GET 下載到 .part 檔（offset > 0 時用 Range 續傳），
+// 回傳檔案最終位元組數與 Content-Type。每 200ms 落一次 part_offset，
+// 暫停/斷線後可續傳。
+func (w *Worker) fetchToPart(ctx context.Context, item Item, partPath string, offset int64) (int64, string, error) {
+	// 防禦舊資料：source_url 可能是在加上白名單之前寫入的任意 URL。
+	if !w.allowedImageURL(item.SourceURL) {
+		return 0, "", fmt.Errorf("圖片 URL 不在允許的 Telegraph 站台：%s", item.SourceURL)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, item.SourceURL, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	req.Header.Set("User-Agent", "tg-archive/1.0 (telegraph image archiver)")
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+
+	resp, err := w.httpc.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	contentType := resp.Header.Get("Content-Type")
+	if resp.ContentLength > maxTelegraphImageBytes {
+		return 0, contentType, fmt.Errorf("圖片過大（%d > %d 位元組）",
+			resp.ContentLength, maxTelegraphImageBytes)
+	}
+
+	mode := os.O_CREATE | os.O_WRONLY
+	switch {
+	case offset > 0 && resp.StatusCode == http.StatusPartialContent:
+		mode |= os.O_APPEND
+	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
+		// .part 已完整（或超出伺服器檔案）：直接沿用現有內容
+		if st, statErr := os.Stat(partPath); statErr == nil {
+			if st.Size() > maxTelegraphImageBytes {
+				return 0, contentType, fmt.Errorf("暫存檔超過 %d 位元組上限", maxTelegraphImageBytes)
+			}
+			return st.Size(), contentType, nil
+		}
+		return 0, contentType, fmt.Errorf("HTTP %d", resp.StatusCode)
+	case resp.StatusCode == http.StatusOK:
+		// 新檔，或伺服器不支援 Range：一律從頭寫，避免拼接出損壞檔
+		offset = 0
+		mode |= os.O_TRUNC
+	default:
+		return 0, contentType, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	f, err := os.OpenFile(partPath, mode, 0o640)
+	if err != nil {
+		return 0, contentType, err
+	}
+	defer f.Close()
+
+	// 有些伺服器不送 Content-Length：仍以 LimitReader 限制累積總大小
+	// （含已續傳 offset，多讀 1 byte 用來偵測超長，避免多次續傳繞過 32 MiB 上限）。
+	remaining := int64(maxTelegraphImageBytes) - offset
+	if remaining < 0 {
+		return offset, contentType, fmt.Errorf("圖片超過 %d 位元組上限", maxTelegraphImageBytes)
+	}
+	body := io.LimitReader(resp.Body, remaining+1)
+	buf := make([]byte, 64*1024)
+	done := offset
+	last := time.Now()
+	for {
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return done, contentType, werr
+			}
+			done += int64(n)
+			if time.Since(last) >= 200*time.Millisecond {
+				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+					Status:        ItemDownloading,
+					PartOffset:    done,
+					HasPartOffset: true,
+				})
+				last = time.Now()
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return done, contentType, rerr
+		}
+	}
+	if done > maxTelegraphImageBytes {
+		return done, contentType, fmt.Errorf("圖片超過 %d 位元組上限", maxTelegraphImageBytes)
+	}
+	if err := f.Sync(); err != nil {
+		return done, contentType, err
+	}
+	_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+		Status:        ItemDownloading,
+		PartOffset:    done,
+		HasPartOffset: true,
+	})
+	return done, contentType, nil
+}
+
+// extForContentType 依 Content-Type 推導副檔名（僅接受圖片/常見媒體類型），
+// 用於 URL 本身沒有副檔名的情況；無法判斷時回傳空字串。
+func extForContentType(ct string) string {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	if base == "" {
+		return ""
+	}
+	if exts, err := mime.ExtensionsByType(base); err == nil && len(exts) > 0 {
+		return exts[0]
+	}
+	switch base {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	}
+	return ""
+}
+
+// maybeExtractPhase 下載階段結束後：archive 任務且存在待解壓項目時進入解壓階段。
+func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
+	if w.taskStopped(ctx, t.ID) {
+		return nil
+	}
+	if t.Type != TypeArchive || !t.Config.Extract {
+		// 純下載任務：無解壓階段，續查上傳階段
+		return w.maybeUploadPhase(ctx, t)
+	}
+
+	items, err := w.svc.Items(ctx, t.ID, "")
+	if err != nil {
+		return err
+	}
+	forceExtract := t.Type == TypeArchive && t.Config.Extract
+	hasExtractWork := false
+	for _, it := range items {
+		// archive 候選（或強制解壓模式下尚未判定為非壓縮包的項目）且已下載／解壓中／失敗 → 需解壓
+		if (forceExtract || it.MediaType == string(telegram.MediaArchive)) &&
+			it.ArchiveFormat != "none" &&
+			(it.Status == ItemDownloaded || it.Status == ItemFailedEX || it.Status == ItemExtracting) {
+			hasExtractWork = true
+		}
+	}
+	if !hasExtractWork {
+		return w.maybeUploadPhase(ctx, t)
+	}
+
+	if err := w.transitionTask(ctx, t.ID, StatusExtracting, ""); err != nil {
+		return err
+	}
+	if err := w.runExtractPhase(ctx, t); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return w.maybeUploadPhase(ctx, t)
+}
+
+// runExtractPhase 執行解壓階段（逐項：magic bytes 驗證 → 預檢 → 密碼候選 → 記錄）。
+func (w *Worker) runExtractPhase(ctx context.Context, t *Task) error {
+	if w.taskStopped(ctx, t.ID) {
+		return nil
+	}
+	items, err := w.svc.Items(ctx, t.ID, "")
+	if err != nil {
+		return err
+	}
+
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+		if w.taskStopped(ctx, t.ID) {
+			return nil // 使用者暫停／取消
+		}
+		// 僅處理已下載的壓縮包候選與解壓失敗重試項
+		switch item.Status {
+		case ItemDownloaded, ItemFailedEX, ItemExtracting:
+			if item.ArchiveFormat == "none" {
+				continue
+			}
+			if !(t.Type == TypeArchive && t.Config.Extract) && item.MediaType != string(telegram.MediaArchive) {
+				continue
+			}
+		default:
+			continue
+		}
+
+		if err := w.extractItem(ctx, t, item); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil
+			}
+			w.log.Warn("任務項目解壓失敗",
+				"task_id", t.ID, "item_id", item.ID, "message_id", item.MessageID, "error", err)
+			if uerr := w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+				Status: ItemFailedEX,
+				Error:  err.Error(),
+			}); uerr != nil {
+				return uerr
+			}
+		}
+		_ = w.svc.RefreshCounters(ctx, t.ID)
+	}
+	return nil
+}
+
+// maybeUploadPhase 解壓階段結束後：任務配置 auto_upload 且存在待上傳項目時
+// 進入上傳階段（downloaded=單檔、extracted=目錄、failed_up=重試）。
+func (w *Worker) maybeUploadPhase(ctx context.Context, t *Task) error {
+	if w.taskStopped(ctx, t.ID) {
+		return nil
+	}
+	if !t.Config.AutoUpload || t.Config.TargetRemote == "" {
+		// 無上傳配置：全部到位即完成
+		return w.finalizeTask(ctx, t.ID)
+	}
+	if w.uploadCfg.Path == "" {
+		return w.transitionTask(ctx, t.ID, StatusFailed,
+			"任務配置上傳但 rclone 未配置（upload.rclone_path）")
+	}
+
+	items, err := w.svc.Items(ctx, t.ID, "")
+	if err != nil {
+		return err
+	}
+	hasUploadWork := false
+	for _, it := range items {
+		switch it.Status {
+		case ItemDownloaded, ItemExtracted, ItemFailedUP, ItemUploading:
+			hasUploadWork = true
+		}
+	}
+	if !hasUploadWork {
+		return w.finalizeTask(ctx, t.ID)
+	}
+
+	if err := w.transitionTask(ctx, t.ID, StatusUploading, ""); err != nil {
+		return err
+	}
+	return w.runUploadPhase(ctx, t)
+}
+
+// remoteDestination 組裝 rclone 目標：remote:<path>/<資料夾>/<檔名>。
+// 資料夾名與本機產物目錄同名（或任務指定）；若 remote 路徑末段已是同名
+// 資料夾則不重複建立。純上傳任務不再產生 <task_id>/ 這類自動層級。
+func remoteDestination(remote, remotePath, folder, fileName string, isDir bool) string {
+	base := strings.Trim(remotePath, "/")
+	f := sanitizeFileName(folder)
+	if f == "unnamed" {
+		f = ""
+	}
+	if f != "" && base != "" && path.Base(base) == f {
+		f = ""
+	}
+	parts := make([]string, 0, 3)
+	if base != "" {
+		parts = append(parts, base)
+	}
+	if f != "" {
+		parts = append(parts, f)
+	}
+	if !isDir && fileName != "" {
+		parts = append(parts, fileName)
+	}
+	p := strings.Join(parts, "/")
+	if p == "" {
+		return remote + ":"
+	}
+	if isDir {
+		return remote + ":" + p + "/"
+	}
+	return remote + ":" + p
+}
+
+// uploadFolder 決定雲端資料夾名，順序為：任務指定的 remote_folder >
+// dest_name（本機產物資料夾）> 本機路徑的父目錄名。純數字目錄名是
+// <downloads>/<task_id>/ 這類自動目錄，不作為雲端資料夾（使用者明確要求
+// 不要任務號層級）。回傳空值代表 caller 必須先要求使用者指定名字，
+// 不能在建立任務時靜默把檔案平鋪到目標根目錄。
+func uploadFolder(cfg Config, localPath string) string {
+	if f := strings.TrimSpace(cfg.RemoteFolder); f != "" {
+		return f
+	}
+	if f := strings.TrimSpace(cfg.DestName); f != "" {
+		return f
+	}
+	if localPath != "" {
+		name := filepath.Base(filepath.Dir(localPath))
+		if name != "" && !isNumericName(name) {
+			return name
+		}
+	}
+	return ""
+}
+
+// hasUploadSource 判斷項目是否有可上傳的本地產物；uploadItem 會自行決定
+// 用 copyto（單檔）或 copy（目錄），此處只需確認至少一個來源存在。
+func hasUploadSource(item Item) bool {
+	return item.LocalPath != "" || item.ExtractedDir != ""
+}
+
+// runUploadPhase 執行上傳階段：rclone copyto（單檔）/ copy（解壓目錄）。
+// 上傳失敗僅重試上傳（item 保留 downloaded/extracted 產物，R1 保證不重下載）。
+func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
+	items, err := w.svc.Items(ctx, t.ID, "")
+	if err != nil {
+		return err
+	}
+
+	// 先篩選本階段要處理的項目，再以固定併發數分派。
+	// 上傳來源必須存在：downloaded 用 local_path、extracted 用 extracted_dir，
+	// failed_up（僅重跑上傳階段）兩者任一即可。舊邏輯對 failed_up 要求兩個
+	// 路徑同時存在，會把單檔重試項目整批跳過。
+	pending := make([]Item, 0, len(items))
+	for _, item := range items {
+		switch item.Status {
+		case ItemDownloaded, ItemExtracted, ItemFailedUP, ItemUploading:
+		default:
+			continue
+		}
+		// 單筆上傳重試：只處理使用者點的那一項，其餘 failed_up 保持原狀
+		if t.Config.RetryItemID > 0 && item.ID != t.Config.RetryItemID {
+			continue
+		}
+		if !hasUploadSource(item) {
+			continue
+		}
+		pending = append(pending, item)
+	}
+	if len(pending) == 0 {
+		return w.finalizeTask(ctx, t.ID)
+	}
+
+	concurrency := w.uploadConcurrency(ctx)
+	w.log.Info("上傳階段開始", "task_id", t.ID, "items", len(pending), "concurrency", concurrency)
+
+	sem := make(chan struct{}, concurrency)
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+
+	for _, item := range pending {
+		if ctx.Err() != nil {
+			break
+		}
+		if w.taskStopped(ctx, t.ID) {
+			break // 使用者暫停／取消：不再派發新的上傳
+		}
+		wg.Add(1)
+		go func(item Item) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			// 取得併發槽位後再次檢查：派發時尚在執行，但等待槽位期間
+			// 使用者可能已暫停／取消；絕不開始新的上傳。
+			if ctx.Err() != nil || w.taskStopped(ctx, t.ID) {
+				return
+			}
+			if err := w.uploadItem(ctx, t, item); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return
+				}
+				w.log.Warn("任務項目上傳失敗",
+					"task_id", t.ID, "item_id", item.ID, "message_id", item.MessageID, "error", err)
+				if uerr := w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+					Status: ItemFailedUP,
+					Error:  err.Error(),
+				}); uerr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = uerr
+					}
+					mu.Unlock()
+				}
+			}
+			_ = w.svc.RefreshCounters(ctx, t.ID)
+		}(item)
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return nil
+	}
+	if w.taskStopped(ctx, t.ID) {
+		return nil // 暫停／取消：已完成的上傳已入庫，交由 resume 接手
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return w.finalizeTask(ctx, t.ID)
+}
+
+// uploadConcurrency 決定同時進行的上傳數：沿用 rclone transfers 設定
+// （可由設定頁熱更新），限制 1–16，避免同時開過多 rclone 進程。
+func (w *Worker) uploadConcurrency(ctx context.Context) int {
+	n := w.uploadCfg.Transfers
+	if cfg := w.effectiveUploadConfig(ctx); cfg.Transfers > 0 {
+		n = cfg.Transfers
+	}
+	if n < 1 {
+		n = 1
+	}
+	if n > 16 {
+		n = 16
+	}
+	return n
+}
+
+// effectiveUploadConfig 以啟動配置為底，套用 settings 表的執行期覆寫。
+// Web「設定」頁保存的 rclone 參數因此不必重啟服務即生效；上傳目標本身
+// 仍由任務 config 決定，不受此處影響。讀取失敗一律沿用啟動值（保守）。
+func (w *Worker) effectiveUploadConfig(ctx context.Context) upload.Config {
+	cfg := w.uploadCfg
+	if w.svc == nil || w.svc.db == nil {
+		return cfg
+	}
+	read := func(key string) (string, bool) {
+		var raw string
+		if err := w.svc.db.QueryRowContext(ctx,
+			"SELECT value FROM settings WHERE key = ?", key).Scan(&raw); err != nil {
+			return "", false
+		}
+		var v string
+		if err := json.Unmarshal([]byte(raw), &v); err == nil {
+			return v, true
+		}
+		return strings.Trim(raw, `"`), true
+	}
+	if v, ok := read("upload.config_mode"); ok && v != "" {
+		cfg.Mode = v
+	}
+	if v, ok := read("upload.bwlimit"); ok {
+		cfg.BWLimit = v // 允許以空值取消限速
+	}
+	if v, ok := read("upload.transfers"); ok {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Transfers = n
+		}
+	}
+	if v, ok := read("upload.retries"); ok {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Retries = n
+		}
+	}
+	return cfg
+}
+
+// uploadItem 執行單項上傳：remote 存在性檢查 → rclone copyto/copy →
+// uploads 表記錄 → files 狀態更新 → 按配置清理本地。
+func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item) error {
+	// 資料夾名檢查前置（不依賴 rclone）：無法決定雲端資料夾名時直接失敗，
+	// 與 Web 端「自動上傳必填資料夾名」同一契約——絕不靜默平鋪到目標根目錄
+	// （CLI 建立的任務可能沒有 dest_name，而本機產物落在純數字的
+	// <downloads>/<task_id>/ 目錄）。
+	folder := uploadFolder(t.Config, item.LocalPath)
+	if folder == "" {
+		return fmt.Errorf(
+			"無法決定雲端資料夾名：任務未指定 dest_name / remote_folder，" +
+				"且本機產物位於自動生成的數字目錄——請為任務補上資料夾名（retry 前修改 config）後重試")
+	}
+
+	client, err := upload.NewClient(w.effectiveUploadConfig(ctx))
+	if err != nil {
+		return err
+	}
+
+	// 來源與目標語意：downloaded=單檔 copyto；extracted=目錄 copy。
+	// 雲端目錄與本機產物資料夾同名（或用戶指定），不再自動加任務號層級。
+	var (
+		src        string
+		fileName   string
+		useCopyDir bool
+	)
+	switch {
+	case item.ExtractedDir != "" && item.Status != ItemDownloaded:
+		// 解壓產物（目錄）優先上傳
+		src = item.ExtractedDir
+		useCopyDir = true
+	case item.LocalPath != "":
+		src = item.LocalPath
+		fileName = filepath.Base(item.LocalPath)
+	default:
+		return fmt.Errorf("項目無可上傳產物（local_path 與 extracted_dir 均為空）")
+	}
+
+	// 目標遠端校驗（建立時已檢，重試時再確認一次；費用極低）
+	remote, remotePath, err := upload.SplitRemotePath(t.Config.TargetRemote)
+	if err != nil {
+		return err
+	}
+	ok, err := client.HasRemote(ctx, remote)
+	if err != nil {
+		return fmt.Errorf("查詢 rclone remote 失敗: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("remote %q 不存在於當前 rclone 配置模式（%s）", remote, w.uploadCfg.Mode)
+	}
+	dst := remoteDestination(remote, remotePath, folder, fileName, useCopyDir)
+
+	// 標記進入上傳中 + 建立 uploads 記錄
+	if item.Status != ItemUploading {
+		if err := w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemUploading}); err != nil {
+			return err
+		}
+	}
+	uploadID, err := w.insertUpload(ctx, t.ID, item.ID, remote, dst, item.FileSize)
+	if err != nil {
+		return err
+	}
+
+	// 上傳（NDJSON 進度節流落庫）；單檔用 copyto、解壓目錄用 copy
+	uploadedBytes := int64(0)
+	progressFn := func(done, total int64, speed float64) {
+		uploadedBytes = done
+		_ = w.updateUploadProgress(ctx, uploadID, done, total, speed)
+	}
+	var result *upload.UploadResult
+	var uerr error
+	if useCopyDir {
+		result, uerr = client.Copy(ctx, src, dst, progressFn)
+	} else {
+		result, uerr = client.CopyTo(ctx, src, dst, progressFn)
+	}
+
+	if uerr != nil {
+		_ = w.finishUpload(ctx, uploadID, "failed", uploadedBytes, 0, uerr.Error())
+		return fmt.Errorf("上傳失敗: %w", uerr)
+	}
+	_ = w.finishUpload(ctx, uploadID, "success", result.Bytes, int64(result.SpeedBps), "")
+
+	// files 表更新：只有「上傳的正是 media_key 所屬的原始檔案」時才能標為
+	// uploaded。解壓目錄上傳（useCopyDir）時原始壓縮包並未被上傳；若照樣標記，
+	// 「本機檔案」頁會把它列為可清理，使用者確認後刪掉的是從未上傳的原檔。
+	if item.MediaKey != "" && !useCopyDir {
+		_ = w.markFileUploaded(ctx, item.MediaKey, remote, dst)
+	}
+
+	// 本地清理：僅在確認上傳成功後（架構 §7.5；keep_local=false 時刪除）
+	if !t.Config.KeepLocal {
+		if item.ExtractedDir != "" && item.Status != ItemDownloaded {
+			if err := os.RemoveAll(item.ExtractedDir); err == nil {
+				// 清空 DB 引用，避免 CreateUpload / 本地檔案列表指向已刪目錄
+				_, _ = w.svc.db.ExecContext(ctx,
+					"UPDATE task_items SET extracted_dir = '', updated_at = ? WHERE id = ?",
+					time.Now().UnixMilli(), item.ID)
+			}
+		}
+		if item.LocalPath != "" && item.ExtractedDir == "" {
+			w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
+		}
+	}
+
+	return w.settleItem(ctx, item, ItemUpdate{Status: ItemDone})
+}
+
+// insertUpload 建立 uploads 記錄並回傳 id。
+func (w *Worker) insertUpload(ctx context.Context, taskID, itemID int64, remote, dst string, bytesTotal int64) (int64, error) {
+	now := time.Now().UnixMilli()
+	res, err := w.svc.db.ExecContext(ctx, `INSERT INTO uploads
+		(task_id, task_item_id, remote_name, remote_path, status, bytes_total, attempts, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 'uploading', ?, 1, ?, ?)`,
+		taskID, itemID, remote, dst, bytesTotal, now, now)
+	if err != nil {
+		return 0, fmt.Errorf("寫入上傳記錄失敗: %w", err)
+	}
+	return res.LastInsertId()
+}
+
+// updateUploadProgress 節流更新上傳進度（避免 SQLITE_BUSY）。
+func (w *Worker) updateUploadProgress(ctx context.Context, uploadID int64, done, total int64, speed float64) error {
+	_, err := w.svc.db.ExecContext(ctx,
+		"UPDATE uploads SET bytes_done = ?, bytes_total = CASE WHEN ? > 0 THEN ? ELSE bytes_total END, speed_bps = ?, updated_at = ? WHERE id = ?",
+		done, total, total, speed, time.Now().UnixMilli(), uploadID)
+	return err
+}
+
+// finishUpload 結束上傳記錄（success/failed；rclone_exit 由呼叫方視語意填寫）。
+func (w *Worker) finishUpload(ctx context.Context, uploadID int64, status string, bytesDone int64, speed int64, errText string) error {
+	_, err := w.svc.db.ExecContext(ctx,
+		"UPDATE uploads SET status = ?, bytes_done = ?, speed_bps = ?, error = CASE WHEN ? <> '' THEN ? ELSE error END, updated_at = ? WHERE id = ?",
+		status, bytesDone, speed, errText, errText, time.Now().UnixMilli(), uploadID)
+	return err
+}
+
+// markFileUploaded 更新 files 表的上傳狀態與目標：以 media_key 定位，
+// 並同步更新共用同一實體路徑（內容去重 alias）的其他登記列。
+func (w *Worker) markFileUploaded(ctx context.Context, mediaKey, remote, dst string) error {
+	if mediaKey == "" {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	_, err := w.svc.db.ExecContext(ctx, `UPDATE files SET
+		upload_status = 'uploaded', remote_name = ?, remote_path = ?, updated_at = ?
+		WHERE media_key = ?
+		   OR (COALESCE(local_path,'') <> '' AND local_path = (
+		       SELECT local_path FROM files WHERE media_key = ? AND COALESCE(local_path,'') <> ''))`,
+		remote, dst, now, mediaKey, mediaKey)
+	return err
+}
+func (w *Worker) finalizeTask(ctx context.Context, taskID int64) error {
+	if ctx.Err() != nil || w.taskStopped(ctx, taskID) {
+		return nil // 絕不把已取消／暫停的任務標為 completed
+	}
+	_ = w.svc.RefreshCounters(ctx, taskID)
+	items, err := w.svc.Items(ctx, taskID, "")
+	if err != nil {
+		return err
+	}
+	var failed, unfinished int
+	for _, it := range items {
+		switch it.Status {
+		case ItemFailedDL, ItemFailedEX, ItemFailedUP:
+			failed++
+		case ItemPending, ItemDownloading, ItemExtracting, ItemUploading:
+			unfinished++
+		}
+	}
+	// 若尚有未完成項目（例如早退或外部中斷），絕不可誤標為已完成
+	if unfinished > 0 {
+		return nil
+	}
+	if failed > 0 {
+		return w.transitionTask(ctx, taskID, StatusFailed,
+			fmt.Sprintf("%d 個項目失敗（可 retry 僅重試失敗項）", failed))
+	}
+	return w.transitionTask(ctx, taskID, StatusCompleted, "")
+}
+
+// extractItem 執行單項解壓：magic bytes 驗證 → ZipSlip/限額預檢 → 密碼候選迭代 → 記錄。
+func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
+	// 1. crash 殘留清理：曾解壓到一半的產物目錄清空重來
+	extractDir := item.ExtractedDir
+	if extractDir == "" {
+		extractDir = filepath.Join(w.extractDir, fmt.Sprintf("%d", t.ID), fmt.Sprintf("%d", item.ID))
+	} else if item.Status != ItemExtracted {
+		if err := archive.ClearDir(extractDir); err != nil {
+			return err
+		}
+	}
+	if item.LocalPath == "" {
+		return fmt.Errorf("項目缺少下載產物（local_path 為空），無法解壓")
+	}
+
+	// 2. Magic Bytes 驗證（架構 §7.6：副檔名僅作候選，此處為最終判定）
+	format, err := archive.DetectFormat(item.LocalPath)
+	if err != nil {
+		return fmt.Errorf("格式識別失敗: %w", err)
+	}
+	if format == "" {
+		// 非壓縮包：不誤解壓；曾標 archive 候選則記錄 format_mismatch 並 skip；
+		// 強制解壓模式下的非 archive 媒體（如照片/影片）正常完成或交由上傳階段處理。
+		_ = w.svc.UpdateArchiveInfo(item.ID, "none", item.MediaType == string(telegram.MediaArchive))
+		if item.MediaType != string(telegram.MediaArchive) {
+			if t.Config.AutoUpload && t.Config.TargetRemote != "" {
+				return nil
+			}
+			return w.settleItem(ctx, item, ItemUpdate{Status: ItemDone})
+		}
+		return w.settleItem(ctx, item, ItemUpdate{
+			Status:     ItemSkipped,
+			SkipReason: "not_an_archive",
+		})
+	}
+	_ = w.svc.UpdateArchiveInfo(item.ID, format.String(), false)
+
+	// 3. 標記進入解壓中（crash 恢復依據）
+	if item.Status != ItemExtracting {
+		if err := w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemExtracting}); err != nil {
+			return err
+		}
+	}
+
+	// 4. 密碼候選迭代：首輪無密碼 → wrong_password 時逐候選；其他錯誤終止（保守策略）
+	extractor := &archive.Extractor{
+		SevenZipPath:   w.sevenZipPath,
+		MaxExtractSize: w.maxExtractSize,
+		MaxFileCount:   w.maxFileCount,
+	}
+	if t.Config.MaxExtractSize > 0 {
+		extractor.MaxExtractSize = t.Config.MaxExtractSize
+	}
+	if t.Config.MaxFileCount > 0 {
+		extractor.MaxFileCount = t.Config.MaxFileCount
+	}
+
+	type pwAttempt struct {
+		id   int64
+		pass string
+	}
+	attempts := []pwAttempt{{id: 0, pass: ""}} // 首輪：無密碼
+	if t.Config.PasswordMode == "vault" && w.pw != nil {
+		cands, err := w.pw.PasswordCandidates(ctx, t.Config.PasswordIDs)
+		if err != nil {
+			return err
+		}
+		for _, c := range cands {
+			attempts = append(attempts, pwAttempt{id: c.ID, pass: c.Password})
+		}
+	}
+
+	var lastFailure *archive.ExtractError
+	for _, a := range attempts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		result, err := extractor.Extract(ctx, item.LocalPath, extractDir, a.pass)
+		// 取消／逾時須先於一般失敗傳遞：7zz 被 CommandContext 終止不是密碼
+		// 錯誤也不是損毀，回傳 context 錯誤讓上層乾淨停止。
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		w.recordExtraction(ctx, t.ID, item.ID, format.String(), result, err, a.id)
+		if err == nil {
+			// 成功：密碼使用統計 + 項目結算
+			if a.id > 0 && w.pw != nil {
+				w.pw.MarkPasswordSuccess(ctx, a.id)
+			}
+			if t.Config.DeleteArchiveAfterExtract {
+				// 上傳確認前不刪原始檔（M5 接手嚴格語意）；此處僅在無上傳配置時可刪
+				if !t.Config.AutoUpload {
+					w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
+				}
+			}
+			return w.settleItem(ctx, item, ItemUpdate{
+				Status:       ItemExtracted,
+				ExtractedDir: extractDir,
+			})
+		}
+		var ee *archive.ExtractError
+		if !errors.As(err, &ee) {
+			return fmt.Errorf("解壓異常: %w", err)
+		}
+		lastFailure = ee
+		if ee.Kind == archive.ErrKindWrongPassword {
+			// 清理本輪失敗可能殘留的部分解壓檔案，避免污染下一候選密碼的輸出目錄
+			_ = archive.ClearDir(extractDir)
+			continue // 明確密碼錯誤：嘗試下一候選
+		}
+		// 無法確定原因（一般解壓錯誤）：終止迭代、人工介入（架構 §7.6）
+		return fmt.Errorf("解壓失敗: %w", ee)
+	}
+
+	// 5. 全部候選耗盡且均為明確密碼錯誤 → failed_ex（非 skipped）。
+	// 標為 skipped 會讓 finalizeTask 把任務當「已完成」且無法再 Retry；
+	// 標為 failed_ex 可讓任務顯示失敗並由 Retry 重新執行解壓階段。
+	if lastFailure != nil && lastFailure.Kind == archive.ErrKindWrongPassword {
+		return w.settleItem(ctx, item, ItemUpdate{
+			Status: ItemFailedEX,
+			Error:  fmt.Sprintf("密碼候選已全部嘗試完畢：%v", lastFailure),
+		})
+	}
+	return fmt.Errorf("解壓失敗: %w", lastFailure)
+}
+
+// recordExtraction 寫入 extractions 表（每次嘗試一條；error 永不含密碼內容）。
+func (w *Worker) recordExtraction(ctx context.Context, taskID, itemID int64, format string, result *archive.Result, err error, passwordID int64) {
+	now := time.Now().UnixMilli()
+	status := "success"
+	var (
+		extractedDir string
+		fileCount    int
+		totalSize    int64
+		errorText    string
+	)
+	if result != nil {
+		extractedDir = result.ExtractedDir
+		fileCount = result.FileCount
+		totalSize = result.TotalSize
+	}
+	if err != nil {
+		status = "failed"
+		errorText = err.Error()
+		var ee *archive.ExtractError
+		if errors.As(err, &ee) && ee.Kind == archive.ErrKindWrongPassword {
+			status = "wrong_password"
+		}
+	}
+	_, dbErr := w.svc.db.ExecContext(ctx, `INSERT INTO extractions
+		(task_item_id, archive_format, status, password_id, extracted_dir, file_count, total_size, error, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		itemID, format, status, nullIfZero(passwordID), extractedDir, fileCount, totalSize, errorText, now, now)
+	if dbErr != nil {
+		w.log.Warn("寫入解壓記錄失敗", "task_id", taskID, "item_id", itemID, "error", dbErr)
+	}
+}
+
+// settleItem 結算項目（寫入終態並統計任務聚合）。
+func (w *Worker) settleItem(ctx context.Context, item Item, u ItemUpdate) error {
+	if err := w.svc.UpdateItem(ctx, item.ID, u); err != nil {
+		return err
+	}
+	return w.svc.RefreshCounters(ctx, item.TaskID)
+}
+
+// downloadItem 執行單一下載項（單帳號模式兼容入口）。
+func (w *Worker) downloadItem(ctx context.Context, item Item, destName string, autoUpload, forceExtract bool, fetcher telegram.Fetcher) error {
+	return w.downloadItemWithAccount(ctx, 0, item, destName, autoUpload, forceExtract, fetcher)
+}
+
+// downloadItemWithAccount 執行單一下載項（fetch → 去重 → .part 續傳 → rename → 內容去重 → 登記）。
+// accountID > 0 時優先讀取該帳號專屬的 access_hash，避免多帳號共用全域 hash 導致 CHANNEL_INVALID。
+func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, item Item, destName string, autoUpload, forceExtract bool, fetcher telegram.Fetcher) error {
+	peer := telegram.PeerRef{
+		Type: telegram.PeerType(item.PeerType),
+		ID:   item.PeerID,
+	}
+	if peer.Type == telegram.PeerChannel || peer.Type == telegram.PeerUser {
+		// 取得「所選賬號」的 access_hash（多賬號模式缺失時以該賬號反查
+		// 頻道並回寫 account_chats，絕不混用其他賬號或全域值）
+		hash, ok, err := w.chatAccessHashForAccount(ctx, accountID, peer, fetcher)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("peer %s 缺少此賬號的 access_hash（請重新同步該賬號聊天列表）", peer.Ref())
+		}
+		peer.AccessHash = hash
+		peer.HasAccessHash = true
+	}
+
+	// 1. 磁碟空間預估（架構風險 #13：不足即暫停，等騰出空間後 resume）
+	if w.minFreeSpace > 0 {
+		for _, dir := range w.spaceCheckDirs(destName) {
+			free, ferr := FreeSpace(dir)
+			if ferr == nil && free < w.minFreeSpace {
+				return fmt.Errorf("%w：目錄 %s 可用空間 %d 位元組，低於閾值 %d",
+					ErrDiskFull, dir, free, w.minFreeSpace)
+			}
+		}
+	}
+
+	// 2. 標記進入下載中（crash 時重啟恢復邏輯依賴此狀態）
+	if item.Status != ItemDownloading {
+		if err := w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading}); err != nil {
+			return err
+		}
+	}
+
+	// 2. 重新取回原消息刷新 file_reference 並提取媒體（架構風險 #2 對策：不入庫）
+	info, err := fetcher.FetchMedia(ctx, peer, item.MessageID)
+	if err != nil {
+		// 掃描時有媒體、現在沒有（消息被編輯/媒體被刪）
+		if errors.Is(err, telegram.ErrNoMedia) {
+			return w.settleItem(ctx, item, ItemUpdate{
+				Status:     ItemSkipped,
+				SkipReason: "media_removed",
+			})
+		}
+		return fmt.Errorf("取回消息失敗: %w", err)
+	}
+
+	// 3. 身份級去重（防併發重複：建立任務後、下載前檔案可能已被其他任務登記）
+	existingPath, err := w.findRegisteredFile(ctx, info.Key)
+	if err != nil {
+		return err
+	}
+	if existingPath != "" {
+		nextStatus := ItemDone
+		if forceExtract || autoUpload {
+			nextStatus = ItemDownloaded
+		}
+		// dest_name 模式：優先複製既有檔案到目標資料夾（用戶明確要文件在此），
+		// 即使同時開啟 auto_upload / 強制解壓也擁有獨立本地副本。
+		if destName != "" {
+			return w.copyRegisteredToDestWithStatus(ctx, item, existingPath, destName, nextStatus)
+		}
+		// 上傳任務或強制解壓任務：引用既有檔案（標 downloaded 供後續階段處理——
+		// 內容已在手，避免重複下載仍能完成解壓/上傳語意）
+		if autoUpload || forceExtract {
+			hash, _ := w.fileHashByKey(ctx, info.Key)
+			return w.settleItem(ctx, item, ItemUpdate{
+				Status:      ItemDownloaded,
+				LocalPath:   existingPath,
+				ContentHash: hash,
+			})
+		}
+		return w.settleItem(ctx, item, ItemUpdate{
+			Status:     ItemSkipped,
+			SkipReason: "duplicate",
+		})
+	}
+
+	// 4. .part 續傳：只信任與 .part 同目錄的連續前綴檢查點。gotd 多執行緒
+	//    寫入可能亂序使檔案大小超前於實際連續前綴；無檢查點（例如舊版殘留）
+	//    時必須從頭下載，絕不可沿用 DB part_offset 或 st.Size()。
+	partPath := filepath.Join(w.partDir(item.TaskID), fmt.Sprintf("%d.part", item.ID))
+	partOffset := int64(0)
+	if st, statErr := os.Stat(partPath); statErr == nil && st.Mode().IsRegular() {
+		if saved, ok := telegram.LoadPartCheckpoint(partPath); ok && saved <= st.Size() {
+			partOffset = saved
+		}
+	}
+
+	// 5. 下載（gotd 斷點續傳 + 進度節流落庫）
+	err = fetcher.DownloadMedia(ctx, info, partPath, partOffset, w.threads,
+		func(done, total int64) {
+			_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+				Status:        ItemDownloading,
+				PartOffset:    done,
+				HasPartOffset: true,
+			})
+		})
+	if err != nil {
+		return fmt.Errorf("下載失敗: %w", err)
+	}
+
+	// 6. 下載完成：rename 到最終路徑（衝突處理），清除 .part 語意
+	finalPath, err := w.finalizeAndRename(partPath, item.TaskID, destName, info.FileName)
+	if err != nil {
+		return err
+	}
+
+	// 7. SHA-256 內容去重（架構 §5.3 第二階段）
+	hash, err := sha256File(finalPath)
+	if err != nil {
+		return fmt.Errorf("計算 SHA-256 失敗: %w", err)
+	}
+	dupPath, err := w.findContentDup(ctx, hash, info.Key)
+	if err != nil {
+		return err
+	}
+	if dupPath != "" {
+		nextStatus := ItemDone
+		if forceExtract || autoUpload {
+			nextStatus = ItemDownloaded
+		}
+		if destName != "" {
+			// dest_name 模式：保留新下載檔（已在目標資料夾），為此 media_key
+			// 建立獨立登記（不膨脹其他列的 ref_count）。
+			if err := w.registerFile(ctx, info, finalPath, hash); err != nil {
+				return err
+			}
+			return w.settleItem(ctx, item, ItemUpdate{
+				Status:      nextStatus,
+				LocalPath:   finalPath,
+				ContentHash: hash,
+			})
+		}
+		// 無 dest_name：刪新檔、沿用既有實體檔；仍登記此 media_key 的
+		// alias 列指向共用檔案，上傳標記與後續身份去重才能追蹤。
+		if err := os.Remove(finalPath); err != nil {
+			return fmt.Errorf("移除重複檔案失敗: %w", err)
+		}
+		if err := w.registerFile(ctx, info, dupPath, hash); err != nil {
+			return err
+		}
+		if autoUpload || forceExtract {
+			return w.settleItem(ctx, item, ItemUpdate{
+				Status:      ItemDownloaded,
+				LocalPath:   dupPath,
+				ContentHash: hash,
+			})
+		}
+		return w.settleItem(ctx, item, ItemUpdate{
+			Status:      ItemSkipped,
+			SkipReason:  "duplicate_content",
+			ContentHash: hash,
+		})
+	}
+
+	// 8. 登記 files 表（身份鍵唯一；衝突視為併發重複）
+	if err := w.registerFile(ctx, info, finalPath, hash); err != nil {
+		return err
+	}
+
+	// 9. 項目結算：有後續階段（解壓/上傳）→ downloaded；否則 done
+	nextStatus := ItemDone
+	if info.Kind == telegram.MediaArchive || forceExtract {
+		nextStatus = ItemDownloaded // archive 候選或強制解壓：等待解壓階段
+	} else if t := w.taskHasUpload(ctx, item.TaskID); t {
+		nextStatus = ItemDownloaded // 上傳階段（M5）接手
+	}
+	return w.settleItem(ctx, item, ItemUpdate{
+		Status:      nextStatus,
+		LocalPath:   finalPath,
+		ContentHash: hash,
+	})
+}
+
+// taskHasUpload 查詢任務是否配置了後續上傳（M5 使用）。
+func (w *Worker) taskHasUpload(ctx context.Context, taskID int64) bool {
+	t, err := w.svc.Get(ctx, taskID)
+	if err != nil {
+		return false
+	}
+	return t.Config.AutoUpload && t.Config.TargetRemote != ""
+}
+
+// spaceCheckDirs 回傳本次下載需檢查可用空間的目錄列表（下載暫存區與最終落盤目錄）。
+func (w *Worker) spaceCheckDirs(destName string) []string {
+	dirs := []string{}
+	if w.downloadsDir != "" {
+		dirs = append(dirs, w.downloadsDir)
+	}
+	if destName != "" && w.filesDir != "" && w.filesDir != w.downloadsDir {
+		dirs = append(dirs, w.filesDir)
+	}
+	return dirs
+}
+
+// channelAccessHashResolver 為按帳號反查頻道 access_hash 的能力（*telegram.Manager
+// 實作；測試 stub 可選擇實作）。access_hash 綁定個別帳號授權，不可跨賬號沿用。
+type channelAccessHashResolver interface {
+	ResolveChannelAccessHash(ctx context.Context, channelID int64) (int64, error)
+}
+
+// chatAccessHashForAccount 取得「該下載賬號」的 access_hash：
+//   - accountID > 0：優先讀 account_chats；缺失時若 fetcher 具備解析能力，
+//     以該賬號反查頻道 hash 並寫回 account_chats。絕不回退其他帳號/全域值
+//     （會導致 CHANNEL_INVALID）；無法解析時回傳明確錯誤。
+//   - accountID == 0：舊單賬號模式，讀全域 chats 表。
+func (w *Worker) chatAccessHashForAccount(ctx context.Context, accountID int64, peer telegram.PeerRef, fetcher telegram.Fetcher) (int64, bool, error) {
+	if accountID > 0 {
+		var hash sql.NullInt64
+		err := w.svc.db.QueryRowContext(ctx,
+			"SELECT access_hash FROM account_chats WHERE account_id = ? AND peer_type = ? AND peer_id = ?",
+			accountID, string(peer.Type), peer.ID).Scan(&hash)
+		if err == nil && hash.Valid && hash.Int64 != 0 {
+			return hash.Int64, true, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, err
+		}
+		if peer.Type == telegram.PeerChannel {
+			if resolver, ok := fetcher.(channelAccessHashResolver); ok {
+				hash, rerr := resolver.ResolveChannelAccessHash(ctx, peer.ID)
+				if rerr != nil {
+					return 0, false, fmt.Errorf("無法以賬號 #%d 解析頻道 %s 的 access_hash: %w",
+						accountID, peer.Ref(), rerr)
+				}
+				now := time.Now().UnixMilli()
+				if _, serr := w.svc.db.ExecContext(ctx, `INSERT INTO account_chats
+					(account_id, peer_type, peer_id, access_hash, updated_at)
+					VALUES (?, ?, ?, ?, ?)
+					ON CONFLICT(account_id, peer_type, peer_id) DO UPDATE SET
+						access_hash = excluded.access_hash,
+						updated_at = excluded.updated_at`,
+					accountID, string(peer.Type), peer.ID, hash, now); serr != nil {
+					w.log.Warn("寫入賬號 access_hash 失敗", "account_id", accountID, "peer", peer.Ref(), "error", serr)
+				}
+				return hash, true, nil
+			}
+		}
+		return 0, false, fmt.Errorf("peer %s 缺少賬號 #%d 的 access_hash（請先同步該賬號聊天列表）",
+			peer.Ref(), accountID)
+	}
+	return w.chatAccessHash(ctx, peer)
+}
+
+// chatAccessHash 從 chats 表讀取 access_hash；NULL 回傳 ok=false。
+func (w *Worker) chatAccessHash(ctx context.Context, peer telegram.PeerRef) (int64, bool, error) {
+	var hash sql.NullInt64
+	err := w.svc.db.QueryRowContext(ctx,
+		"SELECT access_hash FROM chats WHERE peer_type = ? AND peer_id = ?",
+		string(peer.Type), peer.ID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("peer %s 不在聊天列表中（請先執行 chats sync）", peer.Ref())
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return hash.Int64, hash.Valid, nil
+}
+
+// findRegisteredFile 查詢 media_key 已登記且本地檔案有效的紀錄。
+func (w *Worker) findRegisteredFile(ctx context.Context, mediaKey string) (string, error) {
+	var localPath sql.NullString
+	err := w.svc.db.QueryRowContext(ctx,
+		"SELECT local_path FROM files WHERE media_key = ?", mediaKey).Scan(&localPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if localPath.Valid && localPath.String != "" {
+		if _, err := os.Stat(localPath.String); err == nil {
+			return localPath.String, nil
+		}
+	}
+	return "", nil
+}
+
+// findContentDup 以 SHA-256 查內容級重複（排除自身 media_key 的既有紀錄）。
+// 逐列檢查直到找到本地檔案仍然存在的紀錄，避免任意取到已清理的幽靈列。
+func (w *Worker) findContentDup(ctx context.Context, hash, selfKey string) (string, error) {
+	rows, err := w.svc.db.QueryContext(ctx,
+		"SELECT local_path FROM files WHERE content_hash = ? AND media_key <> ? AND COALESCE(local_path,'') <> '' ORDER BY id",
+		hash, selfKey)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var localPath sql.NullString
+		if err := rows.Scan(&localPath); err != nil {
+			return "", err
+		}
+		if localPath.Valid && localPath.String != "" {
+			if st, statErr := os.Stat(localPath.String); statErr == nil && st.Mode().IsRegular() {
+				return localPath.String, nil
+			}
+		}
+	}
+	return "", rows.Err()
+}
+
+// registerFile 以 media_key 為身份鍵登記檔案；同鍵重複（併發）僅累加引用。
+func (w *Worker) registerFile(ctx context.Context, info telegram.MediaInfo, path, hash string) error {
+	now := time.Now().UnixMilli()
+	_, err := w.svc.db.ExecContext(ctx, `INSERT INTO files
+		(media_key, content_hash, file_name, file_size, mime_type, local_path, upload_status, ref_count, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, 'none', 1, ?, ?)
+		ON CONFLICT(media_key) DO UPDATE SET
+			content_hash = excluded.content_hash,
+			local_path   = excluded.local_path,
+			ref_count    = ref_count + 1,
+			updated_at   = excluded.updated_at`,
+		info.Key, hash, info.FileName, info.Size, info.MimeType, path, now, now)
+	return err
+}
+
+// partDir 回傳任務的 .part 暫存目錄（<data_dir>/tmp/<task_id>）。
+func (w *Worker) partDir(taskID int64) string {
+	return filepath.Join(w.tempDir, fmt.Sprintf("%d", taskID))
+}
+
+// finalizeAndRename 在鎖內完成「選空檔名 → rename」，杜絕並行任務在
+// stat 與 rename 之間選到同一檔名而互相覆蓋（Windows 還會直接報錯）。
+// 當 tmp 與 files_dir 位於不同磁碟／掛載點導致 rename 報跨裝置錯誤時，
+// 自動回退為同目錄暫存檔複製 + 原子替換，避免 EXDEV 中斷任務。
+func (w *Worker) finalizeAndRename(partPath string, taskID int64, destName, fileName string) (string, error) {
+	w.finalPathMu.Lock()
+	defer w.finalPathMu.Unlock()
+	finalPath, err := w.finalizePath(taskID, destName, fileName)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(partPath, finalPath); err != nil {
+		if merr := moveFileCrossDevice(partPath, finalPath); merr != nil {
+			return "", fmt.Errorf("發布檔案失敗: %w（跨裝置搬移回退亦失敗: %v）", err, merr)
+		}
+	}
+	return finalPath, nil
+}
+
+// moveFileCrossDevice 以「複製到目標同目錄暫存檔 → Sync → 原子 rename → 移除來源」
+// 實作跨檔案系統搬移，確保失敗時不會在目標路徑留下半成品。
+func moveFileCrossDevice(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".tg-move-*")
+	if err != nil {
+		_ = src.Close()
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		_ = src.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = src.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = src.Close()
+		return err
+	}
+	if err := src.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	_ = os.Remove(srcPath)
+	return nil
+}
+
+// finalizePath 生成最終檔案路徑。
+// 任務 config.dest_name 非空：<files_dir>/<dest_name>/<sanitized>（用戶命名
+// 資料夾，清洗後拒絕路徑穿越）；空：<downloads>/<task_id>/<sanitized>（舊行為）。
+// 同名衝突以 _1/_2 序號避開（絕不覆蓋既有檔案）。
+func (w *Worker) finalizePath(taskID int64, destName, fileName string) (string, error) {
+	dir := w.finalDir(taskID, destName)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", fmt.Errorf("建立下載目錄失敗: %w", err)
+	}
+	base := sanitizeFileName(fileName)
+	candidate := filepath.Join(dir, base)
+	for i := 1; ; i++ {
+		if _, err := os.Stat(candidate); errors.Is(err, fs.ErrNotExist) {
+			return candidate, nil
+		}
+		ext := filepath.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, i, ext))
+	}
+}
+
+// finalDir 依 dest_name 決定產物資料夾；名稱經清洗（防路徑穿越）。
+func (w *Worker) finalDir(taskID int64, destName string) string {
+	name := sanitizeFileName(strings.TrimSpace(destName))
+	if name == "" || name == "unnamed" {
+		return filepath.Join(w.downloadsDir, fmt.Sprintf("%d", taskID))
+	}
+	return filepath.Join(w.filesDir, name)
+}
+
+// sanitizeFileName 清理檔名：剝離路徑分隔符、控制字元與 Windows 保留字元；
+// 清理後僅剩符號（無任何文字內容）時回退 unnamed。
+func sanitizeFileName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r == '/' || r == '\\' || r == ':':
+			b.WriteRune('_')
+		case r < 0x20 || r == 0x7f:
+			// 控制字元直接移除
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimRight(strings.TrimSpace(b.String()), ". ")
+	if strings.Trim(out, "_") == "" {
+		out = "unnamed"
+	}
+	return out
+}
+
+// sha256File 計算檔案 SHA-256 hex。
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// nullIfZero 將 0 轉為 SQL NULL（password_id 未使用密碼時存 NULL）。
+func nullIfZero(v int64) sql.NullInt64 {
+	return sql.NullInt64{Int64: v, Valid: v > 0}
+}
+
+// copyRegisteredToDest 複製既有（已去重命中）檔案到 dest_name 資料夾，
+// 並結算 item 為 done（不重新下載——復用已驗證內容）。
+func (w *Worker) copyRegisteredToDest(ctx context.Context, item Item, existingPath, destName string) error {
+	return w.copyRegisteredToDestWithStatus(ctx, item, existingPath, destName, ItemDone)
+}
+
+func (w *Worker) copyRegisteredToDestWithStatus(ctx context.Context, item Item, existingPath, destName string, nextStatus ItemStatus) error {
+	finalDir := w.finalDir(item.TaskID, destName)
+	base := w.copyFileName(ctx, item, existingPath)
+	if err := os.MkdirAll(finalDir, 0o750); err != nil {
+		return err
+	}
+	// 與 finalizeAndRename 共用鎖：避免並行任務在 stat 與 copy 之間
+	// 選到同一目標檔名而互相覆蓋。DB 查詢放在鎖外，縮小臨界區。
+	target, copyErr := func() (string, error) {
+		w.finalPathMu.Lock()
+		defer w.finalPathMu.Unlock()
+		target := filepath.Join(finalDir, base)
+		// 同名衝突：_n 序號（絕不覆蓋）
+		for i := 1; ; i++ {
+			if _, err := os.Stat(target); errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			ext := filepath.Ext(base)
+			stem := strings.TrimSuffix(base, ext)
+			target = filepath.Join(finalDir, fmt.Sprintf("%s_%d%s", stem, i, ext))
+		}
+		return target, copyFile(existingPath, target)
+	}()
+	if copyErr != nil {
+		return fmt.Errorf("複製檔案到目標資料夾失敗: %w", copyErr)
+	}
+	// 內容 hash 來自既有登記（findRegisteredFile 場景無 hash——從 files 表取）
+	hash, _ := w.fileHashByKey(ctx, item.MediaKey)
+	return w.settleItem(ctx, item, ItemUpdate{
+		Status:      nextStatus,
+		LocalPath:   target,
+		ContentHash: hash,
+	})
+}
+
+// removeLocalIfUnshared 在安全前提下刪除本地檔案：
+// 以 mediaKey（可選）定位呼叫方對應的 files 列；該列 ref_count > 1 時僅
+// 遞減；否則清空該列 local_path，並在所有共用同一路徑的列都不再引用後
+// 才刪除實體檔案，避免內容去重 alias 共用同一路徑時誤刪或留下幽靈路徑。
+func (w *Worker) removeLocalIfUnshared(ctx context.Context, localPath string, mediaKeys ...string) {
+	if localPath == "" {
+		return
+	}
+	if w.svc == nil || w.svc.db == nil {
+		_ = os.Remove(localPath)
+		return
+	}
+	var preferredKey string
+	if len(mediaKeys) > 0 {
+		preferredKey = mediaKeys[0]
+	}
+	type fileRef struct {
+		id   int64
+		key  string
+		refs int64
+	}
+	rows, err := w.svc.db.QueryContext(ctx,
+		"SELECT id, media_key, ref_count FROM files WHERE local_path = ? ORDER BY id", localPath)
+	if err != nil {
+		_ = os.Remove(localPath)
+		return
+	}
+	var refs []fileRef
+	for rows.Next() {
+		var r fileRef
+		if scanErr := rows.Scan(&r.id, &r.key, &r.refs); scanErr == nil {
+			refs = append(refs, r)
+		}
+	}
+	_ = rows.Close()
+	if len(refs) == 0 {
+		_ = os.Remove(localPath)
+		return
+	}
+	target := refs[0]
+	if preferredKey != "" {
+		for _, r := range refs {
+			if r.key == preferredKey {
+				target = r
+				break
+			}
+		}
+	}
+	now := time.Now().UnixMilli()
+	if target.refs > 1 {
+		_, _ = w.svc.db.ExecContext(ctx,
+			"UPDATE files SET ref_count = ref_count - 1, updated_at = ? WHERE id = ?",
+			now, target.id)
+		return
+	}
+	// 移除本列對該路徑的引用
+	_, _ = w.svc.db.ExecContext(ctx,
+		"UPDATE files SET local_path = '', updated_at = ? WHERE id = ?", now, target.id)
+	var remaining int
+	if err := w.svc.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM files WHERE local_path = ? AND id <> ?", localPath, target.id).Scan(&remaining); err != nil {
+		return
+	}
+	if remaining == 0 {
+		_ = os.Remove(localPath)
+	}
+}
+
+// copyFileName 決定去重複製後的檔名，優先順序：
+// files 表登記名（首次下載時的正確命名）> 任務項目名 > 既有檔案名 > unnamed。
+// 過去僅用 item.FileName，該欄為空時會退化為序號名或無副檔名的 "unnamed"。
+func (w *Worker) copyFileName(ctx context.Context, item Item, existingPath string) string {
+	var name string
+	if w.svc != nil && w.svc.db != nil && item.MediaKey != "" {
+		var registered sql.NullString
+		if err := w.svc.db.QueryRowContext(ctx,
+			"SELECT file_name FROM files WHERE media_key = ?", item.MediaKey).Scan(&registered); err == nil {
+			name = registered.String
+		}
+	}
+	if name == "" {
+		name = item.FileName
+	}
+	if name == "" {
+		name = filepath.Base(existingPath)
+	}
+	return sanitizeFileName(name)
+}
+
+// fileHashByKey 查既有登記的 content hash。
+func (w *Worker) fileHashByKey(ctx context.Context, key string) (string, error) {
+	var h sql.NullString
+	err := w.svc.db.QueryRowContext(ctx,
+		"SELECT content_hash FROM files WHERE media_key = ?", key).Scan(&h)
+	return h.String, err
+}
+
+// copyFile 複製檔案（保留內容；權限 0600）。
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Sync()
+}

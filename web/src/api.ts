@@ -1,0 +1,291 @@
+// API client：統一處理 Cookie credentials、CSRF header 與錯誤格式。
+// 會話以 HttpOnly Cookie 承載（JS 不可讀）；CSRF token 存於可讀 cookie，
+// 狀態變更請求時附帶 X-CSRF-Token（雙重驗證，架構 §7.1）。
+
+function getCookie(name: string): string {
+  const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
+  return match ? decodeURIComponent(match[1]) : "";
+}
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  // 狀態變更請求附帶 CSRF token
+  if (method !== "GET" && method !== "HEAD") {
+    const csrf = getCookie("tgarch_csrf");
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+  }
+
+  const res = await fetch(path, {
+    method,
+    headers,
+    credentials: "same-origin",
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    let code = "ERROR";
+    let message = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data?.error) {
+        code = data.error.code ?? code;
+        message = data.error.message ?? message;
+      }
+    } catch {
+      // 非 JSON 回應，保留 HTTP 狀態
+    }
+    if (res.status === 401 && path !== "/api/auth/login") {
+      window.dispatchEvent(new Event("tgarch:unauthorized"));
+    }
+    throw new ApiError(res.status, code, message);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  get: async <T>(path: string) => {
+    const data = await request<T>("GET", path);
+    // 後端列表欄位防禦：任何 items 欄位為 null 時歸一為空陣列
+    if (data && typeof data === "object" && (data as any).items === null) {
+      (data as any).items = [];
+    }
+    return data;
+  },
+  post: <T>(path: string, body?: unknown) => request<T>("POST", path, body ?? {}),
+  put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
+  del: <T>(path: string) => request<T>("DELETE", path),
+};
+
+// ── 類型定義（與後端 DTO 對應）──
+
+export interface Task {
+  id: number;
+  type: string;
+  peer_type: string;
+  peer_id: number;
+  title: string;
+  status: string;
+  phase: string;
+  total_items: number;
+  done_items: number;
+  failed_items: number;
+  total_bytes: number;
+  done_bytes: number;
+  /** 上傳階段真實進度（uploads 表統計）；DoneItems 在下載完成即計滿。 */
+  uploaded_items: number;
+  upload_total_items: number;
+  /** 本任務下載所用的賬號卡片 ID（0 = 單賬號模式或未分流）。 */
+  account_id: number;
+  error: string;
+  attempts: number;
+  created_at: number;
+}
+
+/** Telegram 賬號卡片（多賬號管理與下載分流）。 */
+export interface Account {
+  id: number;
+  label: string;
+  phone?: string;
+  tg_user_id: number;
+  name?: string;
+  username?: string;
+  enabled: boolean;
+  has_own_credentials: boolean;
+  last_used_at: number;
+  created_at: number;
+}
+
+/** GET /api/tasks/{id} 的完整視圖（列表介面只有上面的欄位）。 */
+export interface TaskDetail extends Task {
+  config?: Record<string, unknown>;
+  fingerprint?: string;
+  started_at?: number;
+  completed_at?: number;
+}
+
+export interface ChatRow {
+  peer_ref: string;
+  type: string;
+  id: number;
+  title: string;
+  username: string;
+  kind: string;
+  last_synced_at: number;
+}
+
+export interface TaskItem {
+  id: number;
+  message_id: number;
+  status: string;
+  file_name: string;
+  file_size: number;
+  skip_reason: string;
+  error: string;
+  media_type?: string;
+  local_path?: string;
+  extracted_dir?: string;
+  /** 非 Telegram 來源的下載位址（Telegraph 圖片） */
+  source_url?: string;
+}
+
+export interface PasswordRow {
+  id: number;
+  label: string;
+  success_count: number;
+  last_used_at: number;
+  created_at: number;
+}
+
+export interface UploadRow {
+  id: number;
+  task_id: number;
+  remote_name: string;
+  remote_path: string;
+  status: string;
+  bytes_total: number;
+  bytes_done: number;
+  speed_bps: number;
+  error: string;
+  attempts: number;
+}
+
+export interface LocalFileRow {
+  id: number;
+  /** "file" = 媒體檔；"dir" = 解壓產物目錄（負 ID 避免與 files 衝突） */
+  kind?: string;
+  media_key: string;
+  file_name: string;
+  local_path: string;
+  effective_path: string;
+  folder: string;
+  file_size: number;
+  upload_status: string;
+  remote_name: string;
+  remote_path: string;
+  exists: boolean;
+  /** 存在、安全、未被使用且尚未上傳；僅 include_unuploaded+confirm_unuploaded 可刪 */
+  unuploaded?: boolean;
+  deletable: boolean;
+  reason: string;
+}
+
+export interface LocalFileList {
+  items: LocalFileRow[];
+  folders: string[];
+  total_count: number;
+  total_bytes: number;
+  deletable_count: number;
+  deletable_bytes: number;
+  unuploaded_count?: number;
+  unuploaded_bytes?: number;
+}
+
+export interface CleanupSkip {
+  id: number;
+  path: string;
+  reason: string;
+}
+
+export interface CleanupResult {
+  dry_run: boolean;
+  deleted: number;
+  freed_bytes: number;
+  candidates: LocalFileRow[];
+  skipped: CleanupSkip[];
+  errors: string[];
+  confirm_sent: boolean;
+}
+
+export interface MonitorRow {
+  id: number;
+  peer_type: string;
+  peer_id: number;
+  title: string;
+  username: string;
+  enabled: boolean;
+  interval_seconds: number;
+  last_message_id: number;
+  dest_name: string;
+  target_remote: string;
+  auto_upload: boolean;
+  keep_local: boolean;
+  extract: boolean;
+  password_mode: string;
+  password_ids: number[];
+  media_kinds: string[];
+  last_checked_at: number;
+  last_task_id: number;
+  last_error: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface LogRow {
+  id: number;
+  ts: number;
+  level: string;
+  task_id: number;
+  type: string;
+  payload: any;
+}
+
+export interface Stats {
+  tasks_total: number;
+  tasks_active: number;
+  tasks_completed: number;
+  tasks_failed: number;
+  chats: number;
+  messages: number;
+  files: number;
+  files_uploaded: number;
+  upload_speed_bps: number;
+  disk_free_bytes: number;
+  session: boolean;
+}
+
+export function humanBytes(n: number): string {
+  if (!n) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(i > 0 ? 1 : 0)} ${units[i]}`;
+}
+
+export function fmtTime(ms: number): string {
+  if (!ms) return "-";
+  return new Date(ms).toLocaleString("zh-TW", { hour12: false });
+}
+
+export function fmtUnix(sec: number): string {
+  if (!sec) return "-";
+  return fmtTime(sec * 1000);
+}
+
+export const STATUS_COLORS: Record<string, string> = {
+  pending: "text-soft",
+  scanning: "text-sky-400",
+  downloading: "text-sky-400",
+  extracting: "text-violet-400",
+  uploading: "text-amber-400",
+  completed: "text-emerald-400",
+  failed: "text-red-400",
+  paused: "text-yellow-400",
+  cancelled: "text-dim",
+};

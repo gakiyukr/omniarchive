@@ -1,0 +1,256 @@
+// Package server 實作 Web 管理 API 與靜態資源服務（架構 §7）。
+// 認證：HttpOnly Cookie + SameSite=Strict + CSRF 雙重驗證 + 登入限流；
+// 本包僅做協議層（驗證/序列化/脫敏），業務一律呼叫 Service Layer。
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gakiyukr/tg-archive/internal/config"
+	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/tg-archive/internal/service"
+	"github.com/gakiyukr/tg-archive/internal/tasks"
+)
+
+// Cookie / 表頭常數（架構 §7.1）。
+const (
+	sessionCookie = "tgarch_session"
+	csrfCookie    = "tgarch_csrf"
+	csrfHeader    = "X-CSRF-Token"
+)
+
+// Server 為 HTTP 伺服器依賴集合。
+type Server struct {
+	cfg *config.Config
+	log *slog.Logger
+	db  *database.DB
+	key [crypt.KeySize]byte
+
+	// Telegram 憑證與互動式登入（Web 填寫憑證/掃碼/手機號流程）
+	credStore *service.CredentialStore
+	accounts  *service.AccountService
+	loginSvc  *service.TelegramLoginService
+	// 本地檔案管理（列表與使用者確認後的清理）
+	localFiles *service.LocalFileService
+	// 頻道增量監聽
+	monitors *service.MonitorService
+	// taskSvc 為全 Server 共用（與 run 的 Scheduler 共用時可即時取消在途 Worker）；
+	// 不再每個請求新建 Service，否則 Pause/Cancel 的 activeRuns 註冊表互相看不到。
+	taskSvcMu sync.Mutex
+	taskSvc   *tasks.Service
+	// telegraphAPIBase 覆蓋 telegra.ph API 前綴（測試用；空 = 官方端點）
+	telegraphAPIBase string
+}
+
+// New 建立伺服器（含管理員密碼確保邏輯）。
+func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySize]byte) (*Server, error) {
+	s := &Server{cfg: cfg, log: log, db: db, key: key}
+	s.credStore = service.NewCredentialStore(db, key, cfg.Telegram)
+	s.accounts = service.NewAccountService(db, key, cfg.Paths.AccountSessions,
+		s.credStore, cfg.Telegram, log)
+	// 啟動遷移：舊單賬號 session.enc 轉為第一張賬號卡片（冪等）
+	if err := s.accounts.MigrateLegacySession(context.Background(), cfg.Paths.Session); err != nil {
+		log.Warn("舊 session 遷移為賬號卡片失敗（單賬號模式仍可用）", "error", err)
+	}
+	s.loginSvc = service.NewTelegramLoginService(s.credStore, s.accounts,
+		cfg.Paths.Temp, key, cfg.Telegram, log)
+	s.taskSvc = tasks.NewService(db)
+	s.monitors = service.NewMonitorService(db, s.taskSvc,
+		service.NewAccountPool(s.accounts), nil, log)
+	s.localFiles = service.NewLocalFileService(db, log,
+		cfg.Paths.Files, cfg.Paths.Downloads, cfg.Paths.Extract)
+	if err := s.ensureAdminPassword(); err != nil {
+		return nil, err
+	}
+	if err := s.prepareSchema(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// SetMonitorService 注入共用的頻道監聽服務（讓 Web 手動檢查與背景輪詢共用同一互斥鎖）。
+func (s *Server) SetMonitorService(m *service.MonitorService) {
+	if m != nil {
+		s.monitors = m
+	}
+}
+
+// SetTaskService 注入與 Scheduler 共用的任務服務：Web 的 Pause/Cancel
+// 必須取消同一個 Service 的 activeRuns，才能即時中斷在途 Worker。
+// 必須在 Handler 開始服務前呼叫。
+func (s *Server) SetTaskService(svc *tasks.Service) {
+	if svc == nil {
+		return
+	}
+	s.taskSvcMu.Lock()
+	s.taskSvc = svc
+	s.taskSvcMu.Unlock()
+}
+
+// ensureAdminPassword 確保管理員密碼可用：
+// 環境變數 TG_ARCHIVE_ADMIN_PASSWORD > 配置已注入值 > data/admin_password.txt
+// （首次啟動生成隨機密碼，0600，並提示路徑）。
+func (s *Server) ensureAdminPassword() error {
+	if s.cfg.Auth.AdminPassword != "" {
+		return nil
+	}
+	path := filepath.Join(s.cfg.Storage.DataDir, "admin_password.txt")
+	if data, err := os.ReadFile(path); err == nil {
+		if pw := strings.TrimRight(string(data), "\r\n"); pw != "" {
+			s.cfg.Auth.AdminPassword = pw
+			return nil
+		}
+	}
+	// 生成 24 字元隨機密碼
+	pw, err := randomPassword(24)
+	if err != nil {
+		return fmt.Errorf("server: 生成管理員密碼失敗: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(pw), 0o600); err != nil {
+		return fmt.Errorf("server: 寫入管理員密碼檔失敗: %w", err)
+	}
+	s.cfg.Auth.AdminPassword = pw
+	s.log.Warn("已生成 Web 管理員初始密碼（請立即查閱並妥善保存）", "path", path)
+	return nil
+}
+
+// prepareSchema 建立認證相關表（sessions/auth_attempts 已在遷移檔中，
+// 此處僅確認存在性；遷移由 CLI Bootstrap 執行，本函式防禦性重複確認）。
+func (s *Server) prepareSchema() error {
+	var n int
+	if err := s.db.QueryRow(
+		"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'").Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return errors.New("server: sessions 表不存在（請先執行 tg-archive init）")
+	}
+	return nil
+}
+
+// Handler 構建完整 HTTP 路由。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// 健康檢查：無需認證
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+
+	// Telegram（憑證與互動式登入）
+	mux.Handle("GET /api/telegram/status", s.requireAuth(s.handleTelegramStatus))
+	mux.Handle("GET /api/telegram/accounts", s.requireAuth(s.handleAccountsList))
+	mux.Handle("POST /api/telegram/accounts/{id}/toggle", s.requireAuthCSRF(s.handleAccountToggle))
+	mux.Handle("DELETE /api/telegram/accounts/{id}", s.requireAuthCSRF(s.handleAccountRemove))
+	mux.Handle("PUT /api/telegram/accounts/{id}/credentials", s.requireAuthCSRF(s.handleAccountCredentials))
+	mux.Handle("POST /api/telegram/accounts/{id}/sync-chats", s.requireAuthCSRF(s.handleAccountSyncChats))
+	mux.Handle("PUT /api/telegram/credentials", s.requireAuthCSRF(s.handleTelegramCredentialsPut))
+	mux.Handle("POST /api/telegram/login/phone", s.requireAuthCSRF(s.handleTelegramLoginPhone))
+	mux.Handle("POST /api/telegram/login/qr", s.requireAuthCSRF(s.handleTelegramLoginQR))
+	mux.Handle("GET /api/telegram/login/state", s.requireAuth(s.handleTelegramLoginState))
+	mux.Handle("POST /api/telegram/login/code", s.requireAuthCSRF(s.handleTelegramLoginCode))
+	mux.Handle("POST /api/telegram/login/password", s.requireAuthCSRF(s.handleTelegramLoginPassword))
+	mux.Handle("POST /api/telegram/login/cancel", s.requireAuthCSRF(s.handleTelegramLoginCancel))
+	mux.Handle("POST /api/telegram/logout", s.requireAuthCSRF(s.handleTelegramLogout))
+	mux.Handle("POST /api/telegram/tdata", s.requireAuthCSRF(s.handleTelegramTDDataUpload))
+	mux.Handle("POST /api/tasks/{id}/upload", s.requireAuthCSRF(s.handleTaskUpload))
+	mux.Handle("GET /api/rclone/remotes", s.requireAuth(s.handleRcloneRemotes))
+	mux.Handle("POST /api/telegram/resolve-link", s.requireAuthCSRF(s.handleTelegramResolveLink))
+	mux.Handle("POST /api/telegram/scan-comments", s.requireAuthCSRF(s.handleTelegramScanComments))
+	mux.Handle("POST /api/telegram/inspect-forward", s.requireAuthCSRF(s.handleInspectForward))
+	mux.Handle("POST /api/telegraph/resolve", s.requireAuthCSRF(s.handleTelegraphResolve))
+	mux.Handle("POST /api/telegraph/tasks", s.requireAuthCSRF(s.handleTelegraphCreate))
+	mux.Handle("GET /api/telegram/qrimage", s.requireAuth(s.handleTelegramQRImage))
+
+	// 認證
+	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.Handle("POST /api/auth/logout", s.requireAuthCSRF(s.handleLogout))
+	mux.Handle("POST /api/auth/logout_all", s.requireAuthCSRF(s.handleLogoutAll))
+	mux.Handle("GET /api/auth/session", s.requireAuth(s.handleSessionInfo))
+
+	// API（需認證；狀態變更另經 CSRF）
+	mux.Handle("GET /api/chats", s.requireAuth(s.handleChatsList))
+	mux.Handle("POST /api/chats/sync", s.requireAuthCSRF(s.handleChatsSync))
+	mux.Handle("POST /api/tasks", s.requireAuthCSRF(s.handleTaskCreate))
+	mux.Handle("GET /api/tasks", s.requireAuth(s.handleTasksList))
+	mux.Handle("GET /api/tasks/{id}", s.requireAuth(s.handleTaskGet))
+	mux.Handle("GET /api/tasks/{id}/items", s.requireAuth(s.handleTaskItems))
+	mux.Handle("POST /api/tasks/{id}/pause", s.requireAuthCSRF(s.handleTaskPause))
+	mux.Handle("POST /api/tasks/{id}/resume", s.requireAuthCSRF(s.handleTaskResume))
+	mux.Handle("POST /api/tasks/{id}/cancel", s.requireAuthCSRF(s.handleTaskCancel))
+	mux.Handle("POST /api/tasks/{id}/retry", s.requireAuthCSRF(s.handleTaskRetry))
+	mux.Handle("GET /api/events", s.requireAuth(s.handleEvents))
+	mux.Handle("GET /api/stats", s.requireAuth(s.handleStats))
+	mux.Handle("GET /api/archives", s.requireAuth(s.handleArchivesList))
+	mux.Handle("GET /api/passwords", s.requireAuth(s.handlePasswordsList))
+	mux.Handle("POST /api/passwords", s.requireAuthCSRF(s.handlePasswordsAdd))
+	mux.Handle("DELETE /api/passwords/{id}", s.requireAuthCSRF(s.handlePasswordsDelete))
+	mux.Handle("GET /api/uploads", s.requireAuth(s.handleUploadsList))
+	mux.Handle("POST /api/uploads/{id}/retry", s.requireAuthCSRF(s.handleUploadRetry))
+	mux.Handle("GET /api/settings", s.requireAuth(s.handleSettingsGet))
+	mux.Handle("PUT /api/settings", s.requireAuthCSRF(s.handleSettingsPut))
+	mux.Handle("GET /api/logs", s.requireAuth(s.handleLogs))
+	// 本地檔案管理：清理屬狀態變更，需 CSRF + 請求內的明確確認
+	mux.Handle("GET /api/local-files", s.requireAuth(s.handleLocalFilesList))
+	mux.Handle("POST /api/local-files/cleanup", s.requireAuthCSRF(s.handleLocalFilesCleanup))
+
+	// 頻道增量監聽
+	mux.Handle("GET /api/monitors", s.requireAuth(s.handleMonitorsList))
+	mux.Handle("POST /api/monitors", s.requireAuthCSRF(s.handleMonitorsCreate))
+	mux.Handle("PUT /api/monitors/{id}", s.requireAuthCSRF(s.handleMonitorsUpdate))
+	mux.Handle("POST /api/monitors/{id}/toggle", s.requireAuthCSRF(s.handleMonitorsToggle))
+	mux.Handle("POST /api/monitors/{id}/check", s.requireAuthCSRF(s.handleMonitorsCheck))
+	mux.Handle("DELETE /api/monitors/{id}", s.requireAuthCSRF(s.handleMonitorsDelete))
+
+	// 靜態資源（embed 前端；SPA fallback）
+	mux.Handle("/", s.handleStatic())
+
+	return securityHeaders(mux)
+}
+
+// securityHeaders 為全部回應附加安全標頭。
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ListenAndServe 啟動 HTTP 服務（阻塞；ctx 取消時優雅關閉）。
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	addr := s.cfg.Server.Listen
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	s.log.Info("Web 服務啟動", "addr", addr)
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		return nil
+	case err := <-errCh:
+		return err
+	}
+}

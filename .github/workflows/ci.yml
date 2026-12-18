@@ -1,0 +1,69 @@
+# 持續整合：驗證前端構建、Go 靜態檢查、單元測試與 Linux amd64/arm64 交叉編譯。
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Test & Build (Linux amd64 / arm64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 檢出原始碼
+        uses: actions/checkout@v4
+
+      - name: 設定 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: 建置 Web 前端
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
+
+      - name: 設定 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 靜態檢查（go vet）
+        run: go vet ./...
+
+      - name: 執行單元測試（go test）
+        run: go test -count=1 ./...
+
+      - name: 驗證 Linux amd64 / arm64 交叉編譯
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse --short HEAD)"
+          LDFLAGS="-s -w -X github.com/gakiyukr/tg-archive/internal/version.Version=ci-${COMMIT} -X github.com/gakiyukr/tg-archive/internal/version.Commit=${COMMIT}"
+          mkdir -p bin
+
+          for arch in amd64 arm64; do
+            echo "=== 建置 linux/${arch} ==="
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+              go build -trimpath -ldflags "${LDFLAGS}" -o "bin/tg-archive-linux-${arch}" ./cmd/tg-archive
+          done
+
+          ls -lh bin/
+          file bin/tg-archive-linux-amd64 bin/tg-archive-linux-arm64
+          ./bin/tg-archive-linux-amd64 version

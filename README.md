@@ -1,0 +1,307 @@
+# tg-archive
+
+自託管 Telegram 文件及媒體歸檔系統。以 Go 實現（MTProto，非 Bot API），運行於 Linux VPS（Debian 12/13、Ubuntu Server），提供 SSH CLI 管理與 Web UI（`go:embed` 單二進位交付）。
+
+**定位**：具備任務管理、斷點恢復、壓縮包解密解壓及雲端上傳能力的歸檔系統——不是 Telegram 客戶端，也不是單純的下載腳本。
+
+## 核心能力
+
+| 能力 | 說明 |
+|---|---|
+| 媒體下載 | gotd/td 併發分塊下載；`.part` 斷點續傳；`media_key`（Document/Photo ID）身份去重 + SHA-256 內容去重雙保險 |
+| 連結下載 | 貼 `t.me/...` 連結即解析（公開 username 經 resolveUsername、私有 `c/<id>` 直查）；解析後由使用者**手動勾選**下載範圍：訊息媒體 / 評論區 / 訊息＋評論區（**單一任務**混合兩個 peer，產物落同一資料夾） / 壓縮文件（下載後解壓），程式不自行判斷；**轉發消息**顯示 fwd 溯源並可**反查原消息與原帖評論區**（原頻道可達時）；**相冊組**自動探測整組消息 ID 支援下載整組 |
+| Telegraph 圖片 | 貼 `telegra.ph/<頁面>` 連結，經官方 `api.telegra.ph/getPage` 解析頁面並下載**全部圖片**（jpg/png/gif/webp）；不需 Telegram 帳號，`.part` 續傳 + SHA-256 去重，可選下載後上傳 |
+| 目標資料夾 | `config.dest_name` 將產物落入 `files/<名稱>/`；去重命中時複製既有檔案而非重新下載，確保檔案確實落在指定資料夾 |
+| 壓縮包處理 | Magic Bytes 實際格式判定（ZIP/7Z/RAR5）；7zz 解壓；密碼庫（AES-GCM 落庫）；Zip Slip / Zip Bomb 兩層防護；保守失敗分類 |
+| 雲端上傳 | rclone 雙模式（預設只讀用戶配置、永不修改）；NDJSON 結構化進度；內建 hash 校驗；上傳階段按 `transfers` 併發（預設 4、上限 16）；任務列表顯示真實上傳進度（上傳 x/y） |
+| 純上傳任務 | 對已完成 / 失敗任務的全部產物另建 upload 型任務，Claim 直接進 UPLOADING（**絕不重新下載**）；**預設保留本地產物**（`keep_local=true`），用於補傳或更換目標 |
+| 本地檔案管理 | 列出本地產物與上傳狀態；預設僅清理「已上傳成功」的檔案，亦可由使用者經**額外二次確認**強制刪除未上傳檔案。路徑白名單（含父目錄符號連結防逃逸）+ 進行中任務引用保護 + 預覽（dry-run）+ 顯式確認，程式絕不自動清理 |
+| 頻道監聽 | 依自訂頻率輪詢追蹤指定頻道（支援 `@username`、`https://t.me/...`、`channel:<id>`），以水位線游標增量掃描新媒體並自動建立下載／解壓／上傳任務；支援手動立即檢查與啟停 |
+| 任務系統 | SQLite 狀態機；階段獨立恢復（**上傳失敗絕不重新下載**）；任務指紋防重複；Pause/Cancel 即時中斷在途 Worker；跨磁碟原子搬移回退；磁碟空間不足暫停（非失敗）；Scheduler daemon |
+| 多賬號分流 | 賬號卡片化管理（每卡獨立加密 session、可單獨 API 憑證、獨立 `account_chats` access_hash 映射）；下載任務在啟用賬號間**逐任務輪詢**，攤平單賬號 API 調用量避免封號；手機號 / QR / tdata（支援多賬號 tdata 一次匯入）皆建新卡 |
+| Web UI | HttpOnly Cookie + CSRF + 登入限流；手機號 / QR 掃碼 / tdata 匯入三種登入；淺 / 深主題；模態彈窗式任務操作；總覽 / 帳號（卡片）/ 頻道監聽 / 任務 / 壓縮包 / 上傳 / 本地檔案 / 設定 / 日誌（按頁懶載入切分） |
+
+## 快速開始
+
+### 1. 編譯
+
+```bash
+# 一鍵（前端 + 後端，適合全新 clone）
+make build
+
+# 本機（開發；僅後端邏輯時可直接使用）
+go build -o bin/tg-archive ./cmd/tg-archive
+
+# Linux VPS（CGO_ENABLED=0 交叉編譯，純 Go 無依賴）
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/tg-archive-linux-amd64 ./cmd/tg-archive
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o bin/tg-archive-linux-arm64 ./cmd/tg-archive
+
+# 前端構建（Web UI；需 Node 18+；產物經 go:embed 打入二進位）
+cd web && npm ci && npm run build && cd .. && go build -o bin/tg-archive ./cmd/tg-archive
+```
+
+> **構建前提**：`web/embed.go` 以 `//go:embed all:dist` 嵌入前端。倉庫保留
+> `web/dist/.gitkeep` 讓全新 clone 的 `go build ./...` 也能通過，但此時二進位
+> **不含 Web UI**（訪問時顯示「前端尚未構建」提示頁）。正式交付請執行
+> `make build` / `make build-linux`：兩者會在前端產物缺失時自動先跑 `make web`。
+> 純後端開發可直接 `go build ./...`（不需 Node）。`npm run build` 會在清空
+> `dist/` 後補回 `.gitkeep`，因此構建前端不會讓工作區殘留刪除狀態。
+
+### 2. Linux 部署（systemd）
+
+```bash
+# 於 VPS 以 root 執行
+sudo bash deploy/install.sh bin/tg-archive-linux-amd64
+# 依賴：apt install rclone 7zip（7zz）
+```
+
+或手動：
+
+```bash
+sudo useradd --system --home /var/lib/tg-archive --shell /usr/sbin/nologin tg-archive
+sudo mkdir -p /etc/tg-archive /var/lib/tg-archive /var/log/tg-archive
+sudo install -m 0755 bin/tg-archive-linux-amd64 /usr/local/bin/tg-archive
+sudo ./tg-archive config example | sudo tee /etc/tg-archive/config.yaml
+# 編輯配置（data_dir: /var/lib/tg-archive）
+sudo cp deploy/tg-archive.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now tg-archive
+```
+
+### 3. 憑證與登入
+
+```bash
+# 於 https://my.telegram.org/apps 申請 API ID / API Hash
+sudoedit /etc/tg-archive/env          # TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH / TG_ARCHIVE_ADMIN_PASSWORD
+sudo systemctl restart tg-archive
+
+# 互動登入（手機號 → 驗證碼 → 2FA；session 加密落盤）
+sudo -u tg-archive tg-archive login
+
+# Session 加密存於 /var/lib/tg-archive/session.enc（0600），重啟無需重登
+```
+
+**憑證來源有兩條**：`env` / YAML 啟動配置，或 Web「設定 → Telegram 憑證」直接填寫
+（API Hash 以 AES-GCM 加密存入 `settings` 表，優先於啟動配置）。後者適合不想重啟
+服務的場景；`run` daemon 會從 `settings` 表解析憑證。
+
+**Telegram 帳號登入也有三條路徑**（皆產生同一份加密 session）：
+
+| 路徑 | 入口 | 適用情境 |
+|---|---|---|
+| 手機號 | CLI `tg-archive login`，或 Web「Telegram」頁 | 驗證碼 → 2FA |
+| QR 掃碼 | Web「Telegram」頁 | 以手機 Telegram 掃碼授權 |
+| tdata 匯入 | Web「Telegram」頁上傳 tdata 目錄 zip（可選 passcode） | 已登入的 Telegram Desktop，無需簡訊 |
+
+> tdata 匯入只需 `key_datas` 與 `datas` 等授權檔案，壓縮時請排除媒體快取
+> （上限 64 MiB）；上傳內容解壓至臨時目錄並於結束後清除。
+
+### 4. 基本使用流程
+
+```bash
+tg-archive init                        # 初始化（冪等）
+tg-archive login                       # 互動登入
+tg-archive chats sync                  # 同步聊天列表
+tg-archive chats list --search "關鍵字"
+tg-archive status                      # 系統狀態
+
+# 下載（--ids 為消息 ID 清單；Ctrl+C 暫停保留進度）
+tg-archive download --peer channel:123 --ids 5120,5121,5155
+
+# 下載 + 解壓（密碼取自密碼庫）+ 上傳
+tg-archive passwords add --label "某頻道密碼" --password-file ./pw.txt
+tg-archive download --peer channel:123 --ids 5200 --extract --password-ids 1 \
+  --remote gdrive:archive/2026
+
+# 任務管理
+tg-archive tasks list
+tg-archive tasks show 1
+tg-archive tasks pause 1 / resume 1 --run / cancel 1 / retry 1 --run
+
+# Telegraph 頁面圖片（不需 Telegram 帳號；--folder 預設取頁面標題）
+tg-archive telegraph info https://telegra.ph/some-page-11-16     # 只列出圖片
+tg-archive telegraph get https://telegra.ph/some-page-11-16 \
+  --folder "some-page" --remote gdrive:archive/telegraph
+
+# 本地檔案管理（確認雲端上傳完成後才清理本地）
+tg-archive files list                  # 列出檔案、上傳狀態、可否清理
+tg-archive files cleanup               # 僅預覽，不刪除任何檔案
+tg-archive files cleanup --folder "資料夾名"
+tg-archive files cleanup --confirm     # 我確認上傳完成，真正刪除已上傳的檔案
+tg-archive run --web                   # daemon：自動分派 + Web UI
+```
+
+> **Web 端專屬流程**：於「任務」頁點「+ 新增任務」開啟彈窗，兩個頁籤：
+> **Telegram 連結**——貼 `t.me/...` 解析後**手動勾選下載內容**（訊息媒體 /
+> 評論區 / 訊息＋評論區——單一任務混合兩個 peer、產物落同一資料夾 /
+> 這是壓縮文件）；**Telegraph 圖片**——貼
+> `telegra.ph/<頁面>` 解析出該頁全部圖片並建立任務。「保存資料夾名」（`config.dest_name`，產物落
+> `files/<名稱>/`）由連結預填且可修改，**自動上傳時必填**。
+> 上傳目標為單一下拉選單：**不上傳** / **預設位置**（直接使用「上傳」頁保存的
+> 預設目標，無需填路徑） / 具體 Remote（可選填遠端路徑）。點任務列開啟
+> **詳情彈窗**查看進度、設定、項目明細，
+> 並在彈窗底部暫停 / 繼續 / 取消 / 重試 / 補上傳。於「上傳」頁設定
+> **預設上傳目標**（Remote + 遠端路徑）後，新任務選「預設位置」即自動套用。
+
+### 5. Web UI
+
+```bash
+tg-archive run --web                   # http://127.0.0.1:8080
+```
+
+- 預設僅監聽 `127.0.0.1`；遠端訪問請以 SSH 隧道（`ssh -L 8080:127.0.0.1:8080 vps`）或 **TLS 反向代理**（nginx/caddy，並設配置 `server.tls: true` 啟用 Cookie Secure）。
+- 初始管理員密碼：`TG_ARCHIVE_ADMIN_PASSWORD` 環境變數，或首次啟動自動生成於 `data/admin_password.txt`（0600，請立即查閱）。
+- 登入限流：同 (IP, 帳號) 15 分鐘 5 次失敗即鎖定 15 分鐘（SQLite 持久化，重啟仍生效）。
+- 所有狀態變更請求經 CSRF 雙重驗證；會話以 HttpOnly Cookie 承載，登出伺服器端撤銷。
+
+**頁面職責**（避免功能散落）：
+
+| 頁面 | 職責 |
+|---|---|
+| 總覽 | 統計、任務 / 上傳概況（3s 輪詢） |
+| Telegram | 賬號卡片管理：每張卡對應一個賬號（啟用/停用、同步聊天、獨立 API 憑證、移除）；「+ 新增賬號」手機號 / QR / tdata 登入；聊天同步 |
+| 頻道監聽 | 新增／編輯／啟停頻道監聽規則（自訂輪詢間隔、目標資料夾、解壓與上傳目標）、即時檢視游標與最近任務、手動觸發檢查 |
+| 任務 | 概況卡片 + 任務隊列；「+ 新增任務」彈窗（Telegram 連結 / Telegraph 圖片兩個頁籤）、點列開啟詳情彈窗（進度 / 設定 / 項目明細 / 暫停 / 繼續 / 取消 / 重試 / 補上傳 / 下載賬號） |
+| 壓縮包 | 解壓記錄與密碼庫 |
+| 上傳 | **預設上傳目標**（Remote 由 `GET /api/rclone/remotes` 只讀列出）、上傳記錄、重試 / 補上傳 |
+| 本地檔案 | 本地產物清單與上傳狀態、清理預覽、勾選確認後刪除已上傳檔案（另支援經額外二次確認框刪除未上傳檔案） |
+| 設定 | 運行時設置熱更新（鍵白名單與數值範圍校驗）、憑證脫敏顯示 |
+| 日誌 | 事件等級過濾 |
+
+**本地檔案清理流程**：在「本地檔案」頁檢視每個檔案的上傳狀態 →
+「預覽可清理檔案」（dry-run，不動任何檔案）→「確認上傳完成，刪除本地檔案」→
+勾選確認框 → 才送出帶 `confirm: true` 的請求。可用資料夾下拉限定範圍；
+清理結果會寫入事件流供「日誌」頁追蹤。
+
+**預設上傳目標**：於「上傳」頁選擇 Remote 並填遠端路徑後按「保存」，值寫入
+`settings` 表的 `upload.default_remote` / `upload.default_remote_path`；`GET /api/settings`
+會讀回該值（因此重新整理頁面仍可見）。建立任務未指定 `target_remote` 時自動套用，
+並一律正規化為 rclone 的 `remote:path` 格式（無路徑時為 `remote:`），同時啟用
+`auto_upload`；「補上傳」即使不帶 remote 也會回退到此預設值。
+
+**雲端資料夾命名**：無論「下載後自動上傳」或「補上傳」，一律在目標目錄下建立
+一個**與本機下載資料夾同名**的目錄，檔案直接平鋪放進去；不會自動加任務號、
+日期等層級。資料夾名優先順序為 `remote_folder` > `dest_name` > 本機產物目錄名
+（純數字的 `<downloads>/<task_id>/` 不算）。因此 `POST /api/tasks` 在會自動上傳
+但 `dest_name` 為空時直接回 400，避免檔案散落在目標根目錄、同名檔案互相覆蓋。
+若要用別的名字，可在「上傳」頁的「資料夾名」欄位填寫（存 `settings` 表的
+`upload.default_folder`），或於 `POST /api/tasks/{id}/upload` 帶 `folder` 指定。
+目標路徑末段已是同名資料夾時不會重複建立。
+
+**本地檔案保留**：新建任務的 `keep_local` 預設為 `true`（可顯式傳 `false`），
+上傳成功也不自動刪除本機檔案；清理一律走上一節的顯式確認流程。
+
+## 配置補充
+
+YAML 僅為**啟動引導**，運行時設置存於 SQLite `settings` 表。即時生效的項目：
+API 憑證、預設上傳目標、rclone 傳輸參數（`config_mode` / `transfers` / `bwlimit` /
+`retries`，Worker 每次上傳前讀取）。`limits.*` 與 `extract.*` 仍屬啟動引導項，
+修改後需重啟服務。`rclone_config_path` 為啟動引導項，可由
+`TG_ARCHIVE_RCLONE_CONFIG_PATH` 環境變數注入，並由所有 rclone 呼叫一致套用。
+
+| 配置項 | 說明 |
+|---|---|
+| `storage.data_dir` | 資料庫 / master.key / session / 下載與解壓暫存的根目錄 |
+| `storage.files_dir` | 使用者檔案根目錄；空值 = `<data_dir>/files`（`dest_name` 任務產物落此） |
+| `upload.rclone_config_path` | rclone 配置檔明確路徑（服務帳號讀不到 `~/.config/rclone` 時，如 `/etc/tg-archive/rclone.conf`）；`user_config` 模式下所有 rclone 呼叫一致套用 |
+| `upload.config_mode` | `user_config`（預設，只讀既有配置）/ `isolated`（`--config ""` + 環境變數注入） |
+| `server.tls` | 位於 TLS 反向代理之後設 `true`，啟用 Cookie Secure |
+
+## 任務恢復語意（重要）
+
+任務項目（task_items）以「管道位置」記錄進度：
+
+```
+pending → downloading → downloaded → extracting → extracted → uploading → done
+              ↓                ↓              ↓                           ↓
+          failed_dl        （有後續階段）   failed_ex                  failed_up
+```
+
+- **retry 僅重執行失敗階段**：`failed_dl` 從 `.part` 已驗證偏移續傳；`failed_ex` 用已下載壓縮包重解壓；`failed_up` 用既有產物重新上傳。
+- **已到達 `downloaded`/`extracted`/`done`/`skipped` 的項目一律保留**——上傳失敗絕不重新下載。
+- 程序強制退出後，`run` 啟動時自動恢復：crash 殘留項目轉為對應 `failed_*`，任務回 PENDING 重新分派。
+- 磁碟空間不足 → 任務**暫停**（非失敗）；騰出空間後 `resume` 續跑。
+
+## 多賬號分流語意（重要）
+
+- **逐任務輪詢**：每個下載任務被領取時從啟用賬號卡片中輪詢選定一張，整個任務的下載階段固定用該賬號（任務詳情顯示「下載賬號 #ID」）；連續任務自動輪換。
+- **賬號必須能訪問目標頻道**：分流賬號對公開頻道可直接解析；私有頻道 / 討論群要求該賬號已加入，否則該 item 標 `failed_dl`（錯誤訊息含賬號），retry 重新輪詢到有權限的賬號即可完成。
+- **每賬號獨立 API 憑證**（可選）：卡片上單獨填 API ID/Hash（加密落庫），避免多賬號共用同一組憑證的連坐封禁風險；未填則共用全局憑證。
+- **連結解析 / 評論區掃描 / 聊天同步**使用第一張啟用卡片（主卡）；舊版單賬號的 `session.enc` 在服務啟動時自動遷移為第一張卡片（冪等，原檔保留）。
+
+## 安全要點
+
+| 項目 | 措施 |
+|---|---|
+| Telegram session | AES-256-GCM 加密落盤（0600）；可冒用帳號，**絕不入 Git** |
+| master.key | session 與密碼庫的加密根金鑰（0600）；遺失 = session/密碼庫不可解密 |
+| API Hash / 密碼 | 環境變數注入，不入配置檔與日誌 |
+| Web 認證 | HttpOnly Cookie + SameSite=Strict + CSRF 雙重驗證 + 登入限流（反代採 XFF 最右 IP、鎖定不刷新視窗、定期清理過期嘗試）；`PUT /api/settings` 鍵白名單與型別校驗；預設僅 127.0.0.1 |
+| 壓縮包 | Magic Bytes 驗證 + Zip Slip 預檢 + 解壓限額 + symlink 拒絕 + 獨立目錄 |
+| rclone | 預設只讀用戶配置；命令白名單禁用一切 config 寫入 |
+| 本地檔案清理 | 預設只刪 `upload_status=uploaded` 檔案（未上傳需顯式雙重確認）；路徑須落於允許目錄且驗證父目錄非符號連結逃逸；進行中任務引用中檔案禁止刪除；支援 dry-run 預覽 |
+
+## 備份與升級
+
+```bash
+# 備份（含資料庫、master.key、session、密碼——全部敏感資產）
+sudo tar czf /root/tg-archive-backup.tgz -C /var/lib tg-archive
+
+# 升級二進位（資料相容；遷移自動執行）
+sudo systemctl stop tg-archive
+sudo install -m 0755 bin/tg-archive-linux-amd64 /usr/local/bin/tg-archive
+sudo systemctl start tg-archive
+
+# 還原
+sudo systemctl stop tg-archive
+sudo rm -rf /var/lib/tg-archive && sudo tar xzf /root/tg-archive-backup.tgz -C /var/lib
+sudo chown -R tg-archive:tg-archive /var/lib/tg-archive
+sudo systemctl start tg-archive
+```
+
+## 開發
+
+```bash
+make web               # 構建前端（npm ci + vite build）
+make build             # 前端 + 本機二進位（含版本資訊注入）
+make test              # 執行全部 Go 單元測試
+make vet               # 靜態檢查
+make fmt               # 格式化
+make build-linux       # Linux amd64 交叉編譯（需先 make web）
+make build-linux-arm64 # Linux arm64 交叉編譯（需先 make web）
+make build-linux-all   # 同時編譯 Linux amd64 與 arm64
+```
+
+### 自動化 CI 與版本發布
+
+- **CI（`.github/workflows/ci.yml`）**：每次推送至 `main` 或建立 Pull Request 時，自動建置前端並執行 `go vet`、`go test` 與 Linux `amd64` / `arm64` 交叉編譯驗證。
+- **Release（`.github/workflows/release.yml`）**：推送 `v*` 語意化版本標籤（例如 `git tag v0.1.0 && git push origin v0.1.0`）或於 GitHub Actions 手動觸發時，自動建置內嵌 Web UI 的純 Go 靜態二進位，打包 Linux `amd64`（x86_64）與 `arm64` 發布壓縮包與 `SHA256SUMS.txt` 並建立 GitHub Release。
+
+依賴以 `go.mod` 為準：gotd/td v0.166.0、gotd/contrib v0.26.0、modernc.org/sqlite v1.62.0（純 Go 無 CGO）、cobra v1.10.2、yaml.v3 v3.0.1。
+
+### 項目結構
+
+```
+cmd/tg-archive/        進入點
+internal/config/       YAML + 環境變數覆蓋 + 預設值
+internal/database/     SQLite（modernc，WAL）+ 版本遷移
+internal/logging/      slog 結構化日誌
+internal/crypt/        AES-256-GCM（session、密碼庫）
+internal/telegram/     gotd/td 封裝（唯一 import gotd 的包；含 tdata 匯入、QR、連結解析、頻道增量掃描）
+internal/archive/      Magic Bytes 識別 + 7zz 解壓（唯一 exec 7zz 的包）
+internal/upload/       rclone 封裝（唯一 exec rclone 的包）
+internal/tasks/        狀態機 / Claim / Worker / Scheduler
+internal/service/      Service Layer（CLI 與 Web 共用：認證、聊天、掃描、頻道監聽、本地檔案等）
+internal/server/       HTTP API（HttpOnly Cookie + CSRF + SSE）
+internal/cli/          Cobra 命令
+web/                   React 19 + HeroUI 3 + Radix/shadcn + TS + Vite + Tailwind v4（go:embed）
+web/dist/              vite 構建產物（不入庫，僅保留 .gitkeep 供 embed）
+deploy/                systemd unit / 安裝腳本 / 配置示例
+```
+
+### 已知限制
+
+目前仍可持續增強的項目包括：SQLite 單連線在高併發下的效能調優、失敗任務自動指數退避重試、SSE 逐塊（per-chunk）即時進度推送，以及啟動引導項（`limits.*` / `extract.*`）修改後仍需重啟服務。
+
+## License
+
+項目代碼授權待定。依賴均為寬鬆授權（MIT / Apache-2.0 / BSD-3）；rclone 與 7zz 為外部調用的系統二進位，不隨本程序發布。

@@ -1,0 +1,460 @@
+// Package config 負責載入、合併與驗證 tg-archive 的啟動配置。
+//
+// 配置優先順序（高 → 低）：
+//  1. 命令列旗標（由呼叫方傳入 Overrides）
+//  2. 環境變數 TG_ARCHIVE_*（敏感值如 API Hash、管理員密碼僅能由此注入，不落配置檔）
+//  3. YAML 配置檔
+//  4. 內建預設值
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// 環境變數名稱常數；統一以 TG_ARCHIVE_ 為前綴，避免與其他工具衝突。
+const (
+	envPrefix          = "TG_ARCHIVE_"
+	envListen          = envPrefix + "LISTEN"
+	envDataDir         = envPrefix + "DATA_DIR"
+	envLogLevel        = envPrefix + "LOG_LEVEL"
+	envAPIID           = envPrefix + "API_ID"
+	envAPIHash         = envPrefix + "API_HASH"
+	envDeviceModel     = envPrefix + "DEVICE_MODEL"
+	envAdminPassword   = envPrefix + "ADMIN_PASSWORD"
+	envRclonePath      = envPrefix + "RCLONE_PATH"
+	envRcloneCfgPath   = envPrefix + "RCLONE_CONFIG_PATH"
+	envUploadMode      = envPrefix + "UPLOAD_MODE"
+	envSevenZip        = envPrefix + "SEVENZIP_PATH"
+	envDownloadWorkers = envPrefix + "DOWNLOAD_WORKERS"
+	envUploadWorkers   = envPrefix + "UPLOAD_WORKERS"
+)
+
+// 上傳配置模式；對應架構文件 §7.5 的 rclone 雙模式設計。
+const (
+	// ModeUserConfig（預設）：不傳 --config，rclone 讀取用戶既有配置；
+	// 本程序只發起讀取與傳輸命令，永不修改用戶配置。
+	ModeUserConfig = "user_config"
+	// ModeIsolated：--config ""（記憶體配置）+ RCLONE_CONFIG_* 環境變數注入憑證；
+	// 此模式下用戶既有 Remote 不可見。
+	ModeIsolated = "isolated"
+)
+
+// Config 為 tg-archive 的完整啟動配置。
+type Config struct {
+	Server   ServerConfig   `yaml:"server"`
+	Auth     AuthConfig     `yaml:"auth"`
+	Telegram TelegramConfig `yaml:"telegram"`
+	Storage  StorageConfig  `yaml:"storage"`
+	Limits   LimitsConfig   `yaml:"limits"`
+	Upload   UploadConfig   `yaml:"upload"`
+	Extract  ExtractConfig  `yaml:"extract"`
+	Logging  LoggingConfig  `yaml:"logging"`
+
+	// Paths 為由 DataDir 派生的檔案路徑集合；不參與 YAML 序列化，
+	// 由 Normalize 統一填充，其他模組一律從此讀取路徑，不得自行拼接。
+	Paths Paths `yaml:"-"`
+}
+
+// ServerConfig 定義 Web API 監聽與部署語意（Phase 7 使用，此處僅定義結構）。
+type ServerConfig struct {
+	Listen string `yaml:"listen"` // 預設僅監聽本機回環位址
+	TLS    bool   `yaml:"tls"`    // 部署於 TLS 反向代理之後時設 true，啟用 Cookie Secure 標記
+}
+
+// AuthConfig 定義 Web 管理員認證參數。
+type AuthConfig struct {
+	Username         string `yaml:"username"`
+	AdminPassword    string `yaml:"-"` // 僅接受環境變數 TG_ARCHIVE_ADMIN_PASSWORD，明文不入配置檔
+	SessionMaxHours  int    `yaml:"session_max_hours"`
+	IdleMaxMinutes   int    `yaml:"idle_max_minutes"`
+	MaxLoginFailures int    `yaml:"max_login_failures"`
+	LockoutMinutes   int    `yaml:"lockout_minutes"`
+}
+
+// TelegramConfig 定義 MTProto 帳號參數（https://my.telegram.org/apps 取得）。
+type TelegramConfig struct {
+	APIID       int    `yaml:"api_id"`
+	APIHash     string `yaml:"api_hash"` // 敏感值；建議以環境變數注入
+	DeviceModel string `yaml:"device_model"`
+	LangCode    string `yaml:"lang_code"`
+}
+
+// StorageConfig 僅儲存資料根目錄；其餘路徑由 Normalize 派生，
+// 避免配置檔中出現大量冗餘且可能互相矛盾的路徑欄位。
+type StorageConfig struct {
+	DataDir  string `yaml:"data_dir"`
+	FilesDir string `yaml:"files_dir"` // 用戶檔案根目錄（任務 dest_name 落此）；空 = <data_dir>/files
+}
+
+// LimitsConfig 控制各階段併發與節流。
+type LimitsConfig struct {
+	DownloadWorkers     int   `yaml:"download_workers"`      // 任務級併發（同時執行任務數）
+	UploadWorkers       int   `yaml:"upload_workers"`        // 上傳階段併發
+	ScanPageIntervalMS  int   `yaml:"scan_page_interval_ms"` // 歷史掃描分頁間隔，預防 FloodWait
+	MinFreeSpaceMB      int64 `yaml:"min_free_space_mb"`     // 下載目錄最低可用空間；不足暫停任務
+	EventsRetentionDays int   `yaml:"events_retention_days"` // 事件流保留天數
+}
+
+// UploadConfig 控制 rclone 調用方式與傳輸參數。
+type UploadConfig struct {
+	RclonePath string `yaml:"rclone_path"`
+	ConfigMode string `yaml:"config_mode"` // user_config（預設）| isolated
+	// RcloneConfigPath 為 rclone 配置檔明確路徑（服務帳號無法讀用戶預設
+	// 位置時使用，如 /etc/tg-archive/rclone.conf）；空 = rclone 預設搜尋。
+	RcloneConfigPath string `yaml:"rclone_config_path"`
+	Transfers        int    `yaml:"transfers"`
+	BWLimit          string `yaml:"bwlimit"` // rclone --bwlimit 語法（bytes/s，如 10M）；空 = 不限速
+	Retries          int    `yaml:"retries"`
+}
+
+// ExtractConfig 控制 7zz 解壓與 Zip Bomb 防護上限。
+type ExtractConfig struct {
+	SevenZipPath   string `yaml:"sevenzip_path"`
+	MaxExtractSize int64  `yaml:"max_extract_size"` // 單一壓縮包解壓後總大小上限（位元組）
+	MaxFileCount   int    `yaml:"max_file_count"`   // 單一壓縮包條目數上限
+}
+
+// LoggingConfig 定義日誌等級與輸出目錄。
+type LoggingConfig struct {
+	Level string `yaml:"level"` // debug|info|warn|error
+	Dir   string `yaml:"dir"`   // 空 = <data_dir>/logs
+}
+
+// Paths 為資料目錄內的派生路徑。
+type Paths struct {
+	ConfigFile string // 實際載入的配置檔路徑（可能為空 = 全預設）
+	DB         string
+	MasterKey  string
+	Session    string
+	// AccountSessions 為多賬號卡片的 session 檔根目錄（<data_dir>/sessions，
+	// 每張卡片一份 <id>.enc）。舊單賬號的 Session 保留作為遷移來源與回退。
+	AccountSessions string
+	Downloads       string
+	Extract         string
+	Temp            string
+	Logs            string
+	Files           string // 用戶檔案根目錄（dest_name 任務的產物落此）
+}
+
+// Default 回傳內建預設配置；data_dir 相對當前工作目錄，部署時以配置檔或旗標覆寫。
+func Default() *Config {
+	return &Config{
+		Server: ServerConfig{
+			Listen: "127.0.0.1:8080",
+		},
+		Auth: AuthConfig{
+			Username:         "admin",
+			SessionMaxHours:  24,
+			IdleMaxMinutes:   60,
+			MaxLoginFailures: 5,
+			LockoutMinutes:   15,
+		},
+		Telegram: TelegramConfig{
+			DeviceModel: "tg-archive",
+			LangCode:    "en",
+		},
+		Storage: StorageConfig{
+			DataDir: "data",
+		},
+		Limits: LimitsConfig{
+			DownloadWorkers:     3,
+			UploadWorkers:       2,
+			ScanPageIntervalMS:  2000,
+			MinFreeSpaceMB:      1024,
+			EventsRetentionDays: 7,
+		},
+		Upload: UploadConfig{
+			RclonePath: "rclone",
+			ConfigMode: ModeUserConfig,
+			Transfers:  4,
+			Retries:    3,
+		},
+		Extract: ExtractConfig{
+			SevenZipPath:   "7zz",
+			MaxExtractSize: 20 << 30, // 20 GiB
+			MaxFileCount:   100000,
+		},
+		Logging: LoggingConfig{
+			Level: "info",
+		},
+	}
+}
+
+// Overrides 承載命令列旗標覆蓋（最高優先順序）；空值表示不覆蓋。
+type Overrides struct {
+	DataDir  string
+	LogLevel string
+}
+
+func (o Overrides) apply(c *Config) {
+	if o.DataDir != "" {
+		c.Storage.DataDir = o.DataDir
+	}
+	if o.LogLevel != "" {
+		c.Logging.Level = o.LogLevel
+	}
+}
+
+// Load 依優先順序載入配置並完成 Normalize。
+// yamlPath 為空時直接使用預設值 + 環境變數；配置檔不存在會回傳錯誤（呼叫方先用 SearchPath 探測）。
+func Load(yamlPath string, ov Overrides) (*Config, error) {
+	cfg := Default()
+	if yamlPath != "" {
+		data, err := os.ReadFile(yamlPath)
+		if err != nil {
+			return nil, fmt.Errorf("讀取配置檔失敗: %w", err)
+		}
+		// 直接 Unmarshal 進預設值物件：YAML 中未出現的欄位保留預設
+		if err := yaml.Unmarshal(data, cfg); err != nil {
+			return nil, fmt.Errorf("解析配置檔 %s 失敗: %w", yamlPath, err)
+		}
+	}
+	applyEnv(cfg)
+	ov.apply(cfg)
+	if err := cfg.Normalize(); err != nil {
+		return nil, err
+	}
+	cfg.Paths.ConfigFile = yamlPath
+	return cfg, nil
+}
+
+// SearchPath 依序探測配置檔位置：旗標 > TG_ARCHIVE_CONFIG > 工作目錄 > 系統目錄。
+// 找不到時回傳空字串（表示使用全預設值）。
+func SearchPath(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if v := os.Getenv(envPrefix + "CONFIG"); v != "" {
+		return v
+	}
+	candidates := []string{"config.yaml", "config.yml"}
+	if runtime.GOOS != "windows" {
+		candidates = append(candidates, "/etc/tg-archive/config.yaml")
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// applyEnv 以 TG_ARCHIVE_* 環境變數覆蓋配置。
+func applyEnv(c *Config) {
+	setStr := func(env string, dst *string) {
+		if v := os.Getenv(env); v != "" {
+			*dst = v
+		}
+	}
+	setInt := func(env string, dst *int) {
+		if v := os.Getenv(env); v != "" {
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				*dst = n
+			}
+		}
+	}
+	setStr(envListen, &c.Server.Listen)
+	setStr(envDataDir, &c.Storage.DataDir)
+	setStr(envLogLevel, &c.Logging.Level)
+	setStr(envAPIHash, &c.Telegram.APIHash)
+	setStr(envDeviceModel, &c.Telegram.DeviceModel)
+	setStr(envAdminPassword, &c.Auth.AdminPassword)
+	setStr(envRclonePath, &c.Upload.RclonePath)
+	setStr(envRcloneCfgPath, &c.Upload.RcloneConfigPath)
+	setStr(envUploadMode, &c.Upload.ConfigMode)
+	setStr(envSevenZip, &c.Extract.SevenZipPath)
+	if v := os.Getenv(envAPIID); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.Telegram.APIID = n
+		}
+	}
+	setInt(envDownloadWorkers, &c.Limits.DownloadWorkers)
+	setInt(envUploadWorkers, &c.Limits.UploadWorkers)
+}
+
+// Normalize 派生路徑並驗證關鍵欄位；Load 內部已自動呼叫。
+func (c *Config) Normalize() error {
+	if c.Storage.DataDir == "" {
+		c.Storage.DataDir = "data"
+	}
+	if !filepath.IsAbs(c.Storage.DataDir) {
+		abs, err := filepath.Abs(c.Storage.DataDir)
+		if err != nil {
+			return fmt.Errorf("解析資料目錄失敗: %w", err)
+		}
+		c.Storage.DataDir = abs
+	}
+	d := c.Storage.DataDir
+	c.Paths = Paths{
+		DB:              filepath.Join(d, "tg-archive.db"),
+		MasterKey:       filepath.Join(d, "master.key"),
+		Session:         filepath.Join(d, "session.enc"),
+		AccountSessions: filepath.Join(d, "sessions"),
+		Downloads:       filepath.Join(d, "downloads"),
+		Extract:         filepath.Join(d, "extract"),
+		Temp:            filepath.Join(d, "tmp"),
+		Logs:            filepath.Join(d, "logs"),
+		Files:           filepath.Join(d, "files"),
+	}
+	// files_dir 明確配置時覆蓋派生值（部署場景：/var/lib/tg-archive/files）
+	if c.Storage.FilesDir != "" {
+		fd, ferr := filepath.Abs(c.Storage.FilesDir)
+		if ferr != nil {
+			return fmt.Errorf("解析 files_dir 失敗: %w", ferr)
+		}
+		c.Paths.Files = fd
+	}
+	if c.Logging.Dir != "" {
+		// 明確配置的日誌目錄優先於派生值（部署場景：/var/log/tg-archive）
+		c.Paths.Logs = c.Logging.Dir
+	}
+
+	switch c.Upload.ConfigMode {
+	case "", ModeUserConfig:
+		c.Upload.ConfigMode = ModeUserConfig
+	case ModeIsolated:
+	default:
+		return fmt.Errorf("無效的 upload.config_mode %q（僅支援 %s / %s）",
+			c.Upload.ConfigMode, ModeUserConfig, ModeIsolated)
+	}
+
+	if c.Limits.DownloadWorkers <= 0 {
+		c.Limits.DownloadWorkers = 1
+	}
+	if c.Limits.UploadWorkers <= 0 {
+		c.Limits.UploadWorkers = 1
+	}
+	if c.Limits.ScanPageIntervalMS < 0 {
+		c.Limits.ScanPageIntervalMS = 0
+	}
+	if c.Limits.MinFreeSpaceMB < 0 {
+		c.Limits.MinFreeSpaceMB = 1024
+	}
+	if c.Limits.EventsRetentionDays <= 0 {
+		c.Limits.EventsRetentionDays = 7
+	}
+	if c.Upload.Transfers <= 0 {
+		c.Upload.Transfers = 4
+	}
+	if c.Upload.Retries <= 0 {
+		c.Upload.Retries = 3
+	}
+	if c.Extract.MaxExtractSize <= 0 {
+		c.Extract.MaxExtractSize = 20 << 30
+	}
+	if c.Extract.MaxFileCount <= 0 {
+		c.Extract.MaxFileCount = 100000
+	}
+	if c.Auth.SessionMaxHours <= 0 {
+		c.Auth.SessionMaxHours = 24
+	}
+	if c.Auth.IdleMaxMinutes <= 0 {
+		c.Auth.IdleMaxMinutes = 60
+	}
+	if c.Auth.MaxLoginFailures <= 0 {
+		c.Auth.MaxLoginFailures = 5
+	}
+	if c.Auth.LockoutMinutes <= 0 {
+		c.Auth.LockoutMinutes = 15
+	}
+	return nil
+}
+
+// EnsureDataDirs 建立資料目錄結構（冪等）；0o750 權限適用 Linux 部署，Windows 忽略。
+func (c *Config) EnsureDataDirs() error {
+	for _, dir := range []string{
+		c.Storage.DataDir, c.Paths.Downloads, c.Paths.Extract, c.Paths.Temp, c.Paths.Logs, c.Paths.Files,
+	} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("建立目錄 %s 失敗: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+// Redacted 回傳供展示的配置副本：敏感欄位以遮罩取代，僅用於 config show 與除錯輸出。
+func (c *Config) Redacted() *Config {
+	cp := *c
+	if cp.Telegram.APIHash != "" {
+		cp.Telegram.APIHash = "***"
+	}
+	if cp.Auth.AdminPassword != "" {
+		cp.Auth.AdminPassword = "***"
+	}
+	return &cp
+}
+
+// ExampleYAML 回傳帶註解的示例配置（config --example 與 init --write-config 使用）。
+func ExampleYAML() string {
+	return `# tg-archive 啟動引導配置。
+# 注意：本檔僅承擔進程啟動引導；運行時設置（併發、限速等）存於 SQLite，
+# 以 tg-archive config show / Web UI（Phase 7）查詢與熱更新。
+#
+# 敏感值建議以環境變數注入而不寫入本檔：
+#   TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH  — Telegram API 憑證
+#   TG_ARCHIVE_ADMIN_PASSWORD                — Web 管理員初始密碼
+
+server:
+  # 預設僅監聽本機回環；對外提供服務時請以 TLS 反向代理轉發
+  listen: 127.0.0.1:8080
+  # 位於 TLS 反向代理之後時設為 true（啟用 Cookie Secure 標記）
+  tls: false
+
+auth:
+  username: admin
+  session_max_hours: 24
+  idle_max_minutes: 60
+  max_login_failures: 5
+  lockout_minutes: 15
+
+telegram:
+  # 於 https://my.telegram.org/apps 申請；建議以環境變數注入 api_hash
+  api_id: 0
+  api_hash: ""
+  device_model: tg-archive
+  lang_code: en
+
+storage:
+  # 資料根目錄：資料庫、master key、加密 session、下載與解壓暫存皆置於此
+  data_dir: /var/lib/tg-archive
+  # 使用者檔案根目錄（dest_name 任務產物落 <files_dir>/<名稱>/）；留空 = <data_dir>/files
+  # files_dir: /var/lib/tg-archive/files
+
+limits:
+  download_workers: 3
+  upload_workers: 2
+  # 歷史掃描分頁間隔（毫秒），預防 FloodWait
+  scan_page_interval_ms: 2000
+
+upload:
+  rclone_path: /usr/bin/rclone
+  # user_config（預設）: 只讀使用 rclone 既有配置，永不修改
+  # isolated: --config "" 記憶體模式 + RCLONE_CONFIG_* 環境變數注入（用戶 Remote 不可見）
+  config_mode: user_config
+  # 服務帳號讀不到 ~/.config/rclone/rclone.conf 時指定明確路徑（如 /etc/tg-archive/rclone.conf）；
+  # 亦可透過 TG_ARCHIVE_RCLONE_CONFIG_PATH 注入；留空 = rclone 預設搜尋
+  rclone_config_path: ""
+  transfers: 4
+  # 限速（rclone --bwlimit 語法，bytes/s，如 10M）；留空不限
+  bwlimit: ""
+  retries: 3
+
+extract:
+  sevenzip_path: /usr/bin/7zz
+  # Zip Bomb 防護：單一壓縮包解壓後總大小與條目數上限
+  max_extract_size: 21474836480   # 20 GiB
+  max_file_count: 100000
+
+logging:
+  level: info
+  # 日誌目錄；留空使用 <data_dir>/logs
+  # dir: /var/log/tg-archive
+`
+}

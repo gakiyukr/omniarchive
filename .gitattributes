@@ -1,0 +1,14 @@
+# 統一行尾：本倉庫原始碼一律以 LF 入庫與檢出。
+# Windows 預設 core.autocrlf=true 曾造成「LF will be replaced by CRLF」警告，
+# 明確宣告後可避免換行漂移與無意義的整檔 diff。
+* text=auto eol=lf
+
+# 二進位檔不做文字轉換
+*.gz binary
+*.zip binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.enc binary
+*.db binary

@@ -1,0 +1,216 @@
+import { useCallback, useEffect, useState } from "react";
+import { Button } from "@heroui/react/button";
+import { Card } from "@heroui/react/card";
+import { Plus, RefreshCw, Trash2 } from "lucide-react";
+import { api, humanBytes, fmtTime } from "../api";
+import { StatusChip } from "../components/chip";
+import { ConfirmDialog } from "../components/confirm-dialog";
+import { Table } from "../components/table-lazy";
+import { notify } from "../components/toast-provider";
+import { Input } from "../components/ui/input";
+
+// Archives 頁：解壓記錄（含 wrong_password/failed 分類與失敗原因）與密碼庫管理。
+interface ArchiveRow {
+  id: number;
+  task_item_id: number;
+  archive_format: string;
+  status: string;
+  extracted_dir: string;
+  file_count: number;
+  total_size: number;
+  error: string;
+  created_at: number;
+}
+
+export default function Archives() {
+  const [rows, setRows] = useState<ArchiveRow[]>([]);
+  const [passwords, setPasswords] = useState<
+    { id: number; label: string; success_count: number }[]
+  >([]);
+  const [label, setLabel] = useState("");
+  const [password, setPassword] = useState("");
+  const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [a, p] = await Promise.all([
+        api.get<{ items: ArchiveRow[] }>("/api/archives"),
+        api.get<{ items: { id: number; label: string; success_count: number }[] }>(
+          "/api/passwords",
+        ),
+      ]);
+      setRows(a.items);
+      setPasswords(p.items);
+    } catch (e: any) {
+      notify.error(e.message);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const addPassword = async () => {
+    if (!password) return;
+    setBusy(true);
+    try {
+      await api.post("/api/passwords", { label, password });
+      setPassword("");
+      setLabel("");
+      notify.success("已新增密碼候選");
+      await load();
+    } catch (e: any) {
+      notify.error(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (deleteId === null) return;
+    setBusy(true);
+    try {
+      await api.del(`/api/passwords/${deleteId}`);
+      notify.info("已刪除密碼候選");
+      setDeleteId(null);
+      await load();
+    } catch (e: any) {
+      notify.error(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <h1 className="text-lg font-semibold">壓縮包解壓記錄</h1>
+        <Button size="sm" variant="secondary" onPress={() => load()}>
+          <RefreshCw className="h-3.5 w-3.5" />
+          <span>重新整理</span>
+        </Button>
+      </div>
+
+      <Card className="border border-line bg-panel">
+        <Card.Content className="p-0">
+          <Table>
+            <Table.ScrollContainer className="overflow-x-auto">
+              <Table.Content aria-label="壓縮包解壓記錄" className="min-w-[820px] table-fixed">
+                <Table.Header>
+                  <Table.Column isRowHeader className="w-16">
+                    ID
+                  </Table.Column>
+                  <Table.Column className="w-24">格式</Table.Column>
+                  <Table.Column className="w-32">狀態</Table.Column>
+                  <Table.Column className="w-20">檔案數</Table.Column>
+                  <Table.Column className="w-28">解壓大小</Table.Column>
+                  <Table.Column>失敗原因</Table.Column>
+                  <Table.Column className="w-40">時間</Table.Column>
+                </Table.Header>
+                <Table.Body>
+                  {rows.map((r) => (
+                    <Table.Row key={r.id}>
+                      <Table.Cell className="font-mono text-dim">{r.id}</Table.Cell>
+                      <Table.Cell>{r.archive_format || "-"}</Table.Cell>
+                      <Table.Cell>
+                        <StatusChip status={r.status} />
+                      </Table.Cell>
+                      <Table.Cell>{r.file_count}</Table.Cell>
+                      <Table.Cell>{humanBytes(r.total_size)}</Table.Cell>
+                      <Table.Cell className="truncate text-soft">
+                        <span title={r.error}>{r.error || "-"}</span>
+                      </Table.Cell>
+                      <Table.Cell className="text-xs text-dim">
+                        {fmtTime(r.created_at)}
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                  {rows.length === 0 && (
+                    <Table.Row>
+                      <Table.Cell colSpan={7} className="py-6 text-center text-dim">
+                        尚無解壓記錄。
+                      </Table.Cell>
+                    </Table.Row>
+                  )}
+                </Table.Body>
+              </Table.Content>
+            </Table.ScrollContainer>
+          </Table>
+        </Card.Content>
+      </Card>
+
+      <Card className="border border-line bg-panel">
+        <Card.Header>
+          <Card.Title className="text-base font-semibold">密碼庫</Card.Title>
+          <Card.Description className="text-xs text-dim">
+            AES-GCM 加密落庫，自動解壓時依成功次數優先嘗試。
+          </Card.Description>
+        </Card.Header>
+        <Card.Content className="space-y-4">
+          <div className="flex flex-wrap gap-2 text-sm">
+            <Input
+              className="w-40"
+              placeholder="標籤"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+            <Input
+              className="w-60"
+              type="password"
+              placeholder="密碼（AES-GCM 加密落庫）"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+            <Button
+              variant="primary"
+              isDisabled={!password || busy}
+              onPress={addPassword}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新增</span>
+            </Button>
+          </div>
+
+          <ul className="divide-y divide-line text-sm">
+            {passwords.map((p) => (
+              <li
+                key={p.id}
+                className="flex items-center justify-between py-2"
+              >
+                <span>
+                  <span className="font-mono text-dim">#{p.id}</span>{" "}
+                  <span>{p.label || "（無標籤）"}</span>
+                  <span className="ml-2 text-xs text-dim">
+                    成功 {p.success_count} 次
+                  </span>
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onPress={() => setDeleteId(p.id)}
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                  <span className="text-red-500">刪除</span>
+                </Button>
+              </li>
+            ))}
+            {passwords.length === 0 && (
+              <li className="py-3 text-center text-xs text-dim">尚無密碼。</li>
+            )}
+          </ul>
+        </Card.Content>
+      </Card>
+
+      <ConfirmDialog
+        open={deleteId !== null}
+        title="刪除密碼候選"
+        description={`確定要刪除密碼 #${deleteId ?? ""} 嗎？刪除後無法復原。`}
+        confirmLabel="確認刪除"
+        busy={busy}
+        onConfirm={confirmDelete}
+        onClose={() => setDeleteId(null)}
+      />
+    </div>
+  );
+}

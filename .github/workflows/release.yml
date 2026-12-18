@@ -1,0 +1,147 @@
+# 版本發布：推送 v* 標籤或手動觸發時，建置內嵌 Web UI 的 Linux amd64 與 arm64 靜態產物並發布 GitHub Release。
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "欲發布的版本標籤（例如 v0.1.0；需已存在或將以此標籤建立 Release）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Linux (amd64 / arm64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 檢出原始碼
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 決定發布版本號
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "錯誤：版本標籤 '${TAG}' 不符合語意化版本格式（範例：v0.1.0、v1.0.0-rc.1）" >&2
+            exit 1
+          fi
+          COMMIT="$(git rev-parse --short HEAD)"
+          PRERELEASE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "commit=${COMMIT}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: 設定 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: 建置 Web 前端（嵌入二進位）
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
+
+      - name: 設定 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 發版前檢查與測試
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: 建置並打包 Linux amd64 / arm64 產物
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          LDFLAGS="-s -w -X github.com/gakiyukr/tg-archive/internal/version.Version=${VERSION} -X github.com/gakiyukr/tg-archive/internal/version.Commit=${COMMIT}"
+          rm -rf dist
+          mkdir -p dist
+
+          for arch in amd64 arm64; do
+            echo "=== 建置 linux/${arch} ==="
+            BIN_PATH="dist/tg-archive-linux-${arch}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+              go build -trimpath -ldflags "${LDFLAGS}" -o "${BIN_PATH}" ./cmd/tg-archive
+            chmod 0755 "${BIN_PATH}"
+
+            STAGE_DIR="dist/stage/tg-archive_${VERSION}_linux_${arch}"
+            mkdir -p "${STAGE_DIR}/deploy"
+            cp "${BIN_PATH}" "${STAGE_DIR}/tg-archive"
+            cp README.md "${STAGE_DIR}/README.md"
+            cp deploy/config.example.yaml deploy/tg-archive.service deploy/install.sh "${STAGE_DIR}/deploy/"
+            chmod 0755 "${STAGE_DIR}/deploy/install.sh"
+
+            tar -C "dist/stage" -czf "dist/tg-archive_${VERSION}_linux_${arch}.tar.gz" "tg-archive_${VERSION}_linux_${arch}"
+          done
+
+          rm -rf dist/stage
+
+          # 驗證 amd64 二進位版本資訊注入正確
+          ./dist/tg-archive-linux-amd64 version
+          file dist/tg-archive-linux-amd64 dist/tg-archive-linux-arm64
+
+          (
+            cd dist
+            sha256sum \
+              tg-archive-linux-amd64 \
+              tg-archive-linux-arm64 \
+              "tg-archive_${VERSION}_linux_amd64.tar.gz" \
+              "tg-archive_${VERSION}_linux_arm64.tar.gz" \
+              > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: 建立或更新 GitHub Release 並上傳產物
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/tg-archive-linux-amd64"
+            "dist/tg-archive-linux-arm64"
+            "dist/tg-archive_${TAG}_linux_amd64.tar.gz"
+            "dist/tg-archive_${TAG}_linux_arm64.tar.gz"
+            "dist/SHA256SUMS.txt"
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，覆蓋上傳產物"
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          else
+            ARGS=(release create "${TAG}" "${ASSETS[@]}" --title "${TAG}" --generate-notes --target "${GITHUB_SHA}")
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi

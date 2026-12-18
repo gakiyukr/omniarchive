@@ -1,0 +1,71 @@
+@import "tailwindcss";
+@import "@heroui/react/styles";
+
+/* 語意顏色 token 與黑白單色 HeroUI 3 覆寫 */
+@theme inline {
+  --font-sans: "Inter", "Noto Sans TC", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+
+  --color-primary: var(--c-btn);
+  --color-muted: var(--c-dim);
+  --color-app: var(--c-app);
+  --color-panel: var(--c-panel);
+  --color-panel2: var(--c-panel2);
+  --color-panel2h: var(--c-panel2h);
+  --color-line: var(--c-line);
+  --color-input: var(--c-input);
+  --color-main: var(--c-main);
+  --color-soft: var(--c-soft);
+  --color-dim: var(--c-dim);
+  --color-dim2: var(--c-dim2);
+  --color-btn: var(--c-btn);
+  --color-btn-text: var(--c-btn-text);
+  --color-btn-hover: var(--c-btn-hover);
+}
+
+/* 淺色（預設）：HeroUI --accent 覆寫為近黑，衍生灰階 */
+:root,
+html.light,
+[data-theme="light"] {
+  --accent: oklch(0.145 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --c-app: #f4f5f7;
+  --c-panel: #ffffff;
+  --c-panel2: #eef0f3;
+  --c-panel2h: #e2e5ea;
+  --c-line: #e3e6eb;
+  --c-input: #ffffff;
+  --c-main: #141414;
+  --c-soft: #4a5058;
+  --c-dim: #6b7280;
+  --c-dim2: #98a0a8;
+  --c-btn: #141414;
+  --c-btn-text: #ffffff;
+  --c-btn-hover: #2d2d2d;
+  color-scheme: light;
+}
+
+/* 深色：HeroUI --accent 反轉為近白 */
+html.dark,
+[data-theme="dark"] {
+  --accent: oklch(0.922 0 0);
+  --accent-foreground: oklch(0.145 0 0);
+  --c-app: #0a0a0a;
+  --c-panel: #171717;
+  --c-panel2: #262626;
+  --c-panel2h: #404040;
+  --c-line: #262626;
+  --c-input: #1f1f1f;
+  --c-main: #ededed;
+  --c-soft: #a3a3a3;
+  --c-dim: #737373;
+  --c-dim2: #525252;
+  --c-btn: #ededed;
+  --c-btn-text: #141414;
+  --c-btn-hover: #ffffff;
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-app text-main font-sans antialiased;
+}

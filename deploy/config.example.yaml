@@ -1,0 +1,66 @@
+# tg-archive 啟動引導配置（Linux 部署示例）。
+# 本檔僅承擔進程啟動引導。上傳頁保存的預設目標與 rclone 傳輸參數
+# （config_mode / transfers / bwlimit / retries）存於 SQLite settings 表並即時生效；
+# 併發、解壓上限等仍為啟動引導項，修改本檔後需重啟服務。
+#
+# 敏感值建議以環境變數注入而不寫入本檔（見 deploy/install.sh 的 env 骨架）：
+#   TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH  — Telegram API 憑證
+#   TG_ARCHIVE_ADMIN_PASSWORD                — Web 管理員初始密碼
+
+server:
+  # 預設僅監聽本機回環；對外提供服務時請以 TLS 反向代理轉發（nginx/caddy）
+  listen: 127.0.0.1:8080
+  # 位於 TLS 反向代理之後時設為 true（啟用 Cookie Secure 標記）
+  tls: false
+
+auth:
+  username: admin
+  session_max_hours: 24
+  idle_max_minutes: 60
+  max_login_failures: 5
+  lockout_minutes: 15
+
+telegram:
+  # 於 https://my.telegram.org/apps 申請；建議以環境變數注入 api_hash
+  api_id: 0
+  api_hash: ""
+  device_model: tg-archive
+  lang_code: en
+
+storage:
+  # 資料根目錄：資料庫、master key、加密 session、下載與解壓暫存皆置於此
+  #（systemd 單元以 StateDirectory 保護此目錄權限）
+  data_dir: /var/lib/tg-archive
+  # 使用者檔案根目錄（dest_name 任務產物落 <files_dir>/<名稱>/）；留空 = <data_dir>/files
+  # files_dir: /var/lib/tg-archive/files
+
+limits:
+  download_workers: 3     # 同時執行的任務數上限
+  upload_workers: 2
+  scan_page_interval_ms: 2000
+  # 下載目錄最低可用空間；不足時任務暫停（騰出空間後 resume 續跑）
+  min_free_space_mb: 1024
+  events_retention_days: 7
+
+upload:
+  rclone_path: /usr/bin/rclone
+  # user_config（預設）: 只讀使用 rclone 既有配置，永不修改
+  # isolated: --config "" 記憶體模式 + RCLONE_CONFIG_* 環境變數注入（用戶 Remote 不可見）
+  config_mode: user_config
+  # 服務帳號讀不到 ~/.config/rclone/rclone.conf 時指定明確路徑
+  # （如 /etc/tg-archive/rclone.conf）；亦可透過 TG_ARCHIVE_RCLONE_CONFIG_PATH 注入
+  rclone_config_path: ""
+  transfers: 4
+  bwlimit: ""
+  retries: 3
+
+extract:
+  sevenzip_path: /usr/bin/7zz
+  # Zip Bomb 防護：單一壓縮包解壓後總大小與條目數上限
+  max_extract_size: 21474836480   # 20 GiB
+  max_file_count: 100000
+
+logging:
+  level: info
+  # 日誌目錄；留空使用 <data_dir>/logs（systemd 部署亦可僅用 journald）
+  # dir: /var/log/tg-archive

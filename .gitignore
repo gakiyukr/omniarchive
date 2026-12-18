@@ -1,0 +1,66 @@
+# ── 建構與發布產物（非源碼）──
+/bin/
+/dist/
+*.exe
+*.gz
+*.tgz
+*.tar
+*.zip
+*.7z
+*.rar
+
+# ── 內部開發文件與部署紀錄（不上傳至公開倉庫）──
+/docs/
+
+# ── 本地資料、下載暫存與敏感憑證（絕不可提交）──
+# Session 可冒用帳號；master.key 可解密 session 與密碼庫
+/data/
+/sessions/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.enc
+*.part
+master.key
+session.enc
+admin_password.txt
+rclone.conf
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.crt
+
+# ── 本地配置（部署環境相關；示例請以 `config example` 生成）──
+/config.yaml
+/config.yml
+
+# ── 日誌 ──
+*.log
+/logs/
+
+# ── 前端依賴與編譯產物 ──
+/web/node_modules/
+# vite 產物不入庫；保留 .gitkeep 讓 go:embed 在乾淨 clone 也能匹配到檔案
+/web/dist/*
+!/web/dist/.gitkeep
+*.tsbuildinfo
+
+# ── 本地工具、編輯器與系統雜檔 ──
+/.workbuddy/
+/.zcode/
+/.idea/
+/.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ── 測試與臨時檔 ──
+*.tmp
+*.test
+coverage.out
+coverage.html

@@ -1,0 +1,42 @@
+# tg-archive systemd 服務單元（Debian 12/13、Ubuntu Server）。
+# 安裝：
+#   sudo cp deploy/tg-archive.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now tg-archive
+[Unit]
+Description=tg-archive - Telegram archiving system
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tg-archive
+Group=tg-archive
+
+# 敏感值（API Hash、管理員密碼）建議經 EnvironmentFile 注入（0600 權限）：
+#   /etc/tg-archive/env 內容示例：
+#     TG_ARCHIVE_API_ID=123456
+#     TG_ARCHIVE_API_HASH=xxxx
+#     TG_ARCHIVE_ADMIN_PASSWORD=your-strong-password
+EnvironmentFile=-/etc/tg-archive/env
+
+# 配置檔（啟動引導；運行時設置走 SQLite 熱更新）
+ExecStart=/usr/local/bin/tg-archive run --web --config /etc/tg-archive/config.yaml
+Restart=on-failure
+RestartSec=5
+
+# 硬化設定
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/tg-archive /var/log/tg-archive
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# 日誌交由 journald（另可配置 logging.dir 落檔）
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,319 @@
+import { useEffect, useState } from "react";
+import { Button } from "@heroui/react/button";
+import {
+  api,
+  fmtTime,
+  humanBytes,
+  TaskDetail,
+  TaskItem,
+} from "../api";
+import { StatusChip } from "../components/chip";
+import { ConfirmDialog } from "../components/confirm-dialog";
+import Modal from "../components/Modal";
+import { phaseLabel, taskTypeLabel } from "../lib/labels";
+
+// 任務詳情彈窗：點列表任一列開啟，顯示進度 / 設定 / 項目明細 / 操作。
+// 開啟期間每 3 秒刷新，與任務頁輪詢節奏一致。
+
+// 狀態機允許暫停任何活動中任務，不限 downloading。
+const ACTIVE_STATUSES = ["scanning", "downloading", "extracting", "uploading"];
+
+function fmtValue(v: unknown): string {
+  if (v === null || v === undefined || v === "") return "-";
+  if (typeof v === "boolean") return v ? "是" : "否";
+  if (Array.isArray(v)) return v.length ? v.join(", ") : "-";
+  return String(v);
+}
+
+function Info({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0">
+      <p className="text-[11px] text-dim">{label}</p>
+      <p className="mt-0.5 truncate text-sm text-main" title={value}>
+        {value}
+      </p>
+    </div>
+  );
+}
+
+export default function TaskDetailModal({
+  taskId,
+  onClose,
+  onAction,
+  onUpload,
+  onChanged,
+}: {
+  taskId: number | null;
+  onClose: () => void;
+  onAction: (id: number, action: string) => Promise<void>;
+  onUpload: (id: number) => Promise<void>;
+  onChanged: () => void;
+}) {
+  const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [items, setItems] = useState<TaskItem[]>([]);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+
+  useEffect(() => {
+    if (!taskId) {
+      setDetail(null);
+      setItems([]);
+      return;
+    }
+    let alive = true;
+    setError("");
+    setNotice("");
+    const load = async () => {
+      try {
+        const [d, i] = await Promise.all([
+          api.get<TaskDetail>(`/api/tasks/${taskId}`),
+          api.get<{ items: TaskItem[] }>(`/api/tasks/${taskId}/items`),
+        ]);
+        if (alive) {
+          setDetail(d);
+          setItems(i.items ?? []);
+        }
+      } catch (e: any) {
+        if (alive) setError(e.message);
+      }
+    };
+    load();
+    const timer = setInterval(load, 3000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [taskId]);
+
+  const run = async (fn: () => Promise<void>, ok: string) => {
+    if (!taskId) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await fn();
+      setNotice(ok);
+      onChanged();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const d = detail;
+  // 已進入上傳階段（uploading 或在已有上傳記錄時暫停/失敗/取消）改用 uploads 真實進度。
+  const uploading =
+    (d?.upload_total_items ?? 0) > 0 && d?.status !== "completed";
+  const progressDone = uploading ? (d?.uploaded_items ?? 0) : (d?.done_items ?? 0);
+  const progressTotal = uploading ? (d?.upload_total_items ?? 0) : (d?.total_items ?? 0);
+  const pct = progressTotal
+    ? Math.min(100, Math.round((progressDone / progressTotal) * 100))
+    : 0;
+  const configEntries = Object.entries(d?.config ?? {}).filter(
+    ([, v]) => v !== null && v !== "" && v !== undefined && v !== false,
+  );
+
+  return (
+    <Modal
+      open={taskId !== null}
+      onClose={onClose}
+      title={taskId ? `任務 #${taskId}` : "任務詳情"}
+      subtitle={d?.title || "讀取任務資料中…"}
+      size="xl"
+      footer={
+        <>
+          <Button variant="secondary" onPress={onClose}>
+            關閉
+          </Button>
+          {d && (d.status === "completed" || d.status === "failed" || d.status === "cancelled") &&
+            d.type !== "upload" && d.done_items > 0 && (
+              <Button
+                variant="primary"
+                isDisabled={busy}
+                onPress={() =>
+                  run(() => onUpload(d.id), "補上傳任務已建立（僅上傳，絕不重新下載）")
+                }
+              >
+                上傳產物
+              </Button>
+            )}
+          {d && ACTIVE_STATUSES.includes(d.status) && (
+            <Button
+              variant="primary"
+              isDisabled={busy}
+              onPress={() => run(() => onAction(d.id, "pause"), "任務已暫停")}
+            >
+              暫停
+            </Button>
+          )}
+          {d?.status === "paused" && (
+            <Button
+              variant="primary"
+              isDisabled={busy}
+              onPress={() => run(() => onAction(d.id, "resume"), "任務已恢復")}
+            >
+              恢復
+            </Button>
+          )}
+          {(d?.status === "failed" || d?.status === "cancelled") && (
+            <Button
+              variant="primary"
+              isDisabled={busy}
+              onPress={() => run(() => onAction(d.id, "retry"), "任務已重試")}
+            >
+              重試
+            </Button>
+          )}
+          {d &&
+            ["pending", "scanning", "downloading", "extracting", "uploading", "paused"].includes(
+              d.status,
+            ) && (
+              <Button
+                variant="danger"
+                isDisabled={busy}
+                onPress={() => setConfirmCancelOpen(true)}
+              >
+                取消任務
+              </Button>
+            )}
+        </>
+      }
+    >
+      {error && <p className="mb-4 text-sm text-red-400">{error}</p>}
+      {notice && <p className="mb-4 text-sm text-emerald-400">{notice}</p>}
+      {!d && !error && <p className="text-sm text-dim">載入中…</p>}
+
+      {d && (
+        <div className="space-y-6">
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-line bg-panel2/60 px-4 py-3">
+            <div className="flex items-center gap-3">
+              <StatusChip status={d.status} />
+              {d.phase && (
+                <span className="text-xs text-dim">階段：{phaseLabel(d.phase)}</span>
+              )}
+            </div>
+            <span className="text-sm text-soft">
+              {uploading
+                ? `上傳 ${progressDone}/${progressTotal} · ${pct}%`
+                : `${progressDone}/${progressTotal} 項目 · ${pct}%`}
+            </span>
+          </div>
+          <div className="h-1.5 overflow-hidden rounded-full bg-panel2">
+            <div
+              className={`h-full rounded-full transition-all duration-500 ${
+                uploading ? "bg-amber-500" : "bg-sky-500"
+              }`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+            <Info label="類型" value={taskTypeLabel(d.type)} />
+            <Info
+              label="來源"
+              value={d.peer_type === "telegraph" ? "Telegraph 頁面" : `${d.peer_type}:${d.peer_id}`}
+            />
+            <Info label="已完成位元組" value={humanBytes(d.done_bytes)} />
+            <Info label="失敗項目" value={String(d.failed_items)} />
+            <Info
+              label="上傳進度"
+              value={
+                (d.upload_total_items ?? 0) > 0
+                  ? `${d.uploaded_items}/${d.upload_total_items}`
+                  : "-"
+              }
+            />
+            <Info
+              label="下載賬號"
+              value={d.account_id ? `#${d.account_id}` : "默認"}
+            />
+            <Info label="重試次數" value={String(d.attempts)} />
+            <Info label="建立時間" value={fmtTime(d.created_at)} />
+            <Info label="開始時間" value={fmtTime(d.started_at ?? 0)} />
+            <Info label="完成時間" value={fmtTime(d.completed_at ?? 0)} />
+            <Info label="指紋" value={d.fingerprint ? d.fingerprint.slice(0, 16) + "…" : "-"} />
+          </div>
+
+          {d.error && (
+            <div className="rounded-xl border border-red-400/40 bg-red-500/5 px-4 py-3">
+              <p className="text-xs text-red-400">錯誤訊息</p>
+              <p className="mt-1 break-words text-sm text-main">{d.error}</p>
+            </div>
+          )}
+
+          {configEntries.length > 0 && (
+            <section className="space-y-2">
+              <h3 className="text-sm font-medium text-main">任務設定</h3>
+              <div className="grid grid-cols-2 gap-3 rounded-xl border border-line bg-panel2/40 p-4 sm:grid-cols-3">
+                {configEntries.map(([k, v]) => (
+                  <Info key={k} label={k} value={fmtValue(v)} />
+                ))}
+              </div>
+            </section>
+          )}
+
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-medium text-main">項目明細</h3>
+              <span className="text-xs text-dim">共 {items.length} 項</span>
+            </div>
+            <div className="max-h-72 overflow-auto rounded-xl border border-line">
+              <table className="w-full text-xs">
+                <thead className="sticky top-0 bg-panel2 text-left text-soft">
+                  <tr>
+                    <th className="px-3 py-2">#</th>
+                    <th>訊息</th>
+                    <th>檔名</th>
+                    <th>狀態</th>
+                    <th>大小</th>
+                    <th>備註</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((it) => (
+                    <tr key={it.id} className="border-t border-line">
+                      <td className="px-3 py-2 font-mono text-dim">{it.id}</td>
+                      <td className="font-mono">{it.message_id || "-"}</td>
+                      <td className="max-w-48 truncate" title={it.file_name}>
+                        {it.file_name || it.media_type || "-"}
+                      </td>
+                      <td>
+                        <StatusChip status={it.status} />
+                      </td>
+                      <td>{humanBytes(it.file_size)}</td>
+                      <td className="max-w-56 truncate text-dim" title={it.skip_reason || it.error}>
+                        {it.skip_reason || it.error || "-"}
+                      </td>
+                    </tr>
+                  ))}
+                  {items.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-4 text-center text-dim">
+                        尚無項目
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+      <ConfirmDialog
+        open={confirmCancelOpen}
+        title="取消任務"
+        description={`確定要取消任務 #${d?.id ?? ""} 嗎？已下載或解壓的進度仍會保留。`}
+        confirmLabel="確認取消"
+        busy={busy}
+        onConfirm={() => {
+          setConfirmCancelOpen(false);
+          if (d) run(() => onAction(d.id, "cancel"), "任務已取消");
+        }}
+        onClose={() => setConfirmCancelOpen(false)}
+      />
+    </Modal>
+  );
+}

@@ -1,0 +1,155 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gakiyukr/tg-archive/internal/server"
+	"github.com/gakiyukr/tg-archive/internal/service"
+	"github.com/gakiyukr/tg-archive/internal/tasks"
+)
+
+// newRunCmd 以 daemon 模式運行任務調度器（--web 同時啟動 Web UI）。
+func newRunCmd(f *globalFlags) *cobra.Command {
+	var webEnabled bool
+
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "以 daemon 模式運行任務調度器（--web 同時啟動 Web UI）",
+		Long: "啟動任務調度器：程序啟動時恢復所有未完成任務（架構 §6.4），\n" +
+			"持續掃描 PENDING 任務並依 limits.download_workers 併發上限分派執行。\n" +
+			"--web 同時啟動 Web 管理介面（預設監聽 127.0.0.1:8080）。\n" +
+			"以 SIGINT / SIGTERM 優雅停止（在跑任務保存進度後退出）。",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			app, err := Bootstrap(f, bootstrapOptions{RequireDB: true})
+			if err != nil {
+				return err
+			}
+			defer app.Close()
+
+			// 憑證解析（settings 表優先——Web 設定頁填寫的憑證；回退啟動配置）。
+			// Manager 於每次下載操作動態以最新憑證構建，填入憑證後免重啟生效。
+			credStore := service.NewCredentialStore(app.DB, app.Key, app.Cfg.Telegram)
+			if _, credErr := credStore.GetTelegramCredentials(context.Background()); credErr != nil {
+				app.Log.Warn("尚未配置 Telegram API 憑證；任務待命，於 Web 設定頁或 env 環境檔填入後自動生效")
+			}
+			dynFetcher := &dynamicFetcher{
+				credStore:   credStore,
+				baseCfg:     app.Cfg.Telegram,
+				sessionPath: app.Cfg.Paths.Session,
+				key:         app.Key,
+				log:         app.Log,
+			}
+
+			// 多賬號卡片服務與逐任務分流池。
+			// 啟動時將舊單賬號 session.enc 遷移為第一張卡片（冪等）；
+			// 無卡片或卡片 Manager 構建失敗時，Worker 回退動態憑證的單賬號 fetcher。
+			accSvc := service.NewAccountService(app.DB, app.Key, app.Cfg.Paths.AccountSessions,
+				credStore, app.Cfg.Telegram, app.Log)
+			if err := accSvc.MigrateLegacySession(context.Background(), app.Cfg.Paths.Session); err != nil {
+				app.Log.Warn("舊 session 遷移為賬號卡片失敗（單賬號模式仍可用）", "error", err)
+			}
+			if n, err := accSvc.CountEnabled(context.Background()); err == nil && n > 0 {
+				app.Log.Info("多賬號分流已啟用", "enabled_accounts", n)
+			}
+			accountPool := service.NewAccountPool(accSvc)
+
+			svc := tasks.NewService(app.DB)
+			pwSvc := service.NewPasswordService(app.DB, app.Key, app.Log)
+
+			worker := tasks.NewWorker(dynFetcher, svc, tasks.WorkerOptions{
+				DownloadsDir:   app.Cfg.Paths.Downloads,
+				TempDir:        app.Cfg.Paths.Temp,
+				ExtractDir:     app.Cfg.Paths.Extract,
+				FilesDir:       app.Cfg.Paths.Files,
+				Threads:        app.Cfg.Limits.DownloadWorkers,
+				SevenZipPath:   app.Cfg.Extract.SevenZipPath,
+				MaxExtractSize: app.Cfg.Extract.MaxExtractSize,
+				MaxFileCount:   app.Cfg.Extract.MaxFileCount,
+				Passwords:      pwSvc,
+				Log:            app.Log,
+				MinFreeSpace:   app.Cfg.Limits.MinFreeSpaceMB << 20,
+				Upload:         app.uploadConfig(),
+				Accounts:       accountPool,
+			})
+
+			scheduler := tasks.NewScheduler(nil, svc, tasks.SchedulerOptions{
+				Worker:          worker,
+				MaxConcurrent:   app.Cfg.Limits.DownloadWorkers,
+				Interval:        5 * time.Second,
+				EventsRetention: time.Duration(app.Cfg.Limits.EventsRetentionDays) * 24 * time.Hour,
+				Log:             app.Log,
+				// 動態憑證或任一啟用賬號卡片皆可提供 MTProto 連線。
+				CanFetch: func(ctx context.Context) bool {
+					if _, err := credStore.GetTelegramCredentials(ctx); err == nil {
+						return true
+					}
+					n, err := accSvc.CountEnabled(ctx)
+					return err == nil && n > 0
+				},
+			})
+
+			// SIGINT/SIGTERM → 優雅停止（在跑任務保存進度）
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			// 頻道增量監聽背景輪詢（到期即掃描並自動建任務下載與上傳）
+			monitorSvc := service.NewMonitorService(app.DB, svc, accountPool, nil, app.Log)
+			monitorSvc.SetFallbackManagerProvider(dynFetcher.manager)
+			go monitorSvc.RunPoller(ctx)
+
+			// --web：同進程啟動 Web 服務（CLI 與 Web 共用 Service Layer）
+			if webEnabled {
+				webServer, err := server.New(app.Cfg, app.Log, app.DB, app.Key)
+				if err != nil {
+					return err
+				}
+				webServer.SetTaskService(svc)
+				webServer.SetMonitorService(monitorSvc)
+				go func() {
+					if err := webServer.ListenAndServe(ctx); err != nil {
+						app.Log.Error("Web 服務異常", "error", err)
+					}
+				}()
+				// 週期清理過期會話
+				go func() {
+					ticker := time.NewTicker(time.Hour)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-ticker.C:
+							webServer.CleanupSessions(ctx)
+						}
+					}
+				}()
+			}
+
+			fmt.Println("tg-archive 調度器運行中（Ctrl+C 優雅停止）。")
+			fmt.Printf("  任務併發: %d\n  下載目錄: %s\n  最低空間: %d MB\n  Web: %s\n",
+				app.Cfg.Limits.DownloadWorkers, app.Cfg.Paths.Downloads,
+				app.Cfg.Limits.MinFreeSpaceMB, onOff(webEnabled, fmt.Sprintf("http://%s", app.Cfg.Server.Listen)))
+			if err := scheduler.Run(ctx); err != nil {
+				return err
+			}
+			fmt.Println("調度器已停止。")
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&webEnabled, "web", false, "同時啟動 Web 管理介面")
+	return cmd
+}
+
+func onOff(enabled bool, detail string) string {
+	if enabled {
+		return "啟用（" + detail + "）"
+	}
+	return "停用（--web 啟用）"
+}

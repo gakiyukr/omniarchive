@@ -1,0 +1,393 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+// sessionRecord 為會話的資料庫表示（token 只存 SHA-256 雜湊）。
+type sessionRecord struct {
+	ID        int64
+	TokenHash string
+	CSRFToken string
+	ExpiresAt int64
+	RevokedAt sql.NullInt64
+}
+
+// loginAttemptContext 為登入限流檢查結果。
+type loginAttempt struct {
+	locked bool
+}
+
+// hashToken 計算會話 token 的 SHA-256 hex（明文 token 永不入庫）。
+func hashToken(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
+}
+
+// randomToken 生成 256-bit 隨機 token（hex 編碼）。
+func randomToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// randomPassword 生成指定長度的隨機密碼（大小寫 + 數字）。
+func randomPassword(n int) (string, error) {
+	const charset = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+	out := make([]byte, n)
+	for i := range out {
+		idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			return "", err
+		}
+		out[i] = charset[idx.Int64()]
+	}
+	return string(out), nil
+}
+
+// checkLoginLockout 檢查 (IP, username) 是否處於登入鎖定期
+// （架構 §7.1：15 分鐘內 5 次失敗 → 鎖 15 分鐘；SQLite 持久化，重啟後依然生效）。
+func (s *Server) checkLoginLockout(ctx context.Context, ip, username string) (bool, error) {
+	windowStart := time.Now().Add(-time.Duration(s.cfg.Auth.LockoutMinutes) * time.Minute).UnixMilli()
+	var failures int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_attempts
+		WHERE ip = ? AND username = ? AND ok = 0 AND attempted_at > ?`,
+		ip, username, windowStart).Scan(&failures)
+	if err != nil {
+		return false, err
+	}
+	return failures >= s.cfg.Auth.MaxLoginFailures, nil
+}
+
+// recordLoginAttempt 記錄登入嘗試（限流依據），並清理窗口外舊記錄。
+func (s *Server) recordLoginAttempt(ip, username string, ok bool) {
+	now := time.Now().UnixMilli()
+	_, err := s.db.Exec(`INSERT INTO auth_attempts (ip, username, ok, attempted_at)
+		VALUES (?, ?, ?, ?)`, ip, username, boolToInt(ok), now)
+	if err == nil && ok {
+		// 成功登入清零該組合失敗計數（防誤鎖）
+		_, _ = s.db.Exec("DELETE FROM auth_attempts WHERE ip = ? AND username = ? AND ok = 0", ip, username)
+	}
+}
+
+func boolToInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// createSession 建立會話：生成 token 與 CSRF token，DB 存雜湊。
+// 回傳 (明文 token, csrf token)。
+func (s *Server) createSession(ip string) (string, string, error) {
+	token, err := randomToken()
+	if err != nil {
+		return "", "", err
+	}
+	csrf, err := randomToken()
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now()
+	_, err = s.db.Exec(`INSERT INTO sessions
+		(token_hash, csrf_token, created_ip, created_at, last_seen_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		hashToken(token), csrf, ip, now.UnixMilli(), now.UnixMilli(),
+		now.Add(time.Duration(s.cfg.Auth.SessionMaxHours)*time.Hour).UnixMilli())
+	if err != nil {
+		return "", "", err
+	}
+	return token, csrf, nil
+}
+
+// lookupSession 依 Cookie 中的明文 token 查會話（校驗撤銷/過期/滑動過期）。
+func (s *Server) lookupSession(r *http.Request) (*sessionRecord, error) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return nil, err
+	}
+	var rec sessionRecord
+	var lastSeen sql.NullInt64
+	err = s.db.QueryRow(`SELECT token_hash, csrf_token, expires_at, revoked_at, last_seen_at
+		FROM sessions WHERE token_hash = ?`, hashToken(c.Value)).
+		Scan(&rec.TokenHash, &rec.CSRFToken, &rec.ExpiresAt, &rec.RevokedAt, &lastSeen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("session not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if rec.RevokedAt.Valid {
+		return nil, errors.New("session revoked")
+	}
+	now := time.Now().UnixMilli()
+	if now > rec.ExpiresAt {
+		return nil, errors.New("session expired")
+	}
+	// 滑動過期：閒置超過 idle_max_minutes 即失效
+	if lastSeen.Valid && lastSeen.Int64 > 0 &&
+		now-lastSeen.Int64 > int64(s.cfg.Auth.IdleMaxMinutes)*60*1000 {
+		return nil, errors.New("session idle expired")
+	}
+	// 更新活躍時間（滑動過期依據）
+	_, _ = s.db.Exec("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", now, rec.TokenHash)
+	return &rec, nil
+}
+
+// revokeSession 登出撤銷（伺服器端；Cookie 即使被複製也立即失效）。
+func (s *Server) revokeSession(r *http.Request) error {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return nil
+	}
+	_, err = s.db.Exec("UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+		time.Now().UnixMilli(), hashToken(c.Value))
+	return err
+}
+
+// revokeAllSessions 撤銷全部未過期會話（logout_all）。
+func (s *Server) revokeAllSessions() error {
+	_, err := s.db.Exec("UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL",
+		time.Now().UnixMilli())
+	return err
+}
+
+// requireAuth 認證中間件：無效/過期/撤銷會話一律 401（相同回應，不洩露細節）。
+func (s *Server) requireAuth(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := s.lookupSession(r); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			writeJSON(w, map[string]any{"error": map[string]string{"code": "UNAUTHORIZED", "message": "未認證或會話已失效"}})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireAuthCSRF 認證 + CSRF 雙重驗證中間件（狀態變更請求）：
+// 1. SameSite=Strict Cookie（瀏覽器層隔離）；
+// 2. X-CSRF-Token 與會話綁定值比對（伺服器層同步器 token）。
+func (s *Server) requireAuthCSRF(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec, err := s.lookupSession(r)
+		if err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			writeJSON(w, map[string]any{"error": map[string]string{"code": "UNAUTHORIZED", "message": "未認證或會話已失效"}})
+			return
+		}
+		token := r.Header.Get(csrfHeader)
+		if token == "" || token != rec.CSRFToken {
+			w.WriteHeader(http.StatusForbidden)
+			writeJSON(w, map[string]any{"error": map[string]string{"code": "CSRF", "message": "CSRF 驗證失敗"}})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// clientIP 提取來源 IP（登入限流的鍵）。
+//
+// 只有明確設定 Server.TLS（部署在 TLS 反向代理之後）時才信任 X-Forwarded-For：
+// 直連 HTTP 時該標頭任何人都能偽造，攻擊者每次換一個 IP 即可繞過登入鎖定、
+// 無限暴力破解管理員密碼。反代部署時取最右端（最後一段）非空 IP，即反代
+// 自身附加的直連來源位址，避免客戶端在標頭最左側注入偽造 IP 繞過限流。
+//
+// RemoteAddr 需剝離埠號，否則每次連線埠不同會使限流鍵失效。
+func (s *Server) clientIP(r *http.Request) string {
+	if s != nil && s.cfg != nil && s.cfg.Server.TLS {
+		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+			parts := strings.Split(fwd, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := strings.TrimSpace(parts[i]); ip != "" {
+					return ip
+				}
+			}
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// sessionCookieValue 構建登入成功回應的 Set-Cookie。
+// Secure 標記：僅在 TLS 反代部署（cfg.Server.TLS）時加入；
+// 預設本機 HTTP（127.0.0.1）不設（設了瀏覽器不回傳，本機無法登入）。
+func (s *Server) sessionCookieValue(token string) http.Cookie {
+	return http.Cookie{
+		Name:     sessionCookie,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   s.cfg.Server.TLS,
+		MaxAge:   s.cfg.Auth.SessionMaxHours * 3600,
+	}
+}
+
+// csrfCookieValue 為前端可讀的 CSRF cookie（雙重驗證提交用）。
+func (s *Server) csrfCookieValue(csrf string) http.Cookie {
+	return http.Cookie{
+		Name:     csrfCookie,
+		Value:    csrf,
+		Path:     "/",
+		HttpOnly: false, // 前端 JS 需讀取以放入 X-CSRF-Token
+		SameSite: http.SameSiteStrictMode,
+		Secure:   s.cfg.Server.TLS,
+		MaxAge:   s.cfg.Auth.SessionMaxHours * 3600,
+	}
+}
+
+// handleLogin 登入：限流檢查 → 恆定時間密碼比對 → 發放會話。
+// 鎖定與密碼錯誤回應一致（401），不透露帳號是否存在。
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	username := strings.TrimSpace(req.Username)
+	if username == "" {
+		username = s.cfg.Auth.Username
+	}
+
+	ip := s.clientIP(r)
+	locked, err := s.checkLoginLockout(r.Context(), ip, username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "內部錯誤")
+		return
+	}
+
+	start := time.Now()
+	if locked {
+		// 鎖定期間不再寫入失敗嘗試，避免被持續請求延長鎖定視窗或撐爆 auth_attempts 表
+		time.Sleep(time.Until(start.Add(200 * time.Millisecond)))
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "認證失敗")
+		return
+	}
+	if username != s.cfg.Auth.Username ||
+		!constantTimeEqual(req.Password, s.cfg.Auth.AdminPassword) {
+		s.recordLoginAttempt(ip, username, false)
+		// 恆定時間回應：無論鎖定/帳號錯/密碼錯，耗時與回應一致
+		time.Sleep(time.Until(start.Add(200 * time.Millisecond)))
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "認證失敗")
+		return
+	}
+
+	s.recordLoginAttempt(ip, username, true)
+	token, csrf, err := s.createSession(ip)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "建立會話失敗")
+		return
+	}
+
+	// 撤銷該來源舊會話？不——多裝置並存允許；logout_all 供主動全撤
+	http.SetCookie(w, ptrCookie(s.sessionCookieValue(token)))
+	http.SetCookie(w, ptrCookie(s.csrfCookieValue(csrf)))
+	writeJSON(w, map[string]any{
+		"csrf_token":  csrf,
+		"expires_in":  s.cfg.Auth.SessionMaxHours * 3600,
+		"csrf_cookie": csrfCookie,
+	})
+}
+
+// constantTimeEqual 恆定時間字串比對（防時序側信道）。
+func constantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var diff byte
+	for i := 0; i < len(a); i++ {
+		diff |= a[i] ^ b[i]
+	}
+	return diff == 0
+}
+
+// handleLogout 登出（伺服器端撤銷 + 清除 Cookie）。
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if err := s.revokeSession(r); err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "撤銷會話失敗")
+		return
+	}
+	http.SetCookie(w, ptrCookie(expiredCookie(sessionCookie)))
+	http.SetCookie(w, ptrCookie(expiredCookie(csrfCookie)))
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// handleLogoutAll 撤銷全部會話。
+func (s *Server) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
+	if err := s.revokeAllSessions(); err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "撤銷會話失敗")
+		return
+	}
+	http.SetCookie(w, ptrCookie(expiredCookie(sessionCookie)))
+	http.SetCookie(w, ptrCookie(expiredCookie(csrfCookie)))
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// handleSessionInfo 查詢當前會話（前端刷新 CSRF 與過期資訊用）。
+func (s *Server) handleSessionInfo(w http.ResponseWriter, r *http.Request) {
+	rec, err := s.lookupSession(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "會話無效")
+		return
+	}
+	writeJSON(w, map[string]any{
+		"csrf_token":  rec.CSRFToken,
+		"expires_at":  rec.ExpiresAt,
+		"csrf_cookie": csrfCookie,
+	})
+}
+
+// expiredCookie 產生清除 Cookie 的 Set-Cookie。
+func expiredCookie(name string) http.Cookie {
+	return http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: name == sessionCookie,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	}
+}
+
+// cleanupExpiredSessions 清理過期/撤銷會話與過期登入嘗試紀錄（調度週期呼叫）。
+func (s *Server) cleanupExpiredSessions(ctx context.Context) {
+	cutoff := time.Now().Add(-24 * time.Hour).UnixMilli()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions
+		WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)`,
+		time.Now().UnixMilli(), cutoff)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.log.Warn("清理過期會話失敗", "error", err)
+	}
+	if _, aerr := s.db.ExecContext(ctx, `DELETE FROM auth_attempts WHERE attempted_at < ?`, cutoff); aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+		s.log.Warn("清理過期登入嘗試紀錄失敗", "error", aerr)
+	}
+}
+
+// CleanupSessions 清理過期/撤銷會話（供調度週期呼叫）。
+func (s *Server) CleanupSessions(ctx context.Context) {
+	s.cleanupExpiredSessions(ctx)
+}
+
+// tgSessionExists 回傳本地加密 session 檔是否存在（Telegram 登入狀態）。
+func (s *Server) tgSessionExists() bool {
+	_, err := os.Stat(s.cfg.Paths.Session)
+	return err == nil
+}
