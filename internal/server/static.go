@@ -51,15 +51,28 @@ func staticHandler(sub fs.FS) http.Handler {
 			return
 		}
 
-		path := strings.TrimPrefix(r.URL.Path, "/")
-		if path == "" {
-			path = "index.html"
+		cleanPath := strings.Trim(r.URL.Path, "/")
+		if cleanPath == "" {
+			cleanPath = "index.html"
 		}
-		if _, err := fs.Stat(sub, path); err != nil {
-			// SPA fallback：非檔案請求一律回 index.html（前端路由）
-			if !strings.Contains(path, ".") {
-				r.URL.Path = "/"
+		st, err := fs.Stat(sub, cleanPath)
+		if err != nil || (cleanPath != "index.html" && st.IsDir()) {
+			// SPA fallback：非帶副檔名的前端目錄路由（如 /tasks、/automation/parsers）
+			// 一律改寫為根路徑回傳 index.html；帶副檔名的缺失靜態資源維持 404。
+			lastSeg := cleanPath
+			if idx := strings.LastIndex(cleanPath, "/"); idx >= 0 {
+				lastSeg = cleanPath[idx+1:]
 			}
+			if !strings.Contains(lastSeg, ".") {
+				r2 := r.Clone(r.Context())
+				r2.URL.Path = "/"
+				w.Header().Set("Cache-Control", "no-cache")
+				fileServer.ServeHTTP(w, r2)
+				return
+			}
+		}
+		if cleanPath == "index.html" {
+			w.Header().Set("Cache-Control", "no-cache")
 		}
 		fileServer.ServeHTTP(w, r)
 	})

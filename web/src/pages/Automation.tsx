@@ -28,8 +28,17 @@ import Modal, {
   selectClass,
 } from "../components/Modal";
 import { notify } from "../components/toast-provider";
+import { navigatePath, parseRoute, subscribeRoute } from "../lib/router";
 
 type Tab = "rules" | "parsers" | "webhooks" | "bot";
+
+const VALID_TABS: Tab[] = ["rules", "parsers", "webhooks", "bot"];
+
+function tabFromLocation(): Tab {
+  const { subPath } = parseRoute(window.location.pathname);
+  const seg = subPath.split("/")[0]?.toLowerCase() as Tab | undefined;
+  return seg && VALID_TABS.includes(seg) ? seg : "rules";
+}
 
 const ALL_EVENTS = [
   { key: "task_completed", label: "任務完成" },
@@ -39,7 +48,16 @@ const ALL_EVENTS = [
 ];
 
 export default function AutomationPage() {
-  const [tab, setTab] = useState<Tab>("rules");
+  const [tab, setTab] = useState<Tab>(tabFromLocation);
+
+  useEffect(() => {
+    return subscribeRoute(() => setTab(tabFromLocation()));
+  }, []);
+
+  const switchTab = (next: Tab) => {
+    setTab(next);
+    navigatePath(`/automation/${next}`);
+  };
 
   return (
     <div className="space-y-6">
@@ -50,7 +68,7 @@ export default function AutomationPage() {
         </p>
       </div>
 
-      {/* 分頁籤 */}
+      {/* 分頁籤（同步獨立子路徑 /automation/<tab>） */}
       <div className="flex flex-wrap gap-2 border-b border-line pb-2">
         {(
           [
@@ -63,10 +81,16 @@ export default function AutomationPage() {
           const Icon = item.icon;
           const active = tab === item.key;
           return (
-            <button
+            <a
               key={item.key}
-              type="button"
-              onClick={() => setTab(item.key)}
+              href={`/automation/${item.key}`}
+              onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                  return;
+                }
+                e.preventDefault();
+                switchTab(item.key);
+              }}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
                 active
                   ? "bg-btn text-btn-text"
@@ -75,7 +99,7 @@ export default function AutomationPage() {
             >
               <Icon className="h-4 w-4" />
               {item.label}
-            </button>
+            </a>
           );
         })}
       </div>

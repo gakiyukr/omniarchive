@@ -19,19 +19,10 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { PAGE_PATHS, Page } from "../lib/router";
 import { cn } from "../lib/utils";
 
-export type Page =
-  | "dashboard"
-  | "telegram"
-  | "monitors"
-  | "tasks"
-  | "archives"
-  | "uploads"
-  | "automation"
-  | "localfiles"
-  | "settings"
-  | "logs";
+export type { Page };
 
 export const NAV_ITEMS: { key: Page; label: string; icon: typeof LayoutDashboard }[] = [
   { key: "dashboard", label: "總覽", icon: LayoutDashboard },
@@ -81,14 +72,25 @@ export function AppShell({
     <div className="flex h-full flex-col justify-between">
       <div>
         <div className="flex h-14 items-center justify-between border-b border-line px-4">
-          <div className="flex items-center gap-2.5">
+          <a
+            href={PAGE_PATHS.dashboard}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                return;
+              }
+              e.preventDefault();
+              onNavigate("dashboard");
+              setMobileOpen(false);
+            }}
+            className="flex items-center gap-2.5"
+          >
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-btn text-xs font-bold text-btn-text">
               TG
             </div>
             <span className="text-sm font-semibold tracking-wide text-main">
               tg-archive
             </span>
-          </div>
+          </a>
           <button
             type="button"
             onClick={() => setMobileOpen(false)}
@@ -103,14 +105,21 @@ export function AppShell({
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = page === item.key;
+            const href = PAGE_PATHS[item.key];
             return (
-              <button
+              <a
                 key={item.key}
-                type="button"
-                onClick={() => {
+                href={href}
+                onClick={(e) => {
+                  // 保留 Ctrl/Cmd/Shift/中鍵原生「開新分頁」行為，一般左鍵走 SPA 無刷新導覽
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                    return;
+                  }
+                  e.preventDefault();
                   onNavigate(item.key);
                   setMobileOpen(false);
                 }}
+                aria-current={active ? "page" : undefined}
                 className={cn(
                   "flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
                   active
@@ -120,7 +129,7 @@ export function AppShell({
               >
                 <Icon className="h-4 w-4 shrink-0" />
                 <span>{item.label}</span>
-              </button>
+              </a>
             );
           })}
         </nav>

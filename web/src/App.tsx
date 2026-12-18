@@ -2,6 +2,13 @@ import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import { AppShell, Page } from "./components/app-shell";
 import { ToastProvider, notify } from "./components/toast-provider";
+import {
+  PAGE_PATHS,
+  PAGE_TITLES,
+  navigatePath,
+  parseRoute,
+  subscribeRoute,
+} from "./lib/router";
 import ErrorBoundary from "./pages/ErrorBoundary";
 import Login from "./pages/Login";
 
@@ -36,8 +43,30 @@ function applyTheme(t: Theme) {
 
 export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null); // null = 檢查中
-  const [page, setPage] = useState<Page>("dashboard");
+  const [page, setPage] = useState<Page>(() => parseRoute(window.location.pathname).page);
   const [theme, setTheme] = useState<Theme>(initialTheme);
+
+  // 同步瀏覽器網址列（支援重新整理、直接輸入子路徑、上一頁／下一頁）
+  useEffect(() => {
+    const syncFromURL = () => {
+      const parsed = parseRoute(window.location.pathname);
+      setPage(parsed.page);
+      if (!parsed.matched) {
+        navigatePath(PAGE_PATHS.dashboard, true);
+      }
+    };
+    syncFromURL();
+    return subscribeRoute(syncFromURL);
+  }, []);
+
+  useEffect(() => {
+    document.title = `${PAGE_TITLES[page]} - tg-archive`;
+  }, [page]);
+
+  const navigate = useCallback((next: Page) => {
+    setPage(next);
+    navigatePath(PAGE_PATHS[next]);
+  }, []);
 
   useEffect(() => {
     applyTheme(theme);
@@ -75,7 +104,7 @@ export default function App() {
       ) : (
         <AppShell
           page={page}
-          onNavigate={setPage}
+          onNavigate={navigate}
           theme={theme}
           onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
           onLogout={logout}
