@@ -944,8 +944,81 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 		return w.finalizeTask(ctx, t.ID)
 	}
 
-	concurrency := w.uploadConcurrency(ctx)
-	w.log.Info("上傳階段開始", "task_id", t.ID, "items", len(pending), "concurrency", concurrency)
+	baseCfg := w.effectiveUploadConfig(ctx)
+	if p := w.effectiveConflictPolicy(ctx, t.Config); p != "" {
+		baseCfg.ConflictPolicy = p
+	}
+	sources := make([]upload.UploadSource, 0, len(pending))
+	for _, item := range pending {
+		if item.ExtractedDir != "" && item.Status != ItemDownloaded {
+			sources = append(sources, upload.UploadSource{
+				Path:         item.ExtractedDir,
+				IsDir:        true,
+				FallbackSize: item.FileSize,
+			})
+		} else if item.LocalPath != "" {
+			sources = append(sources, upload.UploadSource{
+				Path:         item.LocalPath,
+				IsDir:        false,
+				FallbackSize: item.FileSize,
+			})
+		}
+	}
+	workload := upload.InspectUploadWorkload(sources)
+	adaptedCfg, profile := upload.AdaptConfig(baseCfg, workload)
+	concurrency := profile.Concurrency
+
+	w.log.Info("上傳階段開始（自動適配 rclone 參數）",
+		"task_id", t.ID,
+		"items", len(pending),
+		"profile", profile.Name,
+		"files", workload.FileCount,
+		"total_bytes", workload.TotalBytes,
+		"max_file_bytes", workload.MaxFileBytes,
+		"concurrency", concurrency,
+		"transfers", adaptedCfg.Transfers,
+		"checkers", adaptedCfg.Checkers,
+		"buffer_size", adaptedCfg.BufferSize,
+		"multi_thread_streams", adaptedCfg.MultiThreadStreams,
+		"no_traverse", adaptedCfg.NoTraverse,
+	)
+	w.recordUploadAdaptiveEvent(ctx, t.ID, profile, adaptedCfg)
+
+	// 目標遠端存在性預檢：整批任務僅查詢一次 rclone listremotes，避免每個項目重複啟動子進程；
+	// 僅在至少有一筆項目能決定雲端資料夾名時才預檢，保留「空資料夾名不依賴 rclone 即刻報錯」的防呆順序。
+	hasValidFolder := false
+	for _, item := range pending {
+		if uploadFolder(t.Config, item.LocalPath) != "" {
+			hasValidFolder = true
+			break
+		}
+	}
+	if hasValidFolder {
+		remote, _, splitErr := upload.SplitRemotePath(t.Config.TargetRemote)
+		var precheckErr error
+		if splitErr != nil {
+			precheckErr = splitErr
+		} else if preClient, cerr := upload.NewClient(adaptedCfg); cerr != nil {
+			precheckErr = cerr
+		} else {
+			ok, herr := preClient.HasRemote(ctx, remote)
+			if herr != nil {
+				precheckErr = fmt.Errorf("查詢 rclone remote 失敗: %w", herr)
+			} else if !ok {
+				precheckErr = fmt.Errorf("remote %q 不存在於當前 rclone 配置模式（%s）", remote, adaptedCfg.Mode)
+			}
+		}
+		if precheckErr != nil {
+			for _, item := range pending {
+				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+					Status: ItemFailedUP,
+					Error:  precheckErr.Error(),
+				})
+			}
+			_ = w.svc.RefreshCounters(ctx, t.ID)
+			return w.finalizeTask(ctx, t.ID)
+		}
+	}
 
 	sem := make(chan struct{}, concurrency)
 	var (
@@ -975,7 +1048,7 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 			if ctx.Err() != nil || w.taskStopped(ctx, t.ID) {
 				return
 			}
-			if err := w.uploadItem(ctx, t, item); err != nil {
+			if err := w.uploadItem(ctx, t, item, adaptedCfg); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return
 				}
@@ -1067,9 +1140,30 @@ func (w *Worker) effectiveUploadConfig(ctx context.Context) upload.Config {
 	return cfg
 }
 
-// uploadItem 執行單項上傳：remote 存在性檢查 → rclone copyto/copy →
+// recordUploadAdaptiveEvent 將本次任務自動選用的 rclone 上傳參數寫入 events 表供日誌檢視。
+func (w *Worker) recordUploadAdaptiveEvent(ctx context.Context, taskID int64, p upload.AdaptiveProfile, cfg upload.Config) {
+	if w.svc == nil || w.svc.db == nil {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"profile":              p.Name,
+		"label":                p.Label,
+		"files":                p.Workload.FileCount,
+		"total_bytes":          p.Workload.TotalBytes,
+		"concurrency":          p.Concurrency,
+		"transfers":            cfg.Transfers,
+		"checkers":             cfg.Checkers,
+		"buffer_size":          cfg.BufferSize,
+		"multi_thread_streams": cfg.MultiThreadStreams,
+	})
+	_, _ = w.svc.db.ExecContext(ctx,
+		`INSERT INTO events (ts, level, task_id, type, payload) VALUES (?, 'info', ?, 'upload_adaptive', ?)`,
+		time.Now().UnixMilli(), taskID, string(payload))
+}
+
+// uploadItem 執行單項上傳：依任務級自適應參數呼叫 rclone copyto/copy →
 // uploads 表記錄 → files 狀態更新 → 按配置清理本地。
-func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item) error {
+func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upload.Config) error {
 	// 資料夾名檢查前置（不依賴 rclone）：無法決定雲端資料夾名時直接失敗，
 	// 與 Web 端「自動上傳必填資料夾名」同一契約——絕不靜默平鋪到目標根目錄
 	// （CLI 建立的任務可能沒有 dest_name，而本機產物落在純數字的
@@ -1079,15 +1173,6 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item) error {
 		return fmt.Errorf(
 			"無法決定雲端資料夾名：任務未指定 dest_name / remote_folder，" +
 				"且本機產物位於自動生成的數字目錄——請為任務補上資料夾名（retry 前修改 config）後重試")
-	}
-
-	cfg := w.effectiveUploadConfig(ctx)
-	if p := w.effectiveConflictPolicy(ctx, t.Config); p != "" {
-		cfg.ConflictPolicy = p
-	}
-	client, err := upload.NewClient(cfg)
-	if err != nil {
-		return err
 	}
 
 	// 來源與目標語意：downloaded=單檔 copyto；extracted=目錄 copy。
@@ -1109,17 +1194,24 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item) error {
 		return fmt.Errorf("項目無可上傳產物（local_path 與 extracted_dir 均為空）")
 	}
 
-	// 目標遠端校驗（建立時已檢，重試時再確認一次；費用極低）
-	remote, remotePath, err := upload.SplitRemotePath(t.Config.TargetRemote)
+	// 單檔 copyto 進一步依該單檔實際大小微調（例如大檔任務裡夾帶的數 KB 小檔不開多線程與大緩衝）；
+	// 目錄 copy（解壓產物）則完整沿用任務級自適應後的 Transfers / Checkers / BufferSize。
+	itemCfg := taskCfg
+	if !useCopyDir {
+		sz := item.FileSize
+		if st, serr := os.Stat(src); serr == nil && st.Mode().IsRegular() {
+			sz = st.Size()
+		}
+		itemCfg = upload.TuneForSingleFile(taskCfg, sz)
+	}
+	client, err := upload.NewClient(itemCfg)
 	if err != nil {
 		return err
 	}
-	ok, err := client.HasRemote(ctx, remote)
+
+	remote, remotePath, err := upload.SplitRemotePath(t.Config.TargetRemote)
 	if err != nil {
-		return fmt.Errorf("查詢 rclone remote 失敗: %w", err)
-	}
-	if !ok {
-		return fmt.Errorf("remote %q 不存在於當前 rclone 配置模式（%s）", remote, w.uploadCfg.Mode)
+		return err
 	}
 	dst := remoteDestination(remote, remotePath, folder, fileName, useCopyDir)
 

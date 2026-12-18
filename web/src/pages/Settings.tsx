@@ -655,8 +655,8 @@ export default function SettingsPage() {
                   </SettingField>
 
                   <SettingField
-                    label="並傳檔案數（transfers）"
-                    hint="單次 rclone 並發傳輸上限（1–16），修改後即時對後續上傳生效。"
+                    label="基準並傳檔案數"
+                    hint="作為預設基準（1–16）；任務上傳時系統會依實際檔案數量與大小自動適配併發、緩衝區、多線程與目錄掃描策略。"
                   >
                     <Input
                       type="number"

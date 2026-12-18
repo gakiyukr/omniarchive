@@ -43,6 +43,14 @@ type Config struct {
 	Transfers int
 	BWLimit   string
 	Retries   int
+	// 以下為全自動適配（依任務檔案數量與大小）產出的通用傳輸旗標；零值時不輸出以維持向下相容。
+	Checkers           int
+	BufferSize         string
+	MultiThreadStreams int
+	DisableMultiThread bool
+	MultiThreadCutoff  string
+	LowLevelRetries    int
+	NoTraverse         bool
 	// ExtraEnv 為 isolated 模式注入的 RCLONE_CONFIG_* 環境變數（敏感值）。
 	ExtraEnv []string
 	// ConflictPolicy 控制遠端同名檔案的處理策略（overwrite|skip|rename；預設 overwrite）。
@@ -105,6 +113,26 @@ func (c *Client) transportArgs() []string {
 	}
 	if c.cfg.BWLimit != "" {
 		args = append(args, "--bwlimit", c.cfg.BWLimit)
+	}
+	if c.cfg.Checkers > 0 {
+		args = append(args, "--checkers", fmt.Sprint(c.cfg.Checkers))
+	}
+	if strings.TrimSpace(c.cfg.BufferSize) != "" {
+		args = append(args, "--buffer-size", strings.TrimSpace(c.cfg.BufferSize))
+	}
+	if c.cfg.DisableMultiThread {
+		args = append(args, "--multi-thread-streams", "0")
+	} else if c.cfg.MultiThreadStreams > 0 {
+		args = append(args, "--multi-thread-streams", fmt.Sprint(c.cfg.MultiThreadStreams))
+	}
+	if strings.TrimSpace(c.cfg.MultiThreadCutoff) != "" && !c.cfg.DisableMultiThread {
+		args = append(args, "--multi-thread-cutoff", strings.TrimSpace(c.cfg.MultiThreadCutoff))
+	}
+	if c.cfg.LowLevelRetries > 0 {
+		args = append(args, "--low-level-retries", fmt.Sprint(c.cfg.LowLevelRetries))
+	}
+	if c.cfg.NoTraverse {
+		args = append(args, "--no-traverse")
 	}
 	if strings.EqualFold(strings.TrimSpace(c.cfg.ConflictPolicy), "skip") {
 		args = append(args, "--ignore-existing")

@@ -35,6 +35,22 @@ function formatEventPayload(type: string, payload: unknown): string {
     if (typeof obj.remote === "string" && obj.remote) parts.push(`遠端：${obj.remote}`);
     if (parts.length > 0) return parts.join(" · ");
   }
+  if (type === "upload_adaptive") {
+    const parts: string[] = [];
+    if (typeof obj.label === "string" && obj.label) parts.push(`模式：${obj.label}`);
+    if (typeof obj.files === "number") parts.push(`${obj.files} 個檔案`);
+    if (typeof obj.total_bytes === "number" && obj.total_bytes > 0) {
+      parts.push(humanBytes(obj.total_bytes));
+    }
+    if (typeof obj.concurrency === "number") parts.push(`併發 ${obj.concurrency}`);
+    if (typeof obj.buffer_size === "string" && obj.buffer_size) {
+      parts.push(`緩衝 ${obj.buffer_size}`);
+    }
+    if (typeof obj.multi_thread_streams === "number" && obj.multi_thread_streams > 0) {
+      parts.push(`單檔 ${obj.multi_thread_streams} 線程`);
+    }
+    if (parts.length > 0) return parts.join(" · ");
+  }
   return JSON.stringify(payload);
 }
 
