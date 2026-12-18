@@ -24,6 +24,7 @@ import (
 
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/notify"
 	"github.com/gakiyukr/tg-archive/internal/plugins"
 	"github.com/gakiyukr/tg-archive/internal/rules"
@@ -59,11 +60,12 @@ type Controller struct {
 }
 
 type pendingAction struct {
-	Kind       string // "tme" | "telegraph" | "ytdlp" | "plugin" | "direct"
+	Kind       string // "tme" | "telegraph" | "mediafire" | "external"
 	URL        string
 	DestName   string
 	PeerRef    string
 	MessageIDs []int64
+	MFItems    []tasks.ExternalItem
 	Extract    bool
 	CreatedAt  time.Time
 }
@@ -446,6 +448,44 @@ func (c *Controller) handleIncomingURL(ctx context.Context, token string, chatID
 		return
 	}
 
+	// 2.5 MediaFire 單檔／資料夾連結
+	if external.IsMediaFireURL(rawURL) {
+		rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		res, err := external.ResolveMediaFire(rctx, rawURL, external.MediaFireOptions{})
+		cancel()
+		if err != nil {
+			_ = c.sendMessage(ctx, token, chatID, "❌ 解析 MediaFire 連結失敗："+err.Error(), nil)
+			return
+		}
+		items := make([]tasks.ExternalItem, 0, len(res.Items))
+		for _, it := range res.Items {
+			items = append(items, tasks.ExternalItem{URL: it.PageURL, FileName: it.FileName})
+		}
+		key := fmt.Sprintf("act_%d", time.Now().UnixNano())
+		c.savePending(key, pendingAction{
+			Kind:      "mediafire",
+			URL:       rawURL,
+			DestName:  res.SuggestedFolder,
+			MFItems:   items,
+			CreatedAt: time.Now(),
+		})
+		kb := map[string]any{
+			"inline_keyboard": [][]map[string]string{
+				{
+					{"text": "📥 下載並自動上傳", "callback_data": "go:" + key + ":up"},
+					{"text": "📦 下載並自動解壓", "callback_data": "go:" + key + ":ext"},
+				},
+				{
+					{"text": "💾 僅下載本機", "callback_data": "go:" + key + ":local"},
+				},
+			},
+		}
+		_ = c.sendMessage(ctx, token, chatID,
+			fmt.Sprintf("🔥 已解析 MediaFire（%s）：%s\n共 %d 個檔案，請選擇操作：",
+				res.Kind, res.Title, len(items)), kb)
+		return
+	}
+
 	// 3. 其他外部連結：提供插件解析 / yt-dlp / 直鏈三選一按鈕
 	key := fmt.Sprintf("act_%d", time.Now().UnixNano())
 	c.savePending(key, pendingAction{Kind: "external", URL: rawURL, CreatedAt: time.Now()})
@@ -557,6 +597,49 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 			return
 		}
 		_ = c.sendMessage(ctx, token, chatID, fmt.Sprintf("✅ 已建立 Telegraph 任務 #%d（%d 張圖片）。", t.ID, len(imgs)), nil)
+
+	case "mediafire":
+		dest := rules.SanitizeSegment(act.DestName)
+		if dest == "" {
+			dest = fmt.Sprintf("mediafire-%d", time.Now().Unix())
+		}
+		autoUp := mode != "local" && defRemote != ""
+		extract := mode == "ext"
+		cfg := tasks.Config{
+			TargetRemote: defRemote,
+			AutoUpload:   autoUp,
+			KeepLocal:    !autoUp,
+			Extract:      extract,
+			DestName:     dest,
+		}
+		if extract {
+			// 自動載入密碼庫全部條目（按成功次數排序）作為候選
+			if rows, qerr := c.db.QueryContext(ctx, "SELECT id FROM passwords ORDER BY success_count DESC, id ASC"); qerr == nil {
+				var pwIDs []int64
+				for rows.Next() {
+					var pid int64
+					if rows.Scan(&pid) == nil {
+						pwIDs = append(pwIDs, pid)
+					}
+				}
+				_ = rows.Close()
+				if len(pwIDs) > 0 {
+					cfg.PasswordMode = "vault"
+					cfg.PasswordIDs = pwIDs
+				}
+			}
+		}
+		t, err := c.tasks.CreateExternal(ctx, tasks.CreateExternalParams{
+			Type:   tasks.TypeMediaFire,
+			Title:  "MediaFire: " + dest,
+			URLs:   act.MFItems,
+			Config: cfg,
+		})
+		if err != nil {
+			_ = c.sendMessage(ctx, token, chatID, "❌ 建立 MediaFire 任務失敗："+err.Error(), nil)
+			return
+		}
+		_ = c.sendMessage(ctx, token, chatID, fmt.Sprintf("✅ 已建立 MediaFire 任務 #%d（%d 個檔案，目錄：%s）。", t.ID, len(act.MFItems), dest), nil)
 
 	case "external":
 		dest := fmt.Sprintf("ext-%d", time.Now().Unix())

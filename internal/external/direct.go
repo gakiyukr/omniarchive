@@ -150,6 +150,7 @@ type DirectRequest struct {
 	Headers      map[string]string
 	HTTPClient   *http.Client
 	AllowPrivate bool
+	RejectHTML   bool // 若為 true，當回應 Content-Type 為 text/html 時拒絕寫入（防止網盤驗證頁覆蓋檔案）
 	OnProgress   func(done, total int64)
 }
 
@@ -257,6 +258,12 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return nil, fmt.Errorf("external: HTTP %d", resp.StatusCode)
+	}
+	if req.RejectHTML {
+		ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+		if strings.HasPrefix(ct, "text/html") || strings.HasPrefix(ct, "application/xhtml") {
+			return nil, errors.New("external: 下載目標回傳 HTML 頁面（直鏈可能已失效或觸發驗證），已拒絕寫入")
+		}
 	}
 
 	flags := os.O_CREATE | os.O_WRONLY

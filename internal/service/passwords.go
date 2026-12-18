@@ -18,8 +18,8 @@ var ErrPasswordNotFound = errors.New("密碼記錄不存在")
 
 // PasswordService 管理壓縮包密碼庫。
 //
-// 安全語意（架構 §5.4）：明文僅在服務進程內存（解壓時傳給 7zz），
-// 落庫一律 AES-256-GCM 加密（master.key 派生）；任何查詢 API 不回傳明文。
+// 落庫一律以 AES-256-GCM 靜態加密（master.key 派生）；已認證管理介面列表查詢會
+// 即時解密回傳明文密碼，方便使用者辨識與選用各條壓縮包密碼。
 type PasswordService struct {
 	db  *database.DB
 	key [crypt.KeySize]byte
@@ -31,10 +31,11 @@ func NewPasswordService(db *database.DB, key [crypt.KeySize]byte, log *slog.Logg
 	return &PasswordService{db: db, key: key, log: log}
 }
 
-// PasswordRow 為密碼庫列表項（無明文）。
+// PasswordRow 為密碼庫列表項（含已認證管理員可見之明文密碼）。
 type PasswordRow struct {
 	ID           int64  `json:"id"`
 	Label        string `json:"label"`
+	Password     string `json:"password"`
 	LastUsedAt   int64  `json:"last_used_at"`
 	SuccessCount int    `json:"success_count"`
 	CreatedAt    int64  `json:"created_at"`
@@ -62,10 +63,10 @@ func (s *PasswordService) Add(ctx context.Context, label, password string) (int6
 	return res.LastInsertId()
 }
 
-// List 列出密碼庫（僅元資料；明文與密文均不返回）。
+// List 列出密碼庫（即時解密回傳明文供管理介面辨識與選用；資料庫仍維持 AES-GCM 靜態加密）。
 func (s *PasswordService) List(ctx context.Context) ([]PasswordRow, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT
-		id, label, COALESCE(last_used_at,0), success_count, created_at
+		id, label, ciphertext, COALESCE(last_used_at,0), success_count, created_at
 		FROM passwords ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("查詢密碼庫失敗: %w", err)
@@ -75,8 +76,19 @@ func (s *PasswordService) List(ctx context.Context) ([]PasswordRow, error) {
 	var result []PasswordRow
 	for rows.Next() {
 		var r PasswordRow
-		if err := rows.Scan(&r.ID, &r.Label, &r.LastUsedAt, &r.SuccessCount, &r.CreatedAt); err != nil {
+		var sealed []byte
+		if err := rows.Scan(&r.ID, &r.Label, &sealed, &r.LastUsedAt, &r.SuccessCount, &r.CreatedAt); err != nil {
 			return nil, err
+		}
+		if len(sealed) > 0 {
+			plain, derr := crypt.Decrypt(s.key, sealed)
+			if derr != nil {
+				if s.log != nil {
+					s.log.Warn("解密密碼庫條目失敗", "password_id", r.ID, "error", derr)
+				}
+			} else {
+				r.Password = string(plain)
+			}
 		}
 		result = append(result, r)
 	}

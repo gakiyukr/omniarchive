@@ -9,7 +9,7 @@ import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
 import { Textarea } from "../components/ui/textarea";
 
-type ExtKind = "ytdlp" | "direct_link" | "aria2";
+type ExtKind = "ytdlp" | "direct_link" | "aria2" | "mediafire";
 
 export default function ExternalDownload({
   onCreated,
@@ -122,6 +122,7 @@ export default function ExternalDownload({
             onValueChange={(v) => setKind(v as ExtKind)}
             options={[
               { value: "ytdlp", label: "yt-dlp（YouTube / B站 / X 等千站音視頻）" },
+              { value: "mediafire", label: "MediaFire（單檔 / 資料夾自動解析與續傳）" },
               { value: "direct_link", label: "安全 HTTP 直鏈（SSRF 防護 + 續傳）" },
               { value: "aria2", label: "Aria2 JSON-RPC（磁力連結 / 直鏈）" },
             ]}

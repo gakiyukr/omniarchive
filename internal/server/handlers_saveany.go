@@ -159,11 +159,47 @@ func (s *Server) handleRcloneTransferCreate(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, t)
 }
 
-// ── 3. 外部下載源（yt-dlp / HTTP 直鏈 / Aria2）──
+// ── 3. 外部下載源（yt-dlp / HTTP 直鏈 / Aria2 / MediaFire）──
+
+func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL  string   `json:"url"`
+		URLs []string `json:"urls"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	var rawList []string
+	if strings.TrimSpace(req.URL) != "" {
+		for _, ln := range strings.Split(strings.ReplaceAll(req.URL, "\r\n", "\n"), "\n") {
+			if t := strings.TrimSpace(ln); t != "" {
+				rawList = append(rawList, t)
+			}
+		}
+	}
+	for _, u := range req.URLs {
+		if t := strings.TrimSpace(u); t != "" {
+			rawList = append(rawList, t)
+		}
+	}
+	if len(rawList) == 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "請輸入至少一個 MediaFire 連結")
+		return
+	}
+	rctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res, err := external.ResolveMediaFireMany(rctx, rawList, external.MediaFireOptions{})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "MEDIAFIRE_RESOLVE_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, res)
+}
 
 func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Type             string               `json:"type"` // ytdlp | direct_link | aria2
+		Type             string               `json:"type"` // ytdlp | direct_link | aria2 | mediafire
 		Title            string               `json:"title"`
 		URLs             []tasks.ExternalItem `json:"urls"`
 		DestName         string               `json:"dest_name"`
@@ -191,6 +227,36 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 			return
 		}
+	}
+	// MediaFire 任務：若使用者直接送入資料夾或未展開連結，自動展開為具體單檔項目清單
+	if req.Type == string(tasks.TypeMediaFire) {
+		expanded := make([]tasks.ExternalItem, 0, len(req.URLs))
+		for _, it := range req.URLs {
+			u := strings.TrimSpace(it.URL)
+			if u == "" {
+				continue
+			}
+			kind, keys, ok := external.ParseMediaFireURL(u)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "INVALID", "無效的 MediaFire 連結："+u)
+				return
+			}
+			if kind == "folder" || kind == "auto" || len(keys) > 1 {
+				rctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+				res, err := external.ResolveMediaFire(rctx, u, external.MediaFireOptions{})
+				cancel()
+				if err != nil {
+					writeError(w, http.StatusBadRequest, "MEDIAFIRE_RESOLVE_FAILED", err.Error())
+					return
+				}
+				for _, mf := range res.Items {
+					expanded = append(expanded, tasks.ExternalItem{URL: mf.PageURL, FileName: mf.FileName})
+				}
+				continue
+			}
+			expanded = append(expanded, tasks.ExternalItem{URL: u, FileName: it.FileName})
+		}
+		req.URLs = expanded
 	}
 	if !rules.ValidConflictPolicy(req.ConflictPolicy) {
 		writeError(w, http.StatusBadRequest, "INVALID", "無效的衝突策略（支援 rename / overwrite / skip）")

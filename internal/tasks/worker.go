@@ -343,7 +343,7 @@ func (w *Worker) runDownloadPhase(ctx context.Context, taskID, accountID int64, 
 		return w.runTelegraphDownloadPhase(ctx, t)
 	}
 	// 外部下載源（yt-dlp / HTTP 直鏈 / Aria2）不經 MTProto
-	if t.Type == TypeYtdlp || t.Type == TypeDirectLink || t.Type == TypeAria2 {
+	if t.Type == TypeYtdlp || t.Type == TypeDirectLink || t.Type == TypeAria2 || t.Type == TypeMediaFire {
 		return w.runExternalDownloadPhase(ctx, t)
 	}
 	items, err := w.svc.Items(ctx, taskID, "")
@@ -718,7 +718,7 @@ func shouldExtractTask(taskType TaskType, cfg Config) bool {
 		return false
 	}
 	switch taskType {
-	case TypeArchive, TypeYtdlp, TypeDirectLink, TypeAria2:
+	case TypeArchive, TypeYtdlp, TypeDirectLink, TypeAria2, TypeMediaFire:
 		return true
 	default:
 		return false

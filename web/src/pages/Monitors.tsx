@@ -619,7 +619,12 @@ export default function MonitorsPage() {
                           )
                         }
                       />
-                      <span>{p.label}</span>
+                      <span className="font-medium text-main">{p.label}</span>
+                      {p.password && (
+                        <code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[11px] text-main">
+                          {p.password}
+                        </code>
+                      )}
                     </label>
                   ))}
                 </div>

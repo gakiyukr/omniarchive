@@ -2,16 +2,18 @@ import { useState } from "react";
 import Modal, { secondaryBtn } from "../components/Modal";
 import ExternalDownload from "./ExternalDownload";
 import LinkDownload from "./LinkDownload";
+import MediaFireDownload from "./MediaFireDownload";
 import TelegraphDownload from "./TelegraphDownload";
 
-// 「+ 新增任務」彈窗：三種來源分頁——Telegram 連結（t.me）、Telegraph
-// 網頁圖片（telegra.ph）與外部下載源（yt-dlp / 直鏈 / Aria2 / JS 插件）。
+// 「+ 新增任務」彈窗：四種來源分頁——Telegram 連結（t.me）、Telegraph
+// 網頁圖片（telegra.ph）、MediaFire 網盤（單檔／資料夾）與外部下載源（yt-dlp / 直鏈 / Aria2 / JS 插件）。
 
-type Source = "telegram" | "telegraph" | "external";
+type Source = "telegram" | "telegraph" | "mediafire" | "external";
 
 const TABS: { key: Source; label: string }[] = [
   { key: "telegram", label: "Telegram 連結" },
   { key: "telegraph", label: "Telegraph 圖片" },
+  { key: "mediafire", label: "MediaFire" },
   { key: "external", label: "外部下載 / 插件" },
 ];
 
@@ -67,6 +69,13 @@ export default function TaskCreateModal({
             onChanged={() => onCreated()}
             onCreated={() => {
               onCreated("任務已建立，調度器將自動執行。");
+              onClose();
+            }}
+          />
+        ) : source === "mediafire" ? (
+          <MediaFireDownload
+            onCreated={() => {
+              onCreated("MediaFire 下載任務已建立，調度器將自動執行。");
               onClose();
             }}
           />

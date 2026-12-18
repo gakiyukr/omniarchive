@@ -292,8 +292,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/rclone/browse", s.requireAuth(s.handleRcloneBrowse))
 	mux.Handle("POST /api/rclone/transfer", s.requireAuthCSRF(s.handleRcloneTransferCreate))
 
-	// 外部下載源（yt-dlp / HTTP 直鏈 / Aria2）
+	// 外部下載源（yt-dlp / HTTP 直鏈 / Aria2 / MediaFire）
 	mux.Handle("POST /api/external/tasks", s.requireAuthCSRF(s.handleExternalTaskCreate))
+	mux.Handle("POST /api/mediafire/resolve", s.requireAuthCSRF(s.handleMediaFireResolve))
 
 	// JavaScript 解析器插件
 	mux.Handle("GET /api/parsers", s.requireAuth(s.handleParsersList))

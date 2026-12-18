@@ -45,10 +45,11 @@ const (
 	TypeTelegraph TaskType = "telegraph"
 	// TypeTransfer 為 Rclone 跨 Remote 互傳任務（免 Telegram，直接 rclone copy）。
 	TypeTransfer TaskType = "transfer"
-	// TypeYtdlp / TypeDirectLink / TypeAria2 為外部下載源任務（免 Telegram，可接續解壓與 Rclone 上傳）。
+	// TypeYtdlp / TypeDirectLink / TypeAria2 / TypeMediaFire 為外部下載源任務（免 Telegram，可接續解壓與 Rclone 上傳）。
 	TypeYtdlp      TaskType = "ytdlp"
 	TypeDirectLink TaskType = "direct_link"
 	TypeAria2      TaskType = "aria2"
+	TypeMediaFire  TaskType = "mediafire"
 )
 
 // Config 為任務參數（序列化於 tasks.config JSON 欄位）。

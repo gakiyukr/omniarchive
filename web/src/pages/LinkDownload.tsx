@@ -62,6 +62,23 @@ type Choice = "message" | "comments" | "both" | "archive";
 
 const MEDIA_FILTER = "photo,video,animation";
 
+function extractMediaFireLinks(...texts: (string | undefined)[]): string[] {
+  const re = /https?:\/\/(?:www\.|m\.|app\.)?mediafire\.com\/[^\s<>"'\])]+/gi;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of texts) {
+    if (!t) continue;
+    for (const m of t.matchAll(re)) {
+      const clean = m[0].replace(/[.,;:!?。，；：！？）】」』>]+$/, "");
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
+}
+
 function formatForwardSource(f: ForwardedInfo): string {
   let label = "";
   if (f.title && f.username) {
@@ -492,7 +509,51 @@ export default function LinkDownload({
     }
   };
 
+  const downloadMediaFireFromPost = async (urls: string[], withExtract: boolean) => {
+    if (urls.length === 0) return;
+    const folder = destName.trim() || defaultFolderFromLink(link) || `mediafire-${Date.now()}`;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const body: Record<string, unknown> = {
+        type: "mediafire",
+        title: `MediaFire: ${folder}`,
+        dest_name: folder,
+        urls: urls.map((u) => ({ url: u, file_name: "" })),
+        extract: withExtract,
+      };
+      if (uploadChoice === "none") {
+        body.auto_upload = false;
+        body.keep_local = true;
+      } else if (uploadChoice !== "default" && uploadChoice) {
+        body.auto_upload = true;
+        body.target_remote =
+          uploadChoice + (remotePath ? ":" + remotePath.replace(/^\/+/, "") : ":");
+      }
+      if (withExtract && pwMode === "vault" && pwIDs.length > 0) {
+        body.password_mode = "vault";
+        body.password_ids = pwIDs;
+      } else if (withExtract && passwords.length > 0) {
+        // 快捷解壓時預設帶入密碼庫全部條目，方便自動嘗試
+        body.password_mode = "vault";
+        body.password_ids = passwords.map((p) => p.id);
+      }
+      const t = await api.post<{ id: number; total_items: number }>("/api/external/tasks", body);
+      setMessage(
+        `MediaFire 任務 #${t.id} 已建立（展開 ${t.total_items} 個檔案，資料夾 ${folder}），調度器將自動執行。`,
+      );
+      onChanged();
+      onCreated?.();
+    } catch (e: any) {
+      setError(e.message || "建立 MediaFire 任務失敗");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const isArchive = result?.media_type === "archive";
+  const detectedMFLinks = extractMediaFireLinks(result?.text, fwdResult?.original.text);
   const hasMedia = !!result?.media_type;
   const hasComments = !!result?.discussion && !result?.comment_id;
   const albumCount = result?.album_ids && result.album_ids.length > 1 ? result.album_ids.length : 0;
@@ -593,6 +654,41 @@ export default function LinkDownload({
               </span>
             )}
           </div>
+
+          {detectedMFLinks.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-sky-500/40 bg-sky-500/5 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-medium text-main">
+                  偵測到貼文正文包含 {detectedMFLinks.length} 個 MediaFire 連結
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => downloadMediaFireFromPost(detectedMFLinks, false)}
+                    className="rounded bg-sky-600 px-2.5 py-1 text-white hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {busy ? "建立中…" : "一鍵下載 MediaFire"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => downloadMediaFireFromPost(detectedMFLinks, true)}
+                    className="rounded bg-amber-600 px-2.5 py-1 text-white hover:bg-amber-500 disabled:opacity-50"
+                  >
+                    下載並自動解壓
+                  </button>
+                </div>
+              </div>
+              <ul className="space-y-0.5 font-mono text-[11px] text-soft">
+                {detectedMFLinks.map((u) => (
+                  <li key={u} className="truncate" title={u}>
+                    {u}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {result.forwarded && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -807,7 +903,12 @@ export default function LinkDownload({
                             )
                           }
                         />
-                        <span className="truncate">{p.label}</span>
+                        <span className="truncate font-medium text-main">{p.label}</span>
+                        {p.password && (
+                          <code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[11px] text-main">
+                            {p.password}
+                          </code>
+                        )}
                       </label>
                     ))}
                     <p className="text-[11px] text-dim">

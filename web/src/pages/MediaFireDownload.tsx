@@ -1,0 +1,370 @@
+import { useEffect, useState } from "react";
+import { Download, FolderSearch } from "lucide-react";
+import { api, humanBytes, PasswordRow } from "../api";
+import { Field } from "../components/Modal";
+import { notify } from "../components/toast-provider";
+import { Button } from "../components/ui/button";
+import { Checkbox } from "../components/ui/checkbox";
+import { Input } from "../components/ui/input";
+import { CustomSelect } from "../components/ui/select";
+import { Textarea } from "../components/ui/textarea";
+
+interface MediaFireFile {
+  quick_key: string;
+  file_name: string;
+  size: number;
+  page_url: string;
+  sub_path?: string;
+}
+
+interface MediaFireResolveResult {
+  kind: string;
+  title: string;
+  suggested_folder: string;
+  total_size: number;
+  items: MediaFireFile[];
+}
+
+export default function MediaFireDownload({
+  onCreated,
+}: {
+  onCreated: () => void;
+}) {
+  const [urlsText, setUrlsText] = useState("");
+  const [resolved, setResolved] = useState<MediaFireResolveResult | null>(null);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [destName, setDestName] = useState("");
+  const [remotes, setRemotes] = useState<string[]>([]);
+  const [hasDefaultTarget, setHasDefaultTarget] = useState(false);
+  const [uploadChoice, setUploadChoice] = useState<string>("default");
+  const [remotePath, setRemotePath] = useState("");
+  const [keepLocal, setKeepLocal] = useState(false);
+  const [extract, setExtract] = useState(false);
+  const [pwMode, setPwMode] = useState<"none" | "vault">("none");
+  const [pwIDs, setPwIDs] = useState<number[]>([]);
+  const [passwords, setPasswords] = useState<PasswordRow[]>([]);
+  const [resolving, setResolving] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api
+      .get<{ remotes: string[] }>("/api/rclone/remotes")
+      .then((d) => setRemotes(d.remotes ?? []))
+      .catch(() => setRemotes([]));
+    api
+      .get<{ upload?: { default_remote?: string } }>("/api/settings")
+      .then((s) => {
+        const hasDef = !!s.upload?.default_remote;
+        setHasDefaultTarget(hasDef);
+        if (!hasDef) setUploadChoice("none");
+      })
+      .catch(() => {
+        setHasDefaultTarget(false);
+        setUploadChoice("none");
+      });
+    api
+      .get<{ items: PasswordRow[] }>("/api/passwords")
+      .then((d) => setPasswords(d.items ?? []))
+      .catch(() => setPasswords([]));
+  }, []);
+
+  const resolve = async () => {
+    const raw = urlsText.trim();
+    if (!raw) {
+      notify.error("請輸入 MediaFire 檔案或資料夾連結");
+      return;
+    }
+    setResolving(true);
+    setError("");
+    setResolved(null);
+    try {
+      const res = await api.post<MediaFireResolveResult>("/api/mediafire/resolve", {
+        url: raw,
+      });
+      const items = res.items ?? [];
+      setResolved({ ...res, items });
+      setSelectedKeys(items.map((it) => it.quick_key || it.page_url));
+      setDestName((cur) => cur.trim() || res.suggested_folder || "mediafire");
+      const hasArchive = items.some((it) => /\.(zip|7z|rar|tar|gz|xz)$/i.test(it.file_name));
+      if (hasArchive) {
+        setExtract(true);
+      }
+      notify.success(`解析成功：共找到 ${items.length} 個檔案`);
+    } catch (e: any) {
+      setError(e.message || "解析 MediaFire 連結失敗");
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const toggleItem = (key: string, checked: boolean) => {
+    setSelectedKeys((prev) =>
+      checked ? (prev.includes(key) ? prev : [...prev, key]) : prev.filter((k) => k !== key),
+    );
+  };
+
+  const submit = async () => {
+    const cleanDest = destName.trim();
+    if (!cleanDest) {
+      notify.error("請填寫保存資料夾名");
+      return;
+    }
+
+    let payloadURLs: { url: string; file_name: string }[] = [];
+    if (resolved) {
+      const picked = resolved.items.filter((it) =>
+        selectedKeys.includes(it.quick_key || it.page_url),
+      );
+      if (picked.length === 0) {
+        notify.error("請至少勾選一個要下載的檔案");
+        return;
+      }
+      payloadURLs = picked.map((it) => ({
+        url: it.page_url,
+        file_name: it.file_name,
+      }));
+    } else {
+      const lines = urlsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (lines.length === 0) {
+        notify.error("請輸入 MediaFire 連結");
+        return;
+      }
+      payloadURLs = lines.map((u) => ({ url: u, file_name: "" }));
+    }
+
+    const body: Record<string, unknown> = {
+      type: "mediafire",
+      title: resolved ? `MediaFire: ${resolved.title}` : `MediaFire: ${cleanDest}`,
+      dest_name: cleanDest,
+      urls: payloadURLs,
+      keep_local: keepLocal,
+      extract,
+    };
+
+    if (uploadChoice === "none") {
+      body.auto_upload = false;
+      body.keep_local = true;
+    } else if (uploadChoice !== "default") {
+      body.auto_upload = true;
+      body.target_remote =
+        uploadChoice + (remotePath ? ":" + remotePath.replace(/^\/+/, "") : ":");
+    }
+    if (extract && pwMode === "vault" && pwIDs.length > 0) {
+      body.password_mode = "vault";
+      body.password_ids = pwIDs;
+    }
+
+    setBusy(true);
+    setError("");
+    try {
+      await api.post("/api/external/tasks", body);
+      notify.success("MediaFire 下載任務已建立");
+      onCreated();
+    } catch (e: any) {
+      setError(e.message || "建立 MediaFire 任務失敗");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const uploadOptions = [
+    { value: "none", label: "不上傳（僅保存本機）" },
+    ...(hasDefaultTarget ? [{ value: "default", label: "自動上傳至預設目標" }] : []),
+    ...remotes.map((r) => ({ value: r, label: `上傳至 ${r}:` })),
+  ];
+
+  const allSelected =
+    resolved !== null &&
+    resolved.items.length > 0 &&
+    selectedKeys.length === resolved.items.length;
+
+  return (
+    <div className="space-y-4 text-sm">
+      <p className="text-xs leading-relaxed text-dim">
+        支援 MediaFire 單檔（<code className="rounded bg-panel2 px-1">/file/...</code>）與整個資料夾（
+        <code className="rounded bg-panel2 px-1">/folder/...</code>
+        ）自動遞迴展開；下載當下即時提取最新直鏈（防短期 Token 過期），並支援斷點續傳、7zz 密碼庫解壓與 Rclone 自動上傳。
+      </p>
+
+      <Field
+        label="MediaFire 分享連結（支援單檔、資料夾或多行混合）"
+        hint="先點「解析連結」預覽展開的檔案清單，或直接填資料夾名建立任務"
+      >
+        <Textarea
+          rows={3}
+          className="font-mono text-xs"
+          value={urlsText}
+          onChange={(e) => {
+            setUrlsText(e.target.value);
+            if (resolved) setResolved(null);
+          }}
+          placeholder={"https://www.mediafire.com/file/xxxxxxxxxxxxxxx/archive.7z/file\nhttps://www.mediafire.com/folder/xxxxxxxxxxxxx/my_folder"}
+        />
+      </Field>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={resolving || !urlsText.trim()}
+          onPress={resolve}
+        >
+          <FolderSearch className="h-3.5 w-3.5" />
+          <span>{resolving ? "解析展開中…" : "解析連結預覽"}</span>
+        </Button>
+        {resolved && (
+          <span className="text-xs text-soft">
+            已展開 {resolved.items.length} 個檔案 · 合計{" "}
+            {resolved.total_size > 0 ? humanBytes(resolved.total_size) : "未知大小"}
+          </span>
+        )}
+      </div>
+
+      {error && <p className="text-xs text-red-500">{error}</p>}
+
+      {resolved && (
+        <div className="space-y-2 rounded-xl border border-line bg-panel2/50 p-3">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <label className="flex cursor-pointer items-center gap-2 font-medium text-main">
+              <Checkbox
+                checked={allSelected}
+                onCheckedChange={(c) =>
+                  setSelectedKeys(
+                    c ? resolved.items.map((it) => it.quick_key || it.page_url) : [],
+                  )
+                }
+              />
+              <span>
+                全選（已選 {selectedKeys.length}/{resolved.items.length}）
+              </span>
+            </label>
+            <span className="text-dim">{resolved.title}</span>
+          </div>
+          <div className="max-h-44 space-y-1 overflow-y-auto pr-1">
+            {resolved.items.map((it) => {
+              const key = it.quick_key || it.page_url;
+              return (
+                <label
+                  key={key}
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-line/70 bg-panel px-2.5 py-1.5 text-xs hover:bg-panel2/60"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Checkbox
+                      checked={selectedKeys.includes(key)}
+                      onCheckedChange={(c) => toggleItem(key, c)}
+                    />
+                    <span className="truncate font-mono text-main">
+                      {it.sub_path ? `${it.sub_path}/${it.file_name}` : it.file_name}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-dim">
+                    {it.size > 0 ? humanBytes(it.size) : "-"}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="保存資料夾名（本機與雲端共用）">
+          <Input
+            value={destName}
+            onChange={(e) => setDestName(e.target.value)}
+            placeholder="例如：mediafire_pack"
+          />
+        </Field>
+        <Field label="上傳目標">
+          <CustomSelect
+            value={uploadChoice}
+            onValueChange={setUploadChoice}
+            options={uploadOptions}
+          />
+        </Field>
+      </div>
+
+      {uploadChoice !== "none" && uploadChoice !== "default" && (
+        <Field label="遠端目標路徑（選填）">
+          <Input
+            value={remotePath}
+            onChange={(e) => setRemotePath(e.target.value)}
+            placeholder="例如：archive/mediafire"
+          />
+        </Field>
+      )}
+
+      <div className="flex flex-wrap gap-4 text-xs text-soft">
+        <label className="flex cursor-pointer items-center gap-2">
+          <Checkbox checked={extract} onCheckedChange={setExtract} />
+          <span>下載後自動解壓壓縮包</span>
+        </label>
+        {uploadChoice !== "none" && (
+          <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox checked={keepLocal} onCheckedChange={setKeepLocal} />
+            <span>上傳後保留本機檔案</span>
+          </label>
+        )}
+      </div>
+
+      {extract && (
+        <div className="space-y-2 rounded-xl border border-line bg-panel2/40 p-3">
+          <label className="block text-xs font-medium text-main">解壓密碼</label>
+          <CustomSelect
+            value={pwMode}
+            onValueChange={(v) => setPwMode(v === "vault" ? "vault" : "none")}
+            options={[
+              { value: "none", label: "不使用密碼" },
+              { value: "vault", label: "從密碼庫選擇" },
+            ]}
+          />
+          {pwMode === "vault" &&
+            (passwords.length === 0 ? (
+              <p className="text-xs text-dim">
+                密碼庫為空——請先至「壓縮包與密碼」頁新增密碼。
+              </p>
+            ) : (
+              <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-line bg-panel p-2.5">
+                {passwords.map((p) => (
+                  <label
+                    key={p.id}
+                    className="flex cursor-pointer items-center gap-2 text-xs text-soft"
+                  >
+                    <Checkbox
+                      checked={pwIDs.includes(p.id)}
+                      onCheckedChange={(c) =>
+                        setPwIDs((prev) =>
+                          c ? [...prev, p.id] : prev.filter((x) => x !== p.id),
+                        )
+                      }
+                    />
+                    <span className="font-medium text-main">{p.label}</span>
+                    {p.password && (
+                      <code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[11px] text-main">
+                        {p.password}
+                      </code>
+                    )}
+                  </label>
+                ))}
+              </div>
+            ))}
+        </div>
+      )}
+
+      <div className="flex justify-end pt-1">
+        <Button
+          variant="primary"
+          isDisabled={busy || (!resolved && !urlsText.trim())}
+          onPress={submit}
+        >
+          <Download className="h-3.5 w-3.5" />
+          <span>{busy ? "建立任務中…" : "建立 MediaFire 下載任務"}</span>
+        </Button>
+      </div>
+    </div>
+  );
+}

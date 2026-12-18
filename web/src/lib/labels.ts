@@ -9,6 +9,7 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
   ytdlp: "yt-dlp 音視頻",
   direct_link: "HTTP 直鏈",
   aria2: "Aria2 下載",
+  mediafire: "MediaFire 下載",
 };
 
 export const PHASE_LABELS: Record<string, string> = {

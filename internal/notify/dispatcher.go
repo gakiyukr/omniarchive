@@ -342,8 +342,8 @@ func (s *Service) Dispatch(ev Event) {
 		}
 		qctx, qcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		rows, err := s.db.QueryContext(qctx, `SELECT id, name, kind, target, secret_enc, events FROM webhooks WHERE enabled=1`)
-		qcancel()
 		if err != nil {
+			qcancel()
 			wg.Wait()
 			return
 		}
@@ -365,6 +365,7 @@ func (s *Service) Dispatch(ev Event) {
 			}
 		}
 		_ = rows.Close()
+		qcancel()
 
 		for _, t := range targets {
 			if !subscribes(t.events, ev.Type) {

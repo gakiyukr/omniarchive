@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
-import { Plus, RefreshCw, Trash2 } from "lucide-react";
-import { api, humanBytes, fmtTime } from "../api";
+import { Copy, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { api, humanBytes, fmtTime, PasswordRow } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import { Table } from "../components/table-lazy";
@@ -24,9 +24,7 @@ interface ArchiveRow {
 
 export default function Archives() {
   const [rows, setRows] = useState<ArchiveRow[]>([]);
-  const [passwords, setPasswords] = useState<
-    { id: number; label: string; success_count: number }[]
-  >([]);
+  const [passwords, setPasswords] = useState<PasswordRow[]>([]);
   const [label, setLabel] = useState("");
   const [password, setPassword] = useState("");
   const [deleteId, setDeleteId] = useState<number | null>(null);
@@ -36,9 +34,7 @@ export default function Archives() {
     try {
       const [a, p] = await Promise.all([
         api.get<{ items: ArchiveRow[] }>("/api/archives"),
-        api.get<{ items: { id: number; label: string; success_count: number }[] }>(
-          "/api/passwords",
-        ),
+        api.get<{ items: PasswordRow[] }>("/api/passwords"),
       ]);
       setRows(a.items);
       setPasswords(p.items);
@@ -156,11 +152,12 @@ export default function Archives() {
               onChange={(e) => setLabel(e.target.value)}
             />
             <Input
-              className="w-60"
-              type="password"
-              placeholder="密碼（AES-GCM 加密落庫）"
+              className="w-60 font-mono"
+              type="text"
+              placeholder="解壓密碼（明文輸入，AES-GCM 加密儲存）"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && addPassword()}
             />
             <Button
               variant="primary"
@@ -176,23 +173,43 @@ export default function Archives() {
             {passwords.map((p) => (
               <li
                 key={p.id}
-                className="flex items-center justify-between py-2"
+                className="flex flex-wrap items-center justify-between gap-2 py-2.5"
               >
-                <span>
-                  <span className="font-mono text-dim">#{p.id}</span>{" "}
-                  <span>{p.label || "（無標籤）"}</span>
-                  <span className="ml-2 text-xs text-dim">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs text-dim">#{p.id}</span>
+                  <span className="font-medium text-main">
+                    {p.label || "（無標籤）"}
+                  </span>
+                  <code className="max-w-xs truncate rounded-md border border-line bg-panel2 px-2 py-0.5 font-mono text-xs text-main select-all">
+                    {p.password || "（無法解密）"}
+                  </code>
+                  <span className="text-xs text-dim">
                     成功 {p.success_count} 次
                   </span>
-                </span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onPress={() => setDeleteId(p.id)}
-                >
-                  <Trash2 className="h-3.5 w-3.5 text-red-500" />
-                  <span className="text-red-500">刪除</span>
-                </Button>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {p.password && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onPress={() => {
+                        navigator.clipboard?.writeText(p.password);
+                        notify.success("已複製密碼");
+                      }}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>複製</span>
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => setDeleteId(p.id)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                    <span className="text-red-500">刪除</span>
+                  </Button>
+                </div>
               </li>
             ))}
             {passwords.length === 0 && (

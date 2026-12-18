@@ -146,6 +146,7 @@ export interface TaskItem {
 export interface PasswordRow {
   id: number;
   label: string;
+  password: string;
   success_count: number;
   last_used_at: number;
   created_at: number;

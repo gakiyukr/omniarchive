@@ -38,7 +38,7 @@ type CreateExternalParams struct {
 // CreateExternal 建立外部下載任務（免 Telegram 憑證，可自動銜接解壓與 Rclone 上傳）。
 func (s *Service) CreateExternal(ctx context.Context, p CreateExternalParams) (*Task, error) {
 	switch p.Type {
-	case TypeYtdlp, TypeDirectLink, TypeAria2:
+	case TypeYtdlp, TypeDirectLink, TypeAria2, TypeMediaFire:
 	default:
 		return nil, fmt.Errorf("無效外部任務類型：%s", p.Type)
 	}
@@ -145,7 +145,7 @@ func (s *Service) CreateTransfer(ctx context.Context, srcRemotePath, dstRemotePa
 // IsNonMTProtoTask 回報任務類型是否不需要 Telegram MTProto 連線。
 func IsNonMTProtoTask(t TaskType) bool {
 	switch t {
-	case TypeTelegraph, TypeUpload, TypeTransfer, TypeYtdlp, TypeDirectLink, TypeAria2:
+	case TypeTelegraph, TypeUpload, TypeTransfer, TypeYtdlp, TypeDirectLink, TypeAria2, TypeMediaFire:
 		return true
 	default:
 		return false
@@ -303,6 +303,54 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 			return errors.New("Aria2 下載完成但未回傳有效檔案路徑")
 		}
 		finalPath = files[0]
+		fileName = filepath.Base(finalPath)
+
+	case TypeMediaFire:
+		policy := w.effectiveConflictPolicy(ctx, t.Config)
+		if strings.EqualFold(policy, "skip") && item.FileName != "" && !strings.HasPrefix(item.FileName, "item_") {
+			preName := w.resolveEffectiveFileName(ctx, t, item, item.FileName)
+			candidate := filepath.Join(destDir, sanitizeFileName(preName))
+			if st, statErr := os.Stat(candidate); statErr == nil && st.Mode().IsRegular() {
+				return w.settleItem(ctx, item, ItemUpdate{
+					Status:     ItemSkipped,
+					SkipReason: "conflict_skip",
+					LocalPath:  candidate,
+				})
+			}
+		}
+		partPath := filepath.Join(w.partDir(t.ID), fmt.Sprintf("mf-%d.part", item.ID))
+		res, err := external.DownloadMediaFire(ctx, external.MediaFireDownloadRequest{
+			PageURL:  item.SourceURL,
+			PartPath: partPath,
+			OnProgress: func(done, total int64) {
+				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
+			},
+		})
+		if err != nil {
+			return err
+		}
+		fileName = item.FileName
+		if fileName == "" || strings.HasPrefix(fileName, "item_") {
+			fileName = res.FileName
+		}
+		if filepath.Ext(fileName) == "" {
+			if ext := extForContentType(res.ContentType); ext != "" {
+				fileName += ext
+			}
+		}
+		effectiveName := w.resolveEffectiveFileName(ctx, t, item, fileName)
+		fp, skipped, err := w.finalizeAndRenameWithPolicy(partPath, t.ID, t.Config.DestName, effectiveName, policy)
+		if err != nil {
+			return err
+		}
+		if skipped {
+			return w.settleItem(ctx, item, ItemUpdate{
+				Status:     ItemSkipped,
+				SkipReason: "conflict_skip",
+				LocalPath:  fp,
+			})
+		}
+		finalPath = fp
 		fileName = filepath.Base(finalPath)
 	}
 
