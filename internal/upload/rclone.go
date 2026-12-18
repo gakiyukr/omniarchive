@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // ConfigMode 為 rclone 配置模式（架構 §7.5）。
@@ -177,6 +178,128 @@ func (c *Client) HasRemote(ctx context.Context, name string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// ConfigFilePath 回傳當前模式下實際使用的 rclone.conf 路徑。
+// isolated 模式回傳空字串（不使用實體配置檔）；user_config 模式若已顯式指定
+// RcloneConfigPath 則直接回傳，否則呼叫 `rclone config file` 解析預設路徑。
+func (c *Client) ConfigFilePath(ctx context.Context) (string, error) {
+	if c.cfg.Mode == ModeIsolated {
+		return "", nil
+	}
+	if strings.TrimSpace(c.cfg.RcloneConfigPath) != "" {
+		return c.cfg.RcloneConfigPath, nil
+	}
+	cmd := exec.CommandContext(ctx, c.cfg.Path, "config", "file")
+	cmd.Env = c.env()
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("upload: 取得 rclone 配置檔路徑失敗: %w", err)
+	}
+	// `rclone config file` 最後一個非空行即實際檔案路徑
+	var resolved string
+	for _, line := range strings.Split(string(out), "\n") {
+		t := strings.TrimSpace(line)
+		if t != "" {
+			resolved = t
+		}
+	}
+	if resolved == "" {
+		return "", errors.New("upload: rclone config file 未回傳有效路徑")
+	}
+	return resolved, nil
+}
+
+// Obscure 呼叫 `rclone obscure -`（透過 stdin 傳遞明文，避免密碼出現在進程 argv）
+// 將明文密碼轉換為 rclone.conf 要求的混淆字串。
+func (c *Client) Obscure(ctx context.Context, plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(plain, "\r\n\x00") {
+		return "", errors.New("upload: 密碼不可包含換行或控制字元")
+	}
+	cmd := exec.CommandContext(ctx, c.cfg.Path, "obscure", "-")
+	cmd.Env = c.env()
+	cmd.Stdin = strings.NewReader(plain)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("upload: rclone obscure 失敗: %w", err)
+	}
+	obscured := strings.TrimSpace(string(out))
+	if obscured == "" {
+		return "", errors.New("upload: rclone obscure 回傳空結果")
+	}
+	return obscured, nil
+}
+
+// RemoteTestResult 為單個 Remote 連通性測試結果。
+type RemoteTestResult struct {
+	OK        bool   `json:"ok"`
+	LatencyMS int64  `json:"latency_ms"`
+	Entries   int    `json:"entries"`
+	Error     string `json:"error,omitempty"`
+}
+
+// TestRemote 以 `rclone lsf --max-depth 1` 驗證指定 Remote 的連通性與憑證有效性。
+// 採用較短逾時與單次重試，避免配置錯誤時長時間阻塞 HTTP 請求。
+func (c *Client) TestRemote(ctx context.Context, remoteName string) (*RemoteTestResult, error) {
+	if err := ValidateRemoteName(remoteName); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	args := append([]string{}, c.baseArgs()...)
+	args = append(args,
+		"lsf",
+		"--max-depth", "1",
+		"--contimeout", "10s",
+		"--timeout", "15s",
+		"--retries", "1",
+		"--low-level-retries", "1",
+		"--",
+		remoteName+":",
+	)
+	cmd := exec.CommandContext(ctx, c.cfg.Path, args...)
+	cmd.Env = c.env()
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return &RemoteTestResult{
+				OK:        false,
+				LatencyMS: elapsed,
+				Error:     "連線測試逾時或已取消",
+			}, nil
+		}
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = err.Error()
+		}
+		// 僅保留精簡的前 3 行錯誤訊息，避免洗版
+		lines := strings.Split(detail, "\n")
+		if len(lines) > 3 {
+			detail = strings.Join(lines[:3], " | ")
+		}
+		return &RemoteTestResult{
+			OK:        false,
+			LatencyMS: elapsed,
+			Error:     detail,
+		}, nil
+	}
+	count := 0
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		if strings.TrimSpace(line) != "" {
+			count++
+		}
+	}
+	return &RemoteTestResult{
+		OK:        true,
+		LatencyMS: elapsed,
+		Entries:   count,
+	}, nil
 }
 
 // UploadResult 為單次上傳結果。

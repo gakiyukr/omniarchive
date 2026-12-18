@@ -48,6 +48,8 @@ type Server struct {
 	// 不再每個請求新建 Service，否則 Pause/Cancel 的 activeRuns 註冊表互相看不到。
 	taskSvcMu sync.Mutex
 	taskSvc   *tasks.Service
+	// rcloneMu 串行化 rclone.conf 的讀寫修改，防止併發請求互相覆蓋。
+	rcloneMu sync.Mutex
 	// telegraphAPIBase 覆蓋 telegra.ph API 前綴（測試用；空 = 官方端點）
 	telegraphAPIBase string
 }
@@ -163,6 +165,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/telegram/tdata", s.requireAuthCSRF(s.handleTelegramTDDataUpload))
 	mux.Handle("POST /api/tasks/{id}/upload", s.requireAuthCSRF(s.handleTaskUpload))
 	mux.Handle("GET /api/rclone/remotes", s.requireAuth(s.handleRcloneRemotes))
+	mux.Handle("GET /api/rclone/config", s.requireAuth(s.handleRcloneConfigGet))
+	mux.Handle("POST /api/rclone/config/remotes", s.requireAuthCSRF(s.handleRcloneRemoteCreate))
+	mux.Handle("PUT /api/rclone/config/remotes/{name}", s.requireAuthCSRF(s.handleRcloneRemoteUpdate))
+	mux.Handle("DELETE /api/rclone/config/remotes/{name}", s.requireAuthCSRF(s.handleRcloneRemoteDelete))
+	mux.Handle("POST /api/rclone/config/remotes/{name}/test", s.requireAuthCSRF(s.handleRcloneRemoteTest))
+	mux.Handle("GET /api/rclone/config/raw", s.requireAuth(s.handleRcloneConfigRawGet))
+	mux.Handle("PUT /api/rclone/config/raw", s.requireAuthCSRF(s.handleRcloneConfigRawPut))
 	mux.Handle("POST /api/telegram/resolve-link", s.requireAuthCSRF(s.handleTelegramResolveLink))
 	mux.Handle("POST /api/telegram/scan-comments", s.requireAuthCSRF(s.handleTelegramScanComments))
 	mux.Handle("POST /api/telegram/inspect-forward", s.requireAuthCSRF(s.handleInspectForward))

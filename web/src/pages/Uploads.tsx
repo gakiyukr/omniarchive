@@ -9,6 +9,7 @@ import { notify } from "../components/toast-provider";
 import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
 import { statusLabel } from "../lib/labels";
+import RcloneConfigEditor from "./RcloneConfigEditor";
 
 // GET /api/settings 的 upload 片段（後端以 settings 表為準回讀）。
 interface UploadSettingsView {
@@ -20,7 +21,7 @@ interface UploadSettingsView {
 }
 
 // 上傳目標設定（存 settings 表，熱生效；任務建立時自動套用）
-function UploadTargetSettings() {
+function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
   const [remotes, setRemotes] = useState<string[]>([]);
   const [remote, setRemote] = useState("");
   const [path, setPath] = useState("");
@@ -40,7 +41,7 @@ function UploadTargetSettings() {
         setFolder(s.upload?.default_folder ?? "");
       })
       .catch((e) => notify.error(e.message));
-  }, []);
+  }, [reloadKey]);
 
   const save = async () => {
     setBusy(true);
@@ -78,7 +79,7 @@ function UploadTargetSettings() {
       <Card.Header>
         <Card.Title className="text-sm font-medium">上傳目標（預設）</Card.Title>
         <Card.Description className="text-xs text-dim">
-          讀取 rclone 配置中的 Remote（只讀，永不修改您的配置）。補上傳時會在此目標下建立與本機下載資料夾同名的目錄，不另加任務號層級。
+          選擇下方已設定的 rclone Remote 作為新任務與補上傳的預設目標；上傳時會建立與本機下載資料夾同名的目錄，不另加任務號層級。
         </Card.Description>
       </Card.Header>
       <Card.Content className="p-4 text-sm">
@@ -116,6 +117,7 @@ export default function Uploads() {
   const [filter, setFilter] = useState("");
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
+  const [remotesVersion, setRemotesVersion] = useState(0);
   const pageSize = 50;
 
   const load = useCallback(async () => {
@@ -170,7 +172,8 @@ export default function Uploads() {
   return (
     <div className="space-y-4">
       <h1 className="text-lg font-semibold">上傳</h1>
-      <UploadTargetSettings />
+      <UploadTargetSettings reloadKey={remotesVersion} />
+      <RcloneConfigEditor onChanged={() => setRemotesVersion((v) => v + 1)} />
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
         <div className="flex flex-wrap items-center gap-2">

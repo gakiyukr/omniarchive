@@ -162,6 +162,43 @@ export interface UploadRow {
   attempts: number;
 }
 
+export interface RcloneFieldView {
+  key: string;
+  value: string;
+  sensitive: boolean;
+  obscure: boolean;
+  has_value: boolean;
+}
+
+export interface RcloneRemoteView {
+  name: string;
+  type: string;
+  fields: RcloneFieldView[];
+}
+
+export interface RcloneConfigSnapshot {
+  config_mode: string;
+  config_path: string;
+  exists: boolean;
+  editable: boolean;
+  encrypted: boolean;
+  notice?: string;
+  remotes: RcloneRemoteView[];
+}
+
+export interface RcloneTestResult {
+  ok: boolean;
+  latency_ms: number;
+  entries: number;
+  error?: string;
+}
+
+export interface RcloneRawConfig {
+  config_path: string;
+  exists: boolean;
+  content: string;
+}
+
 export interface LocalFileRow {
   id: number;
   /** "file" = 媒體檔；"dir" = 解壓產物目錄（負 ID 避免與 files 衝突） */
