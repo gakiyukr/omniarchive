@@ -1352,6 +1352,120 @@ func (s *Service) CreateUpload(ctx context.Context, sourceTaskID int64, targetRe
 	return s.Get(ctx, taskID)
 }
 
+// PurgeResult 記錄依狀態徹底刪除歷史任務後的統計與已刪任務 ID。
+type PurgeResult struct {
+	TaskIDs         []int64 `json:"-"`
+	DeletedTasks    int64   `json:"deleted_tasks"`
+	DeletedItems    int64   `json:"deleted_items"`
+	DeletedUploads  int64   `json:"deleted_uploads"`
+	DeletedArchives int64   `json:"deleted_archives"`
+	DeletedEvents   int64   `json:"deleted_events"`
+}
+
+// PurgeByStatus 從資料庫徹底刪除指定終態（僅允許 completed / failed / cancelled）的任務
+// 及其關聯的 task_items、uploads、archives 與 events 記錄，釋放資料庫空間；
+// 絕不觸碰進行中或待執行任務，也不會刪除使用者保留於磁碟的成品檔。
+func (s *Service) PurgeByStatus(ctx context.Context, statuses []Status) (PurgeResult, error) {
+	if len(statuses) == 0 {
+		return PurgeResult{}, errors.New("請至少指定一個要清除的任務狀態")
+	}
+	seen := make(map[Status]bool, len(statuses))
+	cleanStatuses := make([]any, 0, len(statuses))
+	placeholders := make([]string, 0, len(statuses))
+	for _, st := range statuses {
+		switch st {
+		case StatusCompleted, StatusFailed, StatusCancelled:
+		default:
+			return PurgeResult{}, fmt.Errorf("僅允許清除終態任務（completed / failed / cancelled），拒絕 %q", st)
+		}
+		if !seen[st] {
+			seen[st] = true
+			cleanStatuses = append(cleanStatuses, string(st))
+			placeholders = append(placeholders, "?")
+		}
+	}
+
+	var res PurgeResult
+	err := s.db.WithTx(func(tx *sql.Tx) error {
+		q := fmt.Sprintf("SELECT id FROM tasks WHERE status IN (%s)", strings.Join(placeholders, ","))
+		rows, err := tx.QueryContext(ctx, q, cleanStatuses...)
+		if err != nil {
+			return fmt.Errorf("查詢待清除任務失敗: %w", err)
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			res.TaskIDs = append(res.TaskIDs, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		if len(res.TaskIDs) == 0 {
+			return nil
+		}
+
+		// 分批刪除（每批最多 500 個 ID，避開 SQLite 參數上限）
+		const batchSize = 500
+		for start := 0; start < len(res.TaskIDs); start += batchSize {
+			end := start + batchSize
+			if end > len(res.TaskIDs) {
+				end = len(res.TaskIDs)
+			}
+			chunk := res.TaskIDs[start:end]
+			args := make([]any, len(chunk))
+			ph := make([]string, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+				ph[i] = "?"
+			}
+			inClause := strings.Join(ph, ",")
+
+			if r, err := tx.ExecContext(ctx, "DELETE FROM events WHERE task_id IN ("+inClause+")", args...); err != nil {
+				return fmt.Errorf("清除任務日誌失敗: %w", err)
+			} else if n, _ := r.RowsAffected(); n > 0 {
+				res.DeletedEvents += n
+			}
+			if r, err := tx.ExecContext(ctx, "DELETE FROM uploads WHERE task_id IN ("+inClause+")", args...); err != nil {
+				return fmt.Errorf("清除上傳記錄失敗: %w", err)
+			} else if n, _ := r.RowsAffected(); n > 0 {
+				res.DeletedUploads += n
+			}
+			if r, err := tx.ExecContext(ctx,
+				"DELETE FROM extractions WHERE task_item_id IN (SELECT id FROM task_items WHERE task_id IN ("+inClause+"))",
+				args...); err != nil {
+				return fmt.Errorf("清除解壓記錄失敗: %w", err)
+			} else if n, _ := r.RowsAffected(); n > 0 {
+				res.DeletedArchives += n
+			}
+			if r, err := tx.ExecContext(ctx, "DELETE FROM task_items WHERE task_id IN ("+inClause+")", args...); err != nil {
+				return fmt.Errorf("清除任務項目失敗: %w", err)
+			} else if n, _ := r.RowsAffected(); n > 0 {
+				res.DeletedItems += n
+			}
+			if r, err := tx.ExecContext(ctx, "DELETE FROM tasks WHERE id IN ("+inClause+")", args...); err != nil {
+				return fmt.Errorf("清除任務失敗: %w", err)
+			} else if n, _ := r.RowsAffected(); n > 0 {
+				res.DeletedTasks += n
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return PurgeResult{}, err
+	}
+	if res.DeletedTasks > 0 {
+		// 嘗試收縮 WAL 並觸發分頁整理，讓已釋放的資料庫空間儘快回收
+		_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	}
+	return res, nil
+}
+
 // UserRefText 任務來源 peer 的顯示字串（無來源回空）。
 func (t *Task) UserRefText() string { return t.PeerType + ":" + strconv.FormatInt(t.PeerID, 10) }
 

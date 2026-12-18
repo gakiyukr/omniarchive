@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -296,6 +297,45 @@ func (s *Server) handleTaskResume(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTaskCancel(w http.ResponseWriter, r *http.Request) {
 	s.taskAction(w, r, func(ctx context.Context, svc *tasks.Service, id int64) error {
 		return svc.Cancel(ctx, id)
+	})
+}
+
+// handleTasksPurge 從資料庫徹底清除指定終態（completed / failed / cancelled）的歷史任務及關聯記錄，
+// 並順帶清理其殘留的 .part 暫存目錄（不影響使用者保留的本機成品檔）。
+func (s *Server) handleTasksPurge(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Statuses []string `json:"statuses"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if len(req.Statuses) == 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "請指定要清除的任務狀態")
+		return
+	}
+	statuses := make([]tasks.Status, 0, len(req.Statuses))
+	for _, st := range req.Statuses {
+		statuses = append(statuses, tasks.Status(strings.TrimSpace(st)))
+	}
+	res, err := s.taskService().PurgeByStatus(r.Context(), statuses)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	// 同步清理已刪除任務的暫存 .part 目錄，釋放殘留磁碟暫存
+	if s.cfg != nil && strings.TrimSpace(s.cfg.Paths.Temp) != "" {
+		for _, tid := range res.TaskIDs {
+			_ = os.RemoveAll(filepath.Join(s.cfg.Paths.Temp, strconv.FormatInt(tid, 10)))
+		}
+	}
+	writeJSON(w, map[string]any{
+		"ok":               true,
+		"deleted_tasks":    res.DeletedTasks,
+		"deleted_items":    res.DeletedItems,
+		"deleted_uploads":  res.DeletedUploads,
+		"deleted_archives": res.DeletedArchives,
+		"deleted_events":   res.DeletedEvents,
 	})
 }
 

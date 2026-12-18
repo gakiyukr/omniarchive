@@ -252,6 +252,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/chats/sync", s.requireAuthCSRF(s.handleChatsSync))
 	mux.Handle("POST /api/tasks", s.requireAuthCSRF(s.handleTaskCreate))
 	mux.Handle("GET /api/tasks", s.requireAuth(s.handleTasksList))
+	mux.Handle("POST /api/tasks/purge", s.requireAuthCSRF(s.handleTasksPurge))
 	mux.Handle("GET /api/tasks/{id}", s.requireAuth(s.handleTaskGet))
 	mux.Handle("GET /api/tasks/{id}/items", s.requireAuth(s.handleTaskItems))
 	mux.Handle("POST /api/tasks/{id}/pause", s.requireAuthCSRF(s.handleTaskPause))

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
-import { Plus, RefreshCw } from "lucide-react";
+import { Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, fmtTime, humanBytes, Stats, Task } from "../api";
 import { StatusChip } from "../components/chip";
+import { ConfirmDialog } from "../components/confirm-dialog";
 import { Table } from "../components/table-lazy";
 import { notify } from "../components/toast-provider";
 import { phaseLabel, statusLabel, taskTypeLabel } from "../lib/labels";
@@ -31,6 +32,8 @@ export default function TasksPage() {
   const [detailId, setDetailId] = useState<number | null>(null);
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
+  const [purgeTarget, setPurgeTarget] = useState<"completed" | "failed" | null>(null);
+  const [purging, setPurging] = useState(false);
   const pageSize = 50;
   const reqIdRef = useRef(0);
 
@@ -57,13 +60,44 @@ export default function TasksPage() {
     return () => clearInterval(timer);
   }, [loadTasks]);
 
-  useEffect(() => {
-    const load = () =>
-      api.get<Stats>("/api/stats").then(setStats).catch(() => {});
-    load();
-    const timer = setInterval(load, 3000);
-    return () => clearInterval(timer);
+  const loadStats = useCallback(() => {
+    api.get<Stats>("/api/stats").then(setStats).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    loadStats();
+    const timer = setInterval(loadStats, 3000);
+    return () => clearInterval(timer);
+  }, [loadStats]);
+
+  const confirmPurge = async () => {
+    if (!purgeTarget) return;
+    setPurging(true);
+    try {
+      const res = await api.post<{
+        deleted_tasks: number;
+        deleted_items: number;
+        deleted_uploads: number;
+        deleted_events: number;
+      }>("/api/tasks/purge", { statuses: [purgeTarget] });
+      const label = purgeTarget === "completed" ? "已完成" : "失敗";
+      if (res.deleted_tasks === 0) {
+        notify.info(`目前沒有可清除的${label}任務`);
+      } else {
+        notify.success(
+          `已從資料庫徹底清除 ${res.deleted_tasks} 筆${label}任務（含 ${res.deleted_items} 筆項目、${res.deleted_uploads} 筆上傳與 ${res.deleted_events} 筆日誌）`,
+        );
+      }
+      setPurgeTarget(null);
+      setPage(1);
+      await loadTasks();
+      loadStats();
+    } catch (e: any) {
+      notify.error(e.message || "清除任務失敗");
+    } finally {
+      setPurging(false);
+    }
+  };
 
   const act = async (id: number, action: string) => {
     await api.post(`/api/tasks/${id}/${action}`);
@@ -92,7 +126,25 @@ export default function TasksPage() {
           <h1 className="text-xl font-semibold">任務</h1>
           <p className="mt-1 text-xs text-dim">掃描、下載與上傳任務的執行佇列</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={(stats?.tasks_completed ?? 0) === 0 || purging}
+            onPress={() => setPurgeTarget("completed")}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>清除已完成</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={(stats?.tasks_failed ?? 0) === 0 || purging}
+            onPress={() => setPurgeTarget("failed")}
+          >
+            <Trash2 className="h-3.5 w-3.5 text-red-500" />
+            <span>清除失敗</span>
+          </Button>
           <Button size="sm" variant="secondary" onPress={() => loadTasks()}>
             <RefreshCw className="h-3.5 w-3.5" />
             <span>重新整理</span>
@@ -284,6 +336,19 @@ export default function TasksPage() {
         onAction={act}
         onUpload={uploadArtifacts}
         onChanged={loadTasks}
+      />
+      <ConfirmDialog
+        open={purgeTarget !== null}
+        title={purgeTarget === "completed" ? "清除所有已完成任務" : "清除所有失敗任務"}
+        description={
+          purgeTarget === "completed"
+            ? `將從資料庫徹底刪除全部 ${stats?.tasks_completed ?? 0} 筆已完成任務及其項目、上傳、解壓與事件日誌記錄以釋放空間（不會刪除已保存的本機成品檔案）。`
+            : `將從資料庫徹底刪除全部 ${stats?.tasks_failed ?? 0} 筆失敗任務及其關聯記錄與殘留 .part 暫存檔（不會刪除已保存的本機成品檔案）。`
+        }
+        confirmLabel="確認徹底清除"
+        busy={purging}
+        onConfirm={confirmPurge}
+        onClose={() => setPurgeTarget(null)}
       />
     </div>
   );

@@ -756,3 +756,83 @@ func TestRetryCompletedWithoutRetryableItemRejected(t *testing.T) {
 		t.Fatal("一般 completed 任務不應可 Retry")
 	}
 }
+
+func TestPurgeByStatusDeletesAllRelatedRowsAndRejectsActive(t *testing.T) {
+	svc, db := newTestService(t)
+	ctx := context.Background()
+
+	tDone := seedTask(t, svc, []int64{1001})
+	tFail := seedTask(t, svc, []int64{1002})
+	tPend := seedTask(t, svc, []int64{1003})
+
+	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status = 'completed' WHERE id = ?", tDone.ID)
+	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status = 'failed' WHERE id = ?", tFail.ID)
+
+	now := time.Now().UnixMilli()
+	seedRelated := func(taskID int64) {
+		items, err := svc.Items(ctx, taskID, "")
+		if err != nil || len(items) == 0 {
+			t.Fatalf("查詢任務項目失敗: %v", err)
+		}
+		itemID := items[0].ID
+		if _, err := db.ExecContext(ctx, `INSERT INTO uploads
+			(task_id, task_item_id, remote_name, remote_path, status, bytes_total, attempts, created_at, updated_at)
+			VALUES (?, ?, 'r', 'r:dst', 'success', 100, 1, ?, ?)`, taskID, itemID, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO extractions
+			(task_item_id, archive_format, status, extracted_dir, file_count, total_size, created_at, updated_at)
+			VALUES (?, 'zip', 'success', '/tmp/ex', 1, 100, ?, ?)`, itemID, now, now); err != nil {
+			t.Fatal(err)
+		}
+		svc.recordEvent(ctx, taskID, StatusCompleted, "test")
+	}
+	seedRelated(tDone.ID)
+	seedRelated(tFail.ID)
+	seedRelated(tPend.ID)
+
+	// 禁止清除非終態任務
+	if _, err := svc.PurgeByStatus(ctx, []Status{StatusPending}); err == nil {
+		t.Fatal("應拒絕清除 pending 任務")
+	}
+
+	// 清除已完成任務
+	res, err := svc.PurgeByStatus(ctx, []Status{StatusCompleted})
+	if err != nil {
+		t.Fatalf("PurgeByStatus(completed) 失敗: %v", err)
+	}
+	if res.DeletedTasks != 1 || res.DeletedItems != 1 || res.DeletedUploads != 1 || res.DeletedArchives != 1 || res.DeletedEvents == 0 {
+		t.Fatalf("清除已完成統計不符: %+v", res)
+	}
+
+	countFor := func(table string, taskID int64) int {
+		col := "task_id"
+		if table == "tasks" {
+			col = "id"
+		}
+		var n int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE "+col+" = ?", taskID).Scan(&n); err != nil {
+			t.Fatalf("count %s 失敗: %v", table, err)
+		}
+		return n
+	}
+	if countFor("tasks", tDone.ID) != 0 || countFor("task_items", tDone.ID) != 0 ||
+		countFor("uploads", tDone.ID) != 0 || countFor("events", tDone.ID) != 0 {
+		t.Fatal("已完成任務或其關聯記錄未從資料庫徹底刪除")
+	}
+	if countFor("tasks", tFail.ID) != 1 || countFor("tasks", tPend.ID) != 1 {
+		t.Fatal("不應誤刪失敗或待處理任務")
+	}
+
+	// 清除失敗任務
+	res2, err := svc.PurgeByStatus(ctx, []Status{StatusFailed})
+	if err != nil {
+		t.Fatalf("PurgeByStatus(failed) 失敗: %v", err)
+	}
+	if res2.DeletedTasks != 1 {
+		t.Fatalf("應刪除 1 筆失敗任務，得 %+v", res2)
+	}
+	if countFor("tasks", tFail.ID) != 0 || countFor("tasks", tPend.ID) != 1 {
+		t.Fatal("失敗任務未清除或誤刪待處理任務")
+	}
+}
