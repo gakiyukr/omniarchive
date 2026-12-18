@@ -909,3 +909,39 @@ func TestValidProxyModeAndResolveTaskProxy(t *testing.T) {
 		t.Fatalf("指定不存在的 ProxyID 應不靜默退回其他代理，得 (%q, %q)", r, d)
 	}
 }
+
+func TestListGroupFilters(t *testing.T) {
+	svc, db := newTestService(t)
+	ctx := context.Background()
+
+	tPend := seedTask(t, svc, []int64{1001})
+	tDL := seedTask(t, svc, []int64{1002})
+	tComp := seedTask(t, svc, []int64{1003})
+	tCancel := seedTask(t, svc, []int64{1001, 1002})
+	tFail := seedTask(t, svc, []int64{1002, 1003})
+	tPause := seedTask(t, svc, []int64{1001, 1003})
+
+	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status='downloading' WHERE id=?", tDL.ID)
+	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status='completed' WHERE id=?", tComp.ID)
+	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status='cancelled' WHERE id=?", tCancel.ID)
+	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status='failed' WHERE id=?", tFail.ID)
+	_, _ = db.ExecContext(ctx, "UPDATE tasks SET status='paused' WHERE id=?", tPause.ID)
+	_ = tPend
+
+	active, err := svc.List(ctx, "active", "")
+	if err != nil || len(active) != 2 {
+		t.Fatalf("active 分組應含 pending+downloading 共 2 筆，得 %d (%v)", len(active), err)
+	}
+	done, err := svc.List(ctx, "done", "")
+	if err != nil || len(done) != 2 {
+		t.Fatalf("done 分組應含 completed+cancelled 共 2 筆，得 %d (%v)", len(done), err)
+	}
+	failed, err := svc.List(ctx, "failed", "")
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("failed 應為 1 筆，得 %d (%v)", len(failed), err)
+	}
+	paused, err := svc.List(ctx, "paused", "")
+	if err != nil || len(paused) != 1 {
+		t.Fatalf("paused 應為 1 筆，得 %d (%v)", len(paused), err)
+	}
+}

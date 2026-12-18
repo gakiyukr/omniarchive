@@ -7,21 +7,16 @@ import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import { Table } from "../components/table-lazy";
 import { notify } from "../components/toast-provider";
-import { phaseLabel, statusLabel, taskTypeLabel } from "../lib/labels";
+import { phaseLabel, taskTypeLabel } from "../lib/labels";
 import TaskCreateModal from "./TaskCreateModal";
 import TaskDetailModal from "./TaskDetailModal";
 
-const FILTERS = [
-  "",
-  "pending",
-  "scanning",
-  "downloading",
-  "extracting",
-  "uploading",
-  "completed",
-  "failed",
-  "paused",
-  "cancelled",
+const FILTERS: { value: string; label: string }[] = [
+  { value: "", label: "全部" },
+  { value: "active", label: "運行中" },
+  { value: "done", label: "已完成" },
+  { value: "failed", label: "失敗" },
+  { value: "paused", label: "暫停" },
 ];
 
 export default function TasksPage() {
@@ -176,17 +171,17 @@ export default function TasksPage() {
       <section className="space-y-3">
         <div className="flex flex-wrap items-center gap-1.5 text-sm">
           <span className="mr-1 text-xs text-dim">過濾：</span>
-          {FILTERS.map((s) => (
+          {FILTERS.map((f) => (
             <Button
-              key={s || "all"}
+              key={f.value || "all"}
               size="sm"
-              variant={statusFilter === s ? "primary" : "secondary"}
+              variant={statusFilter === f.value ? "primary" : "secondary"}
               onPress={() => {
-                setStatusFilter(s);
+                setStatusFilter(f.value);
                 setPage(1);
               }}
             >
-              {s ? statusLabel(s) : "全部"}
+              {f.label}
             </Button>
           ))}
         </div>

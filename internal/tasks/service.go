@@ -584,16 +584,40 @@ func (s *Service) Get(ctx context.Context, id int64) (*Task, error) {
 }
 
 // List 查詢任務列表；status/type 過濾（空 = 全部）。
+// status 除精準狀態值外，亦支援前端分組別名：
+//   - "active" / "running"：pending / scanning / downloading / extracting / uploading
+//   - "done"：completed / cancelled
 func (s *Service) List(ctx context.Context, status, taskType string) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT
+	var (
+		where []string
+		args  []any
+	)
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "":
+	case "active", "running":
+		where = append(where, "status IN ('pending','scanning','downloading','extracting','uploading')")
+	case "done":
+		where = append(where, "status IN ('completed','cancelled')")
+	default:
+		where = append(where, "status = ?")
+		args = append(args, strings.TrimSpace(status))
+	}
+	if tt := strings.TrimSpace(taskType); tt != "" {
+		where = append(where, "type = ?")
+		args = append(args, tt)
+	}
+	q := `SELECT
 		id, type, COALESCE(peer_type,''), COALESCE(peer_id,0), title, status, COALESCE(phase,''),
 		total_items, done_items, failed_items, total_bytes, done_bytes,
 		COALESCE(account_id,0),
 		COALESCE(error,''), attempts, created_at, COALESCE(started_at,0), COALESCE(completed_at,0)
-		FROM tasks
-		WHERE (? = '' OR status = ?) AND (? = '' OR type = ?)
-		ORDER BY id DESC`,
-		status, status, taskType, taskType)
+		FROM tasks`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY id DESC"
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("查詢任務列表失敗: %w", err)
 	}
