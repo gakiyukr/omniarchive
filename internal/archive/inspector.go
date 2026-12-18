@@ -184,8 +184,18 @@ func attributesIndicateSymlink(value string) bool {
 	return false
 }
 
+// hasWindowsDrivePrefix 偵測 Windows 磁碟機盤符前綴（例如 "C:\..."、"C:/..."、"C:"）。
+// Linux 上 filepath.IsLocal 不識別盤符語法，因此必須顯式跨平台拒絕。
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
 // CheckEntries 預檢全部條目路徑（Zip Slip 防護第一層，架構 §7.6）：
-// 正規化分隔符後要求每個 Path 為相對本地路徑（絕對路徑與 .. 逃逸即拒絕）。
+// 跨平台統一分隔符後，拒絕絕對路徑、Windows 盤符路徑與 .. 逃逸；
 // 並在解壓前拒絕符號連結條目（7zz 解壓後 PostCheck 已太晚）。
 // 7zz 本身會剝除 ../ 前綴，但「惡意壓縮包拒絕解壓」比「默默剝除」更符合歸檔場景。
 func CheckEntries(insp *Inspection) error {
@@ -193,7 +203,11 @@ func CheckEntries(insp *Inspection) error {
 		if e.Symlink {
 			return fmt.Errorf("archive: 壓縮包含符號連結條目 %q（拒絕解壓）", e.Path)
 		}
-		clean := filepath.Clean(e.Path)
+		norm := strings.ReplaceAll(e.Path, "\\", "/")
+		if norm == "" || strings.HasPrefix(norm, "/") || hasWindowsDrivePrefix(norm) {
+			return fmt.Errorf("archive: 壓縮包含不安全路徑 %q（Zip Slip 防護）", e.Path)
+		}
+		clean := filepath.Clean(filepath.FromSlash(norm))
 		// filepath.IsLocal 拒絕絕對路徑、盤符路徑與 .. 逃逸（Go 1.20+）
 		if !filepath.IsLocal(clean) {
 			return fmt.Errorf("archive: 壓縮包含不安全路徑 %q（Zip Slip 防護）", e.Path)

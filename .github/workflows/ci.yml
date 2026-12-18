@@ -22,10 +22,10 @@ jobs:
 
     steps:
       - name: 檢出原始碼
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 設定 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -39,7 +39,7 @@ jobs:
           test -f dist/index.html
 
       - name: 設定 Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true

@@ -127,7 +127,7 @@ func TestCheckEntriesZipSlip(t *testing.T) {
 		t.Errorf("安全路徑不應報錯: %v", err)
 	}
 
-	for _, bad := range []string{"../evil.txt", "/abs/path.txt", "a/../../escape.txt", "C:\\abs.txt"} {
+	for _, bad := range []string{"../evil.txt", "..\\evil.txt", "/abs/path.txt", "a/../../escape.txt", "C:\\abs.txt", "C:/abs.txt"} {
 		insp := &Inspection{Entries: []Entry{{Path: bad}}}
 		if err := CheckEntries(insp); err == nil {
 			t.Errorf("不安全路徑 %q 應被拒絕", bad)
