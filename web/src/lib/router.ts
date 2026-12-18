@@ -11,6 +11,7 @@ export type Page =
   | "automation"
   | "localfiles"
   | "settings"
+  | "system"
   | "logs";
 
 export const PAGE_PATHS: Record<Page, string> = {
@@ -23,19 +24,21 @@ export const PAGE_PATHS: Record<Page, string> = {
   automation: "/automation",
   localfiles: "/local-files",
   settings: "/settings",
+  system: "/system",
   logs: "/logs",
 };
 
 export const PAGE_TITLES: Record<Page, string> = {
-  dashboard: "總覽",
+  dashboard: "運行總覽",
   telegram: "Telegram",
   monitors: "頻道監聽",
   tasks: "任務",
   archives: "壓縮包與密碼",
-  uploads: "上傳",
+  uploads: "上傳與儲存",
   automation: "自動化與插件",
   localfiles: "本地檔案",
   settings: "設定",
+  system: "系統",
   logs: "日誌",
 };
 
@@ -59,6 +62,7 @@ const SEGMENT_TO_PAGE: Record<string, Page> = {
   "local-files": "localfiles",
   localfiles: "localfiles",
   settings: "settings",
+  system: "system",
   logs: "logs",
 };
 

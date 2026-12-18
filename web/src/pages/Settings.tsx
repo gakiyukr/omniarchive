@@ -1,15 +1,16 @@
-import { useEffect, useState } from "react";
-import { DownloadCloud, RefreshCw } from "lucide-react";
-import { api, UpdateCheckResult } from "../api";
+import { useCallback, useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { api } from "../api";
 import { StatusChip } from "../components/chip";
 import { notify } from "../components/toast-provider";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
-import { Label } from "../components/ui/label";
 import { CustomSelect } from "../components/ui/select";
 import { Textarea } from "../components/ui/textarea";
+import { navigatePath, parseRoute, subscribeRoute } from "../lib/router";
+import { cn } from "../lib/utils";
 
 interface SettingsView {
   upload: { config_mode: string; transfers: number; bwlimit: string };
@@ -38,388 +39,632 @@ interface SettingsView {
   };
 }
 
-// Settings 頁：以 settings 表熱更新，YAML 僅啟動引導（架構 §2 決策 2）。
+type SectionKey =
+  | "core"
+  | "archive"
+  | "rclone"
+  | "extract"
+  | "aria2"
+  | "ytdlp"
+  | "telegram";
+
+const SECTIONS: { key: SectionKey; label: string }[] = [
+  { key: "core", label: "核心" },
+  { key: "archive", label: "歸檔與元資料" },
+  { key: "rclone", label: "上傳（rclone）" },
+  { key: "extract", label: "解壓（7zz）" },
+  { key: "aria2", label: "Aria2" },
+  { key: "ytdlp", label: "yt-dlp" },
+  { key: "telegram", label: "Telegram 憑證" },
+];
+
+function sectionFromURL(): SectionKey {
+  const seg = parseRoute(window.location.pathname).subPath.split("/")[0]?.toLowerCase() as
+    | SectionKey
+    | undefined;
+  return seg && SECTIONS.some((s) => s.key === seg) ? seg : "core";
+}
+
+function SettingField({
+  label,
+  hint,
+  spanFull = false,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  spanFull?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={cn("min-w-0 space-y-1.5", spanFull && "md:col-span-2")}>
+      <label className="block text-xs font-medium text-main">{label}</label>
+      {children}
+      {hint && <p className="text-[11px] leading-relaxed text-dim">{hint}</p>}
+    </div>
+  );
+}
+
+// 仿 SaveAny-Bot 雙欄設定頁：左側分組導覽 + 右側卡片雙欄表單 + 統一受控草稿與「保存」按鈕。
 export default function SettingsPage() {
+  const [section, setSection] = useState<SectionKey>(sectionFromURL);
   const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const [aria2Secret, setAria2Secret] = useState("");
-  const [proxiesDraft, setProxiesDraft] = useState("");
 
-  // 系統一鍵線上自我更新狀態
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  // 全數改為受控草稿 State，杜絕失焦保存失敗或後端正規化後輸入框不同步
+  const [draft, setDraft] = useState({
+    download_workers: "3",
+    min_free_space_mb: "1024",
+    events_retention_days: "30",
+    relay_channel_id: "",
+    relay_min_size_mb: "50",
+    relay_keep_messages: false,
 
-  const loadSettings = () =>
-    api
-      .get<SettingsView>("/api/settings")
-      .then((s) => {
-        setSettings(s);
-        setProxiesDraft(s.external?.ytdlp_proxies ?? "");
-      })
-      .catch((e) => setError(e.message));
+    save_metadata: false,
+    filename_template: "",
+    conflict_policy: "rename",
+
+    config_mode: "user_config",
+    transfers: "4",
+    bwlimit: "",
+
+    sevenzip_path: "7zz",
+    max_extract_size: "10737418240",
+    max_file_count: "10000",
+
+    aria2_rpc_url: "",
+    aria2_secret: "",
+
+    ytdlp_path: "yt-dlp",
+    ytdlp_proxies: "",
+  });
+
+  useEffect(() => {
+    return subscribeRoute(() => setSection(sectionFromURL()));
+  }, []);
+
+  const hydrate = (s: SettingsView) => {
+    setSettings(s);
+    setDraft({
+      download_workers: String(s.limits.download_workers),
+      min_free_space_mb: String(s.limits.min_free_space_mb),
+      events_retention_days: String(s.limits.events_retention_days),
+      relay_channel_id: s.relay?.channel_id ?? "",
+      relay_min_size_mb: String(s.relay?.min_size_mb ?? 50),
+      relay_keep_messages: Boolean(s.relay?.keep_messages),
+
+      save_metadata: Boolean(s.archive?.save_metadata),
+      filename_template: s.archive?.filename_template ?? "",
+      conflict_policy: s.archive?.conflict_policy || "rename",
+
+      config_mode: s.upload.config_mode || "user_config",
+      transfers: String(s.upload.transfers),
+      bwlimit: s.upload.bwlimit ?? "",
+
+      sevenzip_path: s.extract.sevenzip_path ?? "",
+      max_extract_size: String(s.extract.max_extract_size),
+      max_file_count: String(s.extract.max_file_count),
+
+      aria2_rpc_url: s.external?.aria2_rpc_url ?? "",
+      aria2_secret: "",
+
+      ytdlp_path: s.external?.ytdlp_path ?? "yt-dlp",
+      ytdlp_proxies: s.external?.ytdlp_proxies ?? "",
+    });
+  };
+
+  const loadSettings = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const s = await api.get<SettingsView>("/api/settings");
+      hydrate(s);
+    } catch (e: any) {
+      setError(e.message || "讀取設定失敗");
+      notify.error(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     loadSettings();
-  }, []);
+  }, [loadSettings]);
 
-  const save = async (key: string, value: unknown) => {
-    try {
-      await api.put("/api/settings", { [key]: value });
-      await loadSettings();
-      notify.success(`已保存 ${key}`);
-    } catch (e: any) {
-      notify.error(e.message);
-    }
+  const switchSection = (next: SectionKey) => {
+    setSection(next);
+    navigatePath(`/settings/${next}`);
   };
 
-  const checkUpdate = async () => {
-    setCheckingUpdate(true);
-    try {
-      const res = await api.get<UpdateCheckResult>("/api/system/update");
-      setUpdateInfo(res);
-      if (res.update_available) {
-        notify.info(`發現新版本 ${res.latest_version}`);
-      } else {
-        notify.success(`目前已是最新版本（${res.current_version}）`);
+  const parseIntStrict = (raw: string, label: string): number | null => {
+    const trimmed = raw.trim();
+    if (trimmed === "" || !/^-?\d+$/.test(trimmed)) {
+      notify.error(`「${label}」必須為有效整數`);
+      return null;
+    }
+    return Number(trimmed);
+  };
+
+  const saveCurrentSection = async () => {
+    const payload: Record<string, unknown> = {};
+    switch (section) {
+      case "core": {
+        const workers = parseIntStrict(draft.download_workers, "任務併發數");
+        const minSpace = parseIntStrict(draft.min_free_space_mb, "最低磁碟空間");
+        const retention = parseIntStrict(draft.events_retention_days, "事件保留天數");
+        const relayMin = parseIntStrict(draft.relay_min_size_mb, "Relay 最小檔案大小");
+        if (workers === null || minSpace === null || retention === null || relayMin === null) {
+          return;
+        }
+        payload["limits.download_workers"] = workers;
+        payload["limits.min_free_space_mb"] = minSpace;
+        payload["limits.events_retention_days"] = retention;
+        payload["relay.channel_id"] = draft.relay_channel_id.trim();
+        payload["relay.min_size_mb"] = relayMin;
+        payload["relay.keep_messages"] = String(draft.relay_keep_messages);
+        break;
       }
-    } catch (e: any) {
-      notify.error(e.message);
-    } finally {
-      setCheckingUpdate(false);
+      case "archive": {
+        payload["archive.save_metadata"] = String(draft.save_metadata);
+        payload["archive.filename_template"] = draft.filename_template.trim();
+        payload["archive.conflict_policy"] = draft.conflict_policy;
+        break;
+      }
+      case "rclone": {
+        const transfers = parseIntStrict(draft.transfers, "並傳檔案數");
+        if (transfers === null) return;
+        payload["upload.config_mode"] = draft.config_mode;
+        payload["upload.transfers"] = transfers;
+        payload["upload.bwlimit"] = draft.bwlimit.trim();
+        break;
+      }
+      case "extract": {
+        const maxBytes = parseIntStrict(draft.max_extract_size, "解壓總大小上限");
+        const maxFiles = parseIntStrict(draft.max_file_count, "檔案數上限");
+        if (maxBytes === null || maxFiles === null) return;
+        payload["extract.sevenzip_path"] = draft.sevenzip_path.trim();
+        payload["extract.max_extract_size"] = maxBytes;
+        payload["extract.max_file_count"] = maxFiles;
+        break;
+      }
+      case "aria2": {
+        payload["aria2.rpc_url"] = draft.aria2_rpc_url.trim();
+        if (draft.aria2_secret.trim() !== "") {
+          payload["aria2.secret"] = draft.aria2_secret.trim();
+        }
+        break;
+      }
+      case "ytdlp": {
+        payload["ytdlp.path"] = draft.ytdlp_path.trim();
+        payload["ytdlp.proxies"] = draft.ytdlp_proxies;
+        break;
+      }
+      default:
+        return;
     }
-  };
 
-  const applyUpdate = async () => {
-    setApplyingUpdate(true);
+    setSaving(true);
     try {
-      const res = await api.post<{ ok?: boolean; version?: string; message?: string }>(
-        "/api/system/update",
-      );
-      notify.success(
-        res.message || `已套用更新至 ${res.version || updateInfo?.latest_version}，服務正在重啟…`,
-      );
+      const fresh = await api.put<SettingsView>("/api/settings", payload);
+      hydrate(fresh);
+      notify.success("設定已保存");
     } catch (e: any) {
       notify.error(e.message);
     } finally {
-      setApplyingUpdate(false);
+      setSaving(false);
     }
   };
 
-  if (!settings) return <p className="text-sm text-dim">{error || "載入中…"}</p>;
+  const clearAria2Secret = async () => {
+    setSaving(true);
+    try {
+      const fresh = await api.put<SettingsView>("/api/settings", { "aria2.secret": "" });
+      hydrate(fresh);
+      notify.success("已清除 Aria2 RPC Secret");
+    } catch (e: any) {
+      notify.error(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
 
-  const numInput = (
-    label: string,
-    value: number,
-    key: string,
-    hint?: string,
-  ) => (
-    <div className="flex items-center justify-between gap-4 py-1.5 text-sm">
-      <Label htmlFor={key} className="text-sm font-normal text-main">
-        {label}
-        {hint && <span className="ml-2 text-xs text-dim">{hint}</span>}
-      </Label>
-      <Input
-        id={key}
-        type="number"
-        className="w-36"
-        defaultValue={value}
-        onBlur={(e) => {
-          const v = Number(e.target.value);
-          if (v !== value) save(key, v);
-        }}
-      />
-    </div>
-  );
-
-  const textInput = (
-    label: string,
-    value: string,
-    key: string,
-    placeholder?: string,
-  ) => (
-    <div className="flex items-center justify-between gap-4 py-1.5 text-sm">
-      <Label htmlFor={key} className="text-sm font-normal text-main">
-        {label}
-      </Label>
-      <Input
-        id={key}
-        className="w-60"
-        placeholder={placeholder}
-        defaultValue={value}
-        onBlur={(e) => {
-          if (e.target.value !== value) save(key, e.target.value);
-        }}
-      />
-    </div>
-  );
+  const currentSectionMeta = SECTIONS.find((s) => s.key === section)!;
 
   return (
-    <div className="max-w-2xl space-y-6">
-      <div>
-        <h1 className="text-lg font-semibold">系統設定</h1>
-        <p className="mt-1 text-xs text-dim">
-          設定保存於 SQLite settings 表，重啟後仍保留。rclone、歸檔命名與外部工具參數即時生效；解壓與任務限制屬啟動引導項，修改後需重啟服務。
-        </p>
+    <div className="space-y-6">
+      {/* 頁面大標題 + 右上角重新載入 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-semibold tracking-tight text-main">設定</h1>
+        <Button size="sm" variant="secondary" isDisabled={loading} onPress={loadSettings}>
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          <span>重新載入</span>
+        </Button>
       </div>
 
-      {/* 系統一鍵線上自我更新 */}
-      <Card className="border border-line bg-panel">
-        <Card.Header className="flex flex-row items-center justify-between gap-4">
-          <div className="min-w-0 flex-1">
-            <Card.Title className="text-sm font-medium">
-              系統線上更新（GitHub Releases）
-            </Card.Title>
-            <Card.Description className="text-xs text-dim">
-              自動比對裸二進位版本並強制驗證 GitHub 原生 SHA-256 Digest，校驗通過後原子替換並由 systemd 重啟。
-            </Card.Description>
-          </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            isDisabled={checkingUpdate}
-            onPress={checkUpdate}
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
-            />
-            <span>{checkingUpdate ? "檢查中…" : "檢查更新"}</span>
-          </Button>
-        </Card.Header>
-        {updateInfo && (
-          <Card.Content className="space-y-3 border-t border-line pt-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="space-y-0.5">
-                <p className="text-sm text-main">
-                  目前版本：<code className="font-mono">{updateInfo.current_version}</code>
-                  {" · "}最新版本：<code className="font-mono">{updateInfo.latest_version}</code>
-                </p>
-                <p className="text-dim">
-                  目標產物：{updateInfo.asset_name}
-                  {updateInfo.sha256 ? ` · SHA-256: ${updateInfo.sha256.slice(0, 16)}…` : ""}
-                </p>
-              </div>
-              {updateInfo.update_available && updateInfo.can_apply ? (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  isDisabled={applyingUpdate}
-                  onPress={applyUpdate}
-                >
-                  <DownloadCloud className="h-3.5 w-3.5" />
-                  <span>{applyingUpdate ? "更新中…" : "一鍵更新並重啟"}</span>
-                </Button>
-              ) : (
-                <StatusChip
-                  status={updateInfo.update_available ? "paused" : "completed"}
-                  label={
-                    updateInfo.update_available
-                      ? updateInfo.reason || "無法線上套用"
-                      : "已是最新"
-                  }
-                />
-              )}
-            </div>
-            {updateInfo.release_notes && (
-              <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-panel2/50 p-2.5 text-xs text-soft">
-                {updateInfo.release_notes}
-              </pre>
-            )}
+      {error && !settings ? (
+        <Card>
+          <Card.Content className="py-8 text-center text-sm text-red-500">
+            {error}
           </Card.Content>
-        )}
-      </Card>
+        </Card>
+      ) : !settings ? (
+        <p className="text-sm text-dim">載入設定中…</p>
+      ) : (
+        <div className="flex flex-col gap-6 md:flex-row md:items-start">
+          {/* 左側固定子分頁清單（仿 SaveAny-Bot 設定頁） */}
+          <aside className="flex shrink-0 gap-1 overflow-x-auto pb-1 md:w-44 md:flex-col md:overflow-visible md:pb-0">
+            {SECTIONS.map((item) => {
+              const active = section === item.key;
+              return (
+                <a
+                  key={item.key}
+                  href={`/settings/${item.key}`}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                      return;
+                    }
+                    e.preventDefault();
+                    switchSection(item.key);
+                  }}
+                  className={cn(
+                    "whitespace-nowrap rounded-lg px-3 py-2 text-sm transition-colors",
+                    active
+                      ? "border border-line bg-panel font-medium text-main shadow-2xs"
+                      : "text-soft hover:bg-panel2/70 hover:text-main",
+                  )}
+                >
+                  {item.label}
+                </a>
+              );
+            })}
+          </aside>
 
-      {/* 歸檔、檔名模板與衝突策略 */}
-      <Card className="border border-line bg-panel">
-        <Card.Header>
-          <Card.Title className="text-sm font-medium">
-            歸檔、命名模板與衝突策略
-          </Card.Title>
-          <Card.Description className="text-xs text-dim">
-            模板變數支援 <code className="text-soft">{"{date}"}</code>、
-            <code className="text-soft">{"{time}"}</code>、
-            <code className="text-soft">{"{msg_id}"}</code>、
-            <code className="text-soft">{"{name}"}</code>、
-            <code className="text-soft">{"{ext}"}</code>、
-            <code className="text-soft">{"{caption}"}</code>（留空沿用原始檔名）。
-          </Card.Description>
-        </Card.Header>
-        <Card.Content className="space-y-2">
-          <div className="flex items-center justify-between gap-4 py-1 text-sm">
-            <Label htmlFor="archive.save_metadata" className="text-sm font-normal text-main">
-              預設寫入元資料 Sidecar（.meta.json，含 #標籤 與原帖連結）
-            </Label>
-            <Checkbox
-              id="archive.save_metadata"
-              checked={Boolean(settings.archive?.save_metadata)}
-              onCheckedChange={(checked) =>
-                save("archive.save_metadata", String(checked))
-              }
-            />
-          </div>
-          {textInput(
-            "全域檔名模板",
-            settings.archive?.filename_template ?? "",
-            "archive.filename_template",
-            "例如：{date}_{msg_id}_{name}{ext}",
-          )}
-          <div className="flex items-center justify-between gap-4 py-1.5 text-sm">
-            <Label htmlFor="archive.conflict_policy" className="text-sm font-normal text-main">
-              同名檔案衝突策略
-            </Label>
-            <CustomSelect
-              id="archive.conflict_policy"
-              className="w-60"
-              value={settings.archive?.conflict_policy || "rename"}
-              onValueChange={(v) => save("archive.conflict_policy", v)}
-              options={[
-                { value: "rename", label: "自動重命名（_1 / _2 保留雙方）" },
-                { value: "overwrite", label: "覆蓋既有檔案（overwrite）" },
-                { value: "skip", label: "跳過已存在檔案（skip）" },
-              ]}
-            />
-          </div>
-        </Card.Content>
-      </Card>
+          {/* 右側單一大卡片內容區 */}
+          <Card className="min-w-0 flex-1">
+            <Card.Header className="border-b border-line/70 pb-4">
+              <Card.Title className="text-base font-semibold">
+                {currentSectionMeta.label}
+              </Card.Title>
+            </Card.Header>
 
-      {/* 外部下載工具（yt-dlp / Aria2） */}
-      <Card className="border border-line bg-panel">
-        <Card.Header>
-          <Card.Title className="text-sm font-medium">
-            外部下載工具（yt-dlp / Aria2）
-          </Card.Title>
-          <Card.Description className="text-xs text-dim">
-            yt-dlp 支援多代理自動輪換重試（每行一個代理 URL）；Aria2 透過 JSON-RPC 執行磁力與直鏈下載。
-          </Card.Description>
-        </Card.Header>
-        <Card.Content className="space-y-2">
-          {textInput(
-            "yt-dlp 執行檔路徑",
-            settings.external?.ytdlp_path ?? "yt-dlp",
-            "ytdlp.path",
-            "yt-dlp",
-          )}
-          <div className="space-y-1 py-1 text-sm">
-            <Label htmlFor="ytdlp.proxies" className="text-sm font-normal text-main">
-              yt-dlp 代理輪換清單（每行一個，如 http://127.0.0.1:7890 或 socks5://...）
-            </Label>
-            <Textarea
-              id="ytdlp.proxies"
-              rows={3}
-              className="font-mono text-xs"
-              value={proxiesDraft}
-              onChange={(e) => setProxiesDraft(e.target.value)}
-              onBlur={() => {
-                if (proxiesDraft !== (settings.external?.ytdlp_proxies ?? "")) {
-                  save("ytdlp.proxies", proxiesDraft);
-                }
-              }}
-              placeholder="留空代表直連；填多行時失敗自動依序切換代理"
-            />
-          </div>
-          {textInput(
-            "Aria2 JSON-RPC URL",
-            settings.external?.aria2_rpc_url ?? "",
-            "aria2.rpc_url",
-            "http://127.0.0.1:6800/jsonrpc",
-          )}
-          <div className="flex items-center justify-between gap-4 py-1.5 text-sm">
-            <Label htmlFor="aria2.secret" className="text-sm font-normal text-main">
-              Aria2 RPC Secret
-              {settings.external?.aria2_has_secret && (
-                <span className="ml-2 text-xs text-emerald-400">已設定</span>
+            <Card.Content className="pt-5">
+              {section === "core" && (
+                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                  <SettingField
+                    label="任務併發數"
+                    hint="同時處理的任務數；修改後需於「系統」頁重啟進程生效。"
+                  >
+                    <Input
+                      type="number"
+                      value={draft.download_workers}
+                      onChange={(e) =>
+                        setDraft({ ...draft, download_workers: e.target.value })
+                      }
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="最低磁碟可用空間（MB）"
+                    hint="低於此閾值時任務自動暫停（非失敗），騰出空間後可無損恢復。"
+                  >
+                    <Input
+                      type="number"
+                      value={draft.min_free_space_mb}
+                      onChange={(e) =>
+                        setDraft({ ...draft, min_free_space_mb: e.target.value })
+                      }
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="事件日誌保留天數"
+                    hint="超過天數的系統事件記錄將定期清理，維持 SQLite 輕量。"
+                  >
+                    <Input
+                      type="number"
+                      value={draft.events_retention_days}
+                      onChange={(e) =>
+                        setDraft({ ...draft, events_retention_days: e.target.value })
+                      }
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="Relay 最小檔案大小（MB）"
+                    hint="小於此門檻的檔案不使用輔助 Helper Bots 分塊加速，預設 50 MB。"
+                  >
+                    <Input
+                      type="number"
+                      value={draft.relay_min_size_mb}
+                      onChange={(e) =>
+                        setDraft({ ...draft, relay_min_size_mb: e.target.value })
+                      }
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="中轉頻道 ID（Relay Channel）"
+                    hint="私有中轉頻道 ID（如 -1001234567890）；需將 Helper Bots 加入為管理員。"
+                    spanFull
+                  >
+                    <Input
+                      value={draft.relay_channel_id}
+                      onChange={(e) =>
+                        setDraft({ ...draft, relay_channel_id: e.target.value })
+                      }
+                      placeholder="-1001234567890"
+                    />
+                  </SettingField>
+
+                  <div className="md:col-span-2">
+                    <label className="flex cursor-pointer items-center gap-2 text-sm text-soft">
+                      <Checkbox
+                        checked={draft.relay_keep_messages}
+                        onCheckedChange={(c) =>
+                          setDraft({ ...draft, relay_keep_messages: c })
+                        }
+                      />
+                      <span>下載完成後保留中轉頻道內的轉發訊息（預設自動清理）</span>
+                    </label>
+                  </div>
+                </div>
               )}
-            </Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="aria2.secret"
-                type="password"
-                className="w-44"
-                value={aria2Secret}
-                onChange={(e) => setAria2Secret(e.target.value)}
-                placeholder={
-                  settings.external?.aria2_has_secret ? "••••••••" : "選填"
-                }
-              />
-              <Button
-                size="sm"
-                variant="secondary"
-                onPress={async () => {
-                  await save("aria2.secret", aria2Secret);
-                  setAria2Secret("");
-                }}
-              >
-                保存
-              </Button>
-            </div>
-          </div>
-        </Card.Content>
-      </Card>
 
-      <Card className="border border-line bg-panel">
-        <Card.Header>
-          <Card.Title className="text-sm font-medium">上傳（rclone）</Card.Title>
-          <Card.Description className="text-xs text-dim">
-            user_config 模式只讀用戶 rclone 配置，本程序永不修改。
-          </Card.Description>
-        </Card.Header>
-        <Card.Content className="space-y-1">
-          {textInput("配置模式", settings.upload.config_mode, "upload.config_mode")}
-          {numInput("並傳檔案數", settings.upload.transfers, "upload.transfers")}
-          {textInput("限速（bytes/s，如 10M）", settings.upload.bwlimit, "upload.bwlimit")}
-        </Card.Content>
-      </Card>
+              {section === "archive" && (
+                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                  <SettingField
+                    label="同名檔案衝突策略"
+                    hint="控制本機落地與 Rclone 上傳遇到同名檔案時的處理行為（即時生效）。"
+                  >
+                    <CustomSelect
+                      value={draft.conflict_policy}
+                      onValueChange={(v) => setDraft({ ...draft, conflict_policy: v })}
+                      options={[
+                        { value: "rename", label: "自動重命名（_1 / _2 保留雙方）" },
+                        { value: "overwrite", label: "覆蓋既有檔案（overwrite）" },
+                        { value: "skip", label: "跳過已存在檔案（skip）" },
+                      ]}
+                    />
+                  </SettingField>
 
-      <Card className="border border-line bg-panel">
-        <Card.Header>
-          <Card.Title className="text-sm font-medium">解壓（7zz）</Card.Title>
-        </Card.Header>
-        <Card.Content className="space-y-1">
-          {textInput("7zz 路徑", settings.extract.sevenzip_path, "extract.sevenzip_path")}
-          {numInput(
-            "解壓總大小上限（bytes）",
-            settings.extract.max_extract_size,
-            "extract.max_extract_size",
-          )}
-          {numInput("檔案數上限", settings.extract.max_file_count, "extract.max_file_count")}
-        </Card.Content>
-      </Card>
+                  <SettingField
+                    label="全域檔名模板"
+                    hint="支援 {date}、{time}、{msg_id}、{name}、{ext}、{caption}；留空沿用原檔名。"
+                  >
+                    <Input
+                      value={draft.filename_template}
+                      onChange={(e) =>
+                        setDraft({ ...draft, filename_template: e.target.value })
+                      }
+                      placeholder="{date}_{msg_id}_{name}{ext}"
+                    />
+                  </SettingField>
 
-      <Card className="border border-line bg-panel">
-        <Card.Header>
-          <Card.Title className="text-sm font-medium">任務與限制</Card.Title>
-        </Card.Header>
-        <Card.Content className="space-y-1">
-          {numInput("任務併發上限", settings.limits.download_workers, "limits.download_workers")}
-          {numInput(
-            "最低磁碟空間（MB）",
-            settings.limits.min_free_space_mb,
-            "limits.min_free_space_mb",
-          )}
-          {numInput(
-            "事件保留（天）",
-            settings.limits.events_retention_days,
-            "limits.events_retention_days",
-          )}
-        </Card.Content>
-      </Card>
+                  <div className="md:col-span-2">
+                    <label className="flex cursor-pointer items-center gap-2 text-sm text-soft">
+                      <Checkbox
+                        checked={draft.save_metadata}
+                        onCheckedChange={(c) => setDraft({ ...draft, save_metadata: c })}
+                      />
+                      <span>預設輸出元資料 Sidecar（.meta.json，含來源訊息、原帖連結與 #標籤）並同步上傳</span>
+                    </label>
+                  </div>
+                </div>
+              )}
 
-      <Card className="border border-line bg-panel">
-        <Card.Header className="flex flex-row items-center justify-between">
-          <div>
-            <Card.Title className="text-sm font-medium">
-              Telegram 憑證（脫敏）
-            </Card.Title>
-            <Card.Description className="text-xs text-dim">
-              可於「Telegram」頁填寫 API ID / API Hash（加密存入 settings 表），或以環境變數注入。
-            </Card.Description>
-          </div>
-          <StatusChip
-            status={settings.telegram.credentials_set ? "enabled" : "disabled"}
-            label={settings.telegram.credentials_set ? "已設定" : "未設定"}
-          />
-        </Card.Header>
-      </Card>
+              {section === "rclone" && (
+                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                  <SettingField
+                    label="rclone 配置模式"
+                    hint="user_config 使用宿主 rclone.conf；isolated 使用程序獨立設定檔。"
+                  >
+                    <CustomSelect
+                      value={draft.config_mode}
+                      onValueChange={(v) => setDraft({ ...draft, config_mode: v })}
+                      options={[
+                        { value: "user_config", label: "user_config（系統使用者配置）" },
+                        { value: "isolated", label: "isolated（獨立隔離配置）" },
+                      ]}
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="並傳檔案數（transfers）"
+                    hint="單次 rclone 並發傳輸上限（1–16），修改後即時對後續上傳生效。"
+                  >
+                    <Input
+                      type="number"
+                      value={draft.transfers}
+                      onChange={(e) => setDraft({ ...draft, transfers: e.target.value })}
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="上傳限速（bwlimit）"
+                    hint="留空代表不限速；支援 rclone 速率語法（例如 10M、500K）。"
+                    spanFull
+                  >
+                    <Input
+                      value={draft.bwlimit}
+                      onChange={(e) => setDraft({ ...draft, bwlimit: e.target.value })}
+                      placeholder="例如 10M（留空不限速）"
+                    />
+                  </SettingField>
+                </div>
+              )}
+
+              {section === "extract" && (
+                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                  <SettingField
+                    label="7zz 執行檔路徑"
+                    hint="解壓 ZIP / 7Z / RAR5 所使用的 7-Zip 二進位路徑。"
+                    spanFull
+                  >
+                    <Input
+                      value={draft.sevenzip_path}
+                      onChange={(e) =>
+                        setDraft({ ...draft, sevenzip_path: e.target.value })
+                      }
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="解壓總大小上限（bytes）"
+                    hint="防止 Zip Bomb 撐爆磁碟的安全硬上限。"
+                  >
+                    <Input
+                      type="number"
+                      value={draft.max_extract_size}
+                      onChange={(e) =>
+                        setDraft({ ...draft, max_extract_size: e.target.value })
+                      }
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="單包檔案數上限"
+                    hint="超過此數量的壓縮包將被安全拒絕解壓。"
+                  >
+                    <Input
+                      type="number"
+                      value={draft.max_file_count}
+                      onChange={(e) =>
+                        setDraft({ ...draft, max_file_count: e.target.value })
+                      }
+                    />
+                  </SettingField>
+                </div>
+              )}
+
+              {section === "aria2" && (
+                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                  <SettingField
+                    label="Aria2 JSON-RPC 位址"
+                    hint="填寫 Aria2 RPC 端點，支援直鏈與磁力連結下載。"
+                    spanFull
+                  >
+                    <Input
+                      value={draft.aria2_rpc_url}
+                      onChange={(e) =>
+                        setDraft({ ...draft, aria2_rpc_url: e.target.value })
+                      }
+                      placeholder="http://127.0.0.1:6800/jsonrpc"
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="Aria2 RPC Secret"
+                    hint={
+                      settings.external?.aria2_has_secret
+                        ? "目前已設定密鑰（留空保存將維持不變；可點右側按鈕清除）。"
+                        : "若 Aria2 啟用了 rpc-secret，請在此填入。"
+                    }
+                    spanFull
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        type="password"
+                        className="flex-1"
+                        value={draft.aria2_secret}
+                        onChange={(e) =>
+                          setDraft({ ...draft, aria2_secret: e.target.value })
+                        }
+                        placeholder={
+                          settings.external?.aria2_has_secret
+                            ? "••••••••（已設定，留空保持不變）"
+                            : "選填"
+                        }
+                      />
+                      {settings.external?.aria2_has_secret && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          isDisabled={saving}
+                          onPress={clearAria2Secret}
+                        >
+                          清除密鑰
+                        </Button>
+                      )}
+                    </div>
+                  </SettingField>
+                </div>
+              )}
+
+              {section === "ytdlp" && (
+                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                  <SettingField
+                    label="yt-dlp 執行檔路徑"
+                    hint="系統 PATH 內的 yt-dlp 或完整絕對路徑。"
+                    spanFull
+                  >
+                    <Input
+                      value={draft.ytdlp_path}
+                      onChange={(e) => setDraft({ ...draft, ytdlp_path: e.target.value })}
+                      placeholder="yt-dlp"
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="代理輪換清單（每行一個）"
+                    hint="留空代表直連；填寫多行時若下載失敗將自動依序輪換下一個代理重試。"
+                    spanFull
+                  >
+                    <Textarea
+                      rows={4}
+                      className="font-mono text-xs"
+                      value={draft.ytdlp_proxies}
+                      onChange={(e) =>
+                        setDraft({ ...draft, ytdlp_proxies: e.target.value })
+                      }
+                      placeholder={"http://127.0.0.1:7890\nsocks5://127.0.0.1:1080"}
+                    />
+                  </SettingField>
+                </div>
+              )}
+
+              {section === "telegram" && (
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-line bg-panel2/40 p-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-medium text-main">
+                        全域 Telegram API 憑證（API ID / API Hash）
+                      </span>
+                      <StatusChip
+                        status={settings.telegram.credentials_set ? "enabled" : "disabled"}
+                        label={settings.telegram.credentials_set ? "已設定" : "未設定"}
+                      />
+                    </div>
+                    <p className="text-xs text-dim">
+                      API Hash 經 AES-256-GCM 加密儲存於資料庫，可前往「Telegram」頁管理帳號卡片與 Helper Bots 加速池。
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onPress={() => navigatePath("/telegram")}
+                  >
+                    前往 Telegram 頁
+                  </Button>
+                </div>
+              )}
+            </Card.Content>
+
+            {section !== "telegram" && (
+              <Card.Footer className="justify-end">
+                <Button
+                  variant="primary"
+                  isDisabled={saving}
+                  onPress={saveCurrentSection}
+                >
+                  {saving ? "保存中…" : "保存"}
+                </Button>
+              </Card.Footer>
+            )}
+          </Card>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,12 +1,12 @@
-// 主題防閃爍腳本：抽離為外部同源靜態檔，遵守嚴格 CSP (script-src 'self') 並避免 Console 違規報錯。
+// 主題防閃爍腳本：支援 system / light / dark 三態偏好，遵守嚴格 CSP (script-src 'self')。
 (function () {
-  var saved = localStorage.getItem("tgarch_theme");
-  var theme =
-    saved === "dark" || saved === "light"
-      ? saved
+  var pref = localStorage.getItem("tgarch_theme") || "system";
+  var resolved =
+    pref === "dark" || pref === "light"
+      ? pref
       : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
         ? "dark"
         : "light";
-  document.documentElement.classList.add(theme);
-  document.documentElement.setAttribute("data-theme", theme);
+  document.documentElement.classList.add(resolved);
+  document.documentElement.setAttribute("data-theme", resolved);
 })();

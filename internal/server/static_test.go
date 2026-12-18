@@ -76,6 +76,8 @@ func TestStaticHandlerSPAFallbackRoutes(t *testing.T) {
 		"/automation/parsers",
 		"/local-files",
 		"/settings",
+		"/settings/core",
+		"/system",
 		"/logs",
 	}
 	for _, route := range routes {

@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { api } from "./api";
-import { AppShell, Page } from "./components/app-shell";
+import { AppShell, Page, ThemePref } from "./components/app-shell";
 import { ToastProvider, notify } from "./components/toast-provider";
 import {
   PAGE_PATHS,
@@ -20,31 +20,36 @@ const LocalFiles = lazy(() => import("./pages/LocalFiles"));
 const Logs = lazy(() => import("./pages/Logs"));
 const MonitorsPage = lazy(() => import("./pages/Monitors"));
 const SettingsPage = lazy(() => import("./pages/Settings"));
+const SystemPage = lazy(() => import("./pages/System"));
 const TasksPage = lazy(() => import("./pages/Tasks"));
 const TelegramPage = lazy(() => import("./pages/Telegram"));
 const Uploads = lazy(() => import("./pages/Uploads"));
 
-type Theme = "light" | "dark";
-
-function initialTheme(): Theme {
+function initialThemePref(): ThemePref {
   const saved = localStorage.getItem("tgarch_theme");
-  if (saved === "light" || saved === "dark") return saved;
+  if (saved === "light" || saved === "dark" || saved === "system") return saved;
+  return "system";
+}
+
+function resolveTheme(pref: ThemePref): "light" | "dark" {
+  if (pref === "light" || pref === "dark") return pref;
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches
     ? "dark"
     : "light";
 }
 
-function applyTheme(t: Theme) {
+function applyTheme(pref: ThemePref) {
+  const resolved = resolveTheme(pref);
   const root = document.documentElement;
   root.classList.remove("light", "dark");
-  root.classList.add(t);
-  root.setAttribute("data-theme", t);
+  root.classList.add(resolved);
+  root.setAttribute("data-theme", resolved);
 }
 
 export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null); // null = 檢查中
   const [page, setPage] = useState<Page>(() => parseRoute(window.location.pathname).page);
-  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [themePref, setThemePref] = useState<ThemePref>(initialThemePref);
 
   // 同步瀏覽器網址列（支援重新整理、直接輸入子路徑、上一頁／下一頁）
   useEffect(() => {
@@ -69,9 +74,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    applyTheme(theme);
-    localStorage.setItem("tgarch_theme", theme);
-  }, [theme]);
+    applyTheme(themePref);
+    localStorage.setItem("tgarch_theme", themePref);
+    if (themePref !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => applyTheme("system");
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [themePref]);
 
   // 啟動時以 /api/auth/session 檢查會話有效性（HttpOnly Cookie 由瀏覽器自動攜帶）
   useEffect(() => {
@@ -88,6 +98,8 @@ export default function App() {
     try {
       await api.post("/api/auth/logout");
       notify.info("已登出");
+    } catch {
+      // 會話已過期或離線時仍清除本地登入態
     } finally {
       setAuthed(false);
     }
@@ -105,8 +117,8 @@ export default function App() {
         <AppShell
           page={page}
           onNavigate={navigate}
-          theme={theme}
-          onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
+          themePref={themePref}
+          onChangeTheme={setThemePref}
           onLogout={logout}
         >
           <ErrorBoundary key={page}>
@@ -126,6 +138,7 @@ export default function App() {
               {page === "automation" && <Automation />}
               {page === "localfiles" && <LocalFiles />}
               {page === "settings" && <SettingsPage />}
+              {page === "system" && <SystemPage />}
               {page === "logs" && <Logs />}
             </Suspense>
           </ErrorBoundary>

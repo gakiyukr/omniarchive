@@ -62,11 +62,13 @@ type Server struct {
 	rcloneMu sync.Mutex
 	// telegraphAPIBase 覆蓋 telegra.ph API 前綴（測試用；空 = 官方端點）
 	telegraphAPIBase string
+	// startedAt 記錄進程啟動時間（供 /api/system/info 計算運行時長）
+	startedAt time.Time
 }
 
 // New 建立伺服器（含管理員密碼確保邏輯）。
 func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySize]byte) (*Server, error) {
-	s := &Server{cfg: cfg, log: log, db: db, key: key}
+	s := &Server{cfg: cfg, log: log, db: db, key: key, startedAt: time.Now()}
 	s.credStore = service.NewCredentialStore(db, key, cfg.Telegram)
 	s.accounts = service.NewAccountService(db, key, cfg.Paths.AccountSessions,
 		s.credStore, cfg.Telegram, log)
@@ -295,7 +297,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/bot/config", s.requireAuth(s.handleBotConfigGet))
 	mux.Handle("PUT /api/bot/config", s.requireAuthCSRF(s.handleBotConfigPut))
 
-	// 系統一鍵線上自我更新
+	// 系統資訊、重啟與一鍵線上自我更新
+	mux.Handle("GET /api/system/info", s.requireAuth(s.handleSystemInfo))
+	mux.Handle("POST /api/system/restart", s.requireAuthCSRF(s.handleSystemRestart))
 	mux.Handle("GET /api/system/update", s.requireAuth(s.handleSystemUpdateCheck))
 	mux.Handle("POST /api/system/update", s.requireAuthCSRF(s.handleSystemUpdateApply))
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -516,7 +517,48 @@ func (s *Server) handleBotConfigPut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, view)
 }
 
-// ── 8. Web 一鍵自我更新（/api/system/update）──
+// ── 8. 系統資訊、重啟與 Web 一鍵自我更新（/api/system/*）──
+
+func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	started := s.startedAt
+	if started.IsZero() {
+		started = time.Now()
+	}
+	var activeTasks, pendingTasks, totalTasks int
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks").Scan(&totalTasks)
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE status IN ('scanning','downloading','extracting','uploading')").Scan(&activeTasks)
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE status = 'pending'").Scan(&pendingTasks)
+
+	workers := s.settingInt(ctx, "limits.download_workers", s.cfg.Limits.DownloadWorkers)
+	writeJSON(w, map[string]any{
+		"version":         version.Version,
+		"commit":          version.Commit,
+		"go_version":      runtime.Version(),
+		"goos":            runtime.GOOS,
+		"goarch":          runtime.GOARCH,
+		"started_at":      started.UnixMilli(),
+		"uptime_seconds":  int64(time.Since(started).Seconds()),
+		"data_dir":        s.cfg.Storage.DataDir,
+		"db_path":         s.cfg.Paths.DB,
+		"listen":          s.cfg.Server.Listen,
+		"tasks_total":     totalTasks,
+		"tasks_active":    activeTasks,
+		"tasks_pending":   pendingTasks,
+		"download_workers": workers,
+	})
+}
+
+func (s *Server) handleSystemRestart(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]any{
+		"ok":      true,
+		"message": "服務將於 1 秒後重啟",
+	})
+	go func() {
+		time.Sleep(1 * time.Second)
+		os.Exit(0)
+	}()
+}
 
 func (s *Server) handleSystemUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	u := &selfupdate.Updater{CurrentVersion: version.Version}
