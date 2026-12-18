@@ -57,6 +57,8 @@ export default function MonitorsPage() {
   const [pwMode, setPwMode] = useState<"none" | "vault">("none");
   const [pwIDs, setPwIDs] = useState<number[]>([]);
   const [mediaKinds, setMediaKinds] = useState<string[]>([]);
+  const [messageRegex, setMessageRegex] = useState("");
+  const [realtime, setRealtime] = useState(false);
   const [startFromLatest, setStartFromLatest] = useState(true);
 
   const [deleteTarget, setDeleteTarget] = useState<MonitorRow | null>(null);
@@ -104,6 +106,8 @@ export default function MonitorsPage() {
     setPwMode("none");
     setPwIDs([]);
     setMediaKinds([]);
+    setMessageRegex("");
+    setRealtime(false);
     setStartFromLatest(true);
     setModalOpen(true);
   };
@@ -133,6 +137,8 @@ export default function MonitorsPage() {
     setPwMode(m.password_mode === "vault" ? "vault" : "none");
     setPwIDs(m.password_ids ?? []);
     setMediaKinds(m.media_kinds ?? []);
+    setMessageRegex(m.message_regex ?? "");
+    setRealtime(Boolean(m.realtime));
     setModalOpen(true);
   };
 
@@ -170,6 +176,8 @@ export default function MonitorsPage() {
           password_mode: extract ? pwMode : "none",
           password_ids: extract && pwMode === "vault" ? pwIDs : [],
           media_kinds: mediaKinds,
+          message_regex: messageRegex.trim(),
+          realtime,
         });
         notify.success("已更新頻道監聽設定");
       } else {
@@ -189,6 +197,8 @@ export default function MonitorsPage() {
           password_mode: extract ? pwMode : "none",
           password_ids: extract && pwMode === "vault" ? pwIDs : [],
           media_kinds: mediaKinds,
+          message_regex: messageRegex.trim(),
+          realtime,
           start_from_latest: startFromLatest,
         });
         notify.success("已新增頻道監聽");
@@ -537,7 +547,24 @@ export default function MonitorsPage() {
             </div>
           </div>
 
+          <div className="space-y-2">
+            <Label htmlFor="mon-msg-regex">正文正則過濾（選填）</Label>
+            <Input
+              id="mon-msg-regex"
+              placeholder="例如：#收藏|1080p（留空代表不過濾正文）"
+              value={messageRegex}
+              onChange={(e) => setMessageRegex(e.target.value)}
+            />
+          </div>
+
           <div className="space-y-2 border-t border-line pt-3">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
+              <Checkbox
+                checked={realtime}
+                onCheckedChange={(c) => setRealtime(c === true)}
+              />
+              <span>啟用即時 MTProto 推送監聽（收到新媒體後 5 秒防抖立即歸檔，仍保留定時輪詢雙保險）</span>
+            </label>
             <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
               <Checkbox
                 checked={keepLocal}

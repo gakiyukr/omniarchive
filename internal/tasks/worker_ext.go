@@ -1,0 +1,513 @@
+package tasks
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/gakiyukr/tg-archive/internal/external"
+	"github.com/gakiyukr/tg-archive/internal/metadata"
+	"github.com/gakiyukr/tg-archive/internal/rules"
+	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/tg-archive/internal/upload"
+)
+
+// ExternalItem 為單筆外部下載項目（yt-dlp / HTTP 直鏈 / Aria2 / JS 插件解析產出）。
+type ExternalItem struct {
+	URL      string `json:"url"`
+	FileName string `json:"file_name,omitempty"`
+}
+
+// CreateExternalParams 為建立外部下載源任務（yt-dlp / direct_link / aria2）的參數。
+type CreateExternalParams struct {
+	Type   TaskType
+	Title  string
+	URLs   []ExternalItem
+	Config Config
+}
+
+// CreateExternal 建立外部下載任務（免 Telegram 憑證，可自動銜接解壓與 Rclone 上傳）。
+func (s *Service) CreateExternal(ctx context.Context, p CreateExternalParams) (*Task, error) {
+	switch p.Type {
+	case TypeYtdlp, TypeDirectLink, TypeAria2:
+	default:
+		return nil, fmt.Errorf("無效外部任務類型：%s", p.Type)
+	}
+	if len(p.URLs) == 0 {
+		return nil, ErrNoItems
+	}
+	dest := strings.TrimSpace(p.Config.DestName)
+	if dest == "" {
+		return nil, errors.New("請填寫保存資料夾名（dest_name）")
+	}
+	p.Config.DestName = dest
+	if p.Title == "" {
+		p.Title = fmt.Sprintf("%s: %s (%d)", p.Type, dest, len(p.URLs))
+	}
+	cfgJSON, err := json.Marshal(p.Config)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixMilli()
+	var taskID int64
+	err = s.db.WithTx(func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO tasks
+			(type, title, status, config, total_items, created_at, updated_at)
+			VALUES (?, ?, 'pending', ?, ?, ?, ?)`,
+			string(p.Type), p.Title, string(cfgJSON), len(p.URLs), now, now)
+		if err != nil {
+			return err
+		}
+		taskID, _ = res.LastInsertId()
+		for i, u := range p.URLs {
+			rawURL := strings.TrimSpace(u.URL)
+			if rawURL == "" {
+				continue
+			}
+			fn := strings.TrimSpace(u.FileName)
+			if fn == "" {
+				fn = fmt.Sprintf("item_%03d", i+1)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO task_items
+				(task_id, peer_type, peer_id, message_id, media_type, file_name, media_key, source_url, status, created_at, updated_at)
+				VALUES (?, 'external', 0, ?, 'document', ?, ?, ?, 'pending', ?, ?)`,
+				taskID, int64(i+1), fn, fmt.Sprintf("ext:%d:%d", taskID, i+1), rawURL, now, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, taskID)
+}
+
+// CreateTransfer 建立 Rclone 跨 Remote 互傳任務（免 Telegram，Claim 直接進入 uploading 階段）。
+func (s *Service) CreateTransfer(ctx context.Context, srcRemotePath, dstRemotePath, includeFilter string) (*Task, error) {
+	if _, _, err := upload.SplitRemotePath(srcRemotePath); err != nil {
+		return nil, fmt.Errorf("來源目標無效：%w", err)
+	}
+	if _, _, err := upload.SplitRemotePath(dstRemotePath); err != nil {
+		return nil, fmt.Errorf("目的目標無效：%w", err)
+	}
+	cfg := Config{
+		SourceRemote:   strings.TrimSpace(srcRemotePath),
+		TargetRemote:   strings.TrimSpace(dstRemotePath),
+		TransferFilter: strings.TrimSpace(includeFilter),
+		AutoUpload:     true,
+		KeepLocal:      true,
+	}
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	title := fmt.Sprintf("跨雲互傳: %s → %s", cfg.SourceRemote, cfg.TargetRemote)
+	now := time.Now().UnixMilli()
+	var taskID int64
+	err = s.db.WithTx(func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO tasks
+			(type, title, status, config, total_items, created_at, updated_at)
+			VALUES (?, ?, 'pending', ?, 1, ?, ?)`,
+			string(TypeTransfer), title, string(cfgJSON), now, now)
+		if err != nil {
+			return err
+		}
+		taskID, _ = res.LastInsertId()
+		_, err = tx.ExecContext(ctx, `INSERT INTO task_items
+			(task_id, peer_type, peer_id, message_id, media_type, file_name, media_key, status, created_at, updated_at)
+			VALUES (?, 'transfer', 0, 1, 'document', ?, ?, 'downloaded', ?, ?)`,
+			taskID, cfg.SourceRemote, fmt.Sprintf("transfer:%d", taskID), now, now)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, taskID)
+}
+
+// isNonMTProtoTask 回報任務類型是否不需要 Telegram MTProto 連線。
+func isNonMTProtoTask(t TaskType) bool {
+	switch t {
+	case TypeTelegraph, TypeUpload, TypeTransfer, TypeYtdlp, TypeDirectLink, TypeAria2:
+		return true
+	default:
+		return false
+	}
+}
+
+// runTransferPhase 執行 Rclone 跨 Remote 互傳任務。
+func (w *Worker) runTransferPhase(ctx context.Context, t *Task) error {
+	items, err := w.svc.Items(ctx, t.ID, "")
+	if err != nil || len(items) == 0 {
+		return err
+	}
+	item := items[0]
+	if item.Status == ItemDone {
+		return w.finalizeTask(ctx, t.ID)
+	}
+	cfg := w.effectiveUploadConfig(ctx)
+	if p := w.effectiveConflictPolicy(ctx, t.Config); p != "" {
+		cfg.ConflictPolicy = p
+	}
+	client, err := upload.NewClient(cfg)
+	if err != nil {
+		_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemFailedUP, Error: err.Error()})
+		return w.finalizeTask(ctx, t.ID)
+	}
+	remoteName, _, _ := upload.SplitRemotePath(t.Config.TargetRemote)
+	upID, _ := w.insertUpload(ctx, t.ID, item.ID, remoteName, t.Config.TargetRemote, 0)
+	_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemUploading})
+
+	res, err := client.Transfer(ctx, t.Config.SourceRemote, t.Config.TargetRemote, t.Config.TransferFilter,
+		func(done, total int64, speed float64) {
+			_ = w.updateUploadProgress(ctx, upID, done, total, speed)
+		})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		_ = w.finishUpload(ctx, upID, "failed", 0, 0, err.Error())
+		_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemFailedUP, Error: err.Error()})
+		return w.finalizeTask(ctx, t.ID)
+	}
+	_ = w.finishUpload(ctx, upID, "success", res.Bytes, int64(res.SpeedBps), "")
+	_ = w.settleItem(ctx, item, ItemUpdate{Status: ItemDone})
+	return w.finalizeTask(ctx, t.ID)
+}
+
+// runExternalDownloadPhase 處理 yt-dlp / HTTP 直鏈 / Aria2 下載任務。
+func (w *Worker) runExternalDownloadPhase(ctx context.Context, t *Task) error {
+	items, err := w.svc.Items(ctx, t.ID, "")
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		if ctx.Err() != nil || w.taskStopped(ctx, t.ID) {
+			return nil
+		}
+		if item.Status != ItemPending && item.Status != ItemFailedDL && item.Status != ItemDownloading {
+			continue
+		}
+		if err := w.downloadExternalItem(ctx, t, item); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if errors.Is(err, ErrDiskFull) {
+				return w.transitionTask(ctx, t.ID, StatusPaused, err.Error())
+			}
+			_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemFailedDL, Error: err.Error()})
+		}
+		_ = w.svc.RefreshCounters(ctx, t.ID)
+	}
+	return nil
+}
+
+func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) error {
+	if w.minFreeSpace > 0 {
+		for _, dir := range w.spaceCheckDirs(t.Config.DestName) {
+			if free, err := FreeSpace(dir); err == nil && free < w.minFreeSpace {
+				return fmt.Errorf("%w（可用 %d MB < 最低 %d MB）", ErrDiskFull, free>>20, w.minFreeSpace>>20)
+			}
+		}
+	}
+	_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading})
+
+	destDir := filepath.Join(w.filesDir, rules.SanitizeSegment(t.Config.DestName))
+	if t.Config.DestName == "" {
+		destDir = filepath.Join(w.downloadsDir, fmt.Sprintf("%d", t.ID))
+	}
+	if err := os.MkdirAll(destDir, 0o750); err != nil {
+		return err
+	}
+
+	var finalPath string
+	var fileName string
+
+	switch t.Type {
+	case TypeYtdlp:
+		proxies := w.readSettingLines(ctx, "ytdlp.proxies")
+		bin := w.readSettingString(ctx, "ytdlp.path")
+		produced, err := external.RunYtdlp(ctx, external.YtdlpRequest{
+			BinaryPath:   bin,
+			URL:          item.SourceURL,
+			OutputDir:    destDir,
+			Format:       t.Config.YtdlpFormat,
+			ExtractAudio: t.Config.ExtractAudio,
+			AudioFormat:  t.Config.AudioFormat,
+			ExtraArgs:    t.Config.YtdlpArgs,
+			Proxies:      proxies,
+		})
+		if err != nil {
+			return err
+		}
+		finalPath = produced[0]
+		fileName = filepath.Base(finalPath)
+
+	case TypeDirectLink:
+		partPath := filepath.Join(w.partDir(t.ID), fmt.Sprintf("ext-%d.part", item.ID))
+		res, err := external.DownloadDirect(ctx, external.DirectRequest{
+			URL:      item.SourceURL,
+			PartPath: partPath,
+			Headers:  t.Config.Headers,
+			OnProgress: func(done, total int64) {
+				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
+			},
+		})
+		if err != nil {
+			return err
+		}
+		fileName = item.FileName
+		if fileName == "" || strings.HasPrefix(fileName, "item_") {
+			fileName = res.FileName
+		}
+		if filepath.Ext(fileName) == "" {
+			if ext := extForContentType(res.ContentType); ext != "" {
+				fileName += ext
+			}
+		}
+		fp, err := w.finalizeAndRename(partPath, t.ID, t.Config.DestName, fileName)
+		if err != nil {
+			return err
+		}
+		finalPath = fp
+		fileName = filepath.Base(finalPath)
+
+	case TypeAria2:
+		client := &external.Aria2Client{
+			RPCURL: w.readSettingString(ctx, "aria2.rpc_url"),
+			Secret: w.readSettingString(ctx, "aria2.secret"),
+		}
+		files, err := client.AddAndWait(ctx, item.SourceURL, destDir, func(done, total int64) {
+			_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
+		})
+		if err != nil {
+			return err
+		}
+		if len(files) == 0 {
+			return errors.New("Aria2 下載完成但未回傳有效檔案路徑")
+		}
+		finalPath = files[0]
+		fileName = filepath.Base(finalPath)
+	}
+
+	st, err := os.Stat(finalPath)
+	if err != nil {
+		return err
+	}
+	hash, err := sha256File(finalPath)
+	if err != nil {
+		return err
+	}
+	info := telegram.MediaInfo{
+		Key:      item.MediaKey,
+		Kind:     telegram.MediaDocument,
+		FileName: fileName,
+		Size:     st.Size(),
+	}
+	_ = w.registerFile(ctx, info, finalPath, hash)
+	_, _ = w.svc.db.ExecContext(ctx, "UPDATE task_items SET file_size=?, file_name=? WHERE id=?", st.Size(), fileName, item.ID)
+
+	w.maybeWriteMetadataSidecar(ctx, t, item, finalPath, fileName, st.Size(), hash)
+
+	next := ItemDone
+	if t.Config.Extract || w.taskHasUpload(ctx, t.ID) {
+		next = ItemDownloaded
+	}
+	return w.settleItem(ctx, item, ItemUpdate{Status: next, LocalPath: finalPath, ContentHash: hash})
+}
+
+// streamFetcher 為支援流式下載的 Fetcher 擴充介面（*telegram.Manager 與 dynamicFetcher 皆實作）。
+type streamFetcher interface {
+	DownloadStream(ctx context.Context, info telegram.MediaInfo, threads int, dst io.Writer, onProgress telegram.DownloadProgress) error
+}
+
+// tryStreamDownloadUpload 在滿足流式直傳條件時，以 io.Pipe 直接將 Telegram 下載串流接給 rclone rcat。
+// 回傳 (true, err) 表示已走流式模式處理；回傳 (false, nil) 表示不適用，繼續走標準落盤流程。
+func (w *Worker) tryStreamDownloadUpload(ctx context.Context, fetcher telegram.Fetcher, t *Task, item Item, info telegram.MediaInfo) (bool, error) {
+	if !t.Config.Stream || t.Config.KeepLocal || t.Config.Extract || !t.Config.AutoUpload || t.Config.TargetRemote == "" {
+		return false, nil
+	}
+	sf, ok := fetcher.(streamFetcher)
+	if !ok {
+		return false, nil
+	}
+	remoteName, remotePath, err := upload.SplitRemotePath(t.Config.TargetRemote)
+	if err != nil {
+		return false, nil
+	}
+	folder := uploadFolder(t.Config, "")
+	if folder == "" {
+		return false, nil
+	}
+	fileName := w.resolveEffectiveFileName(ctx, t, item, info.FileName)
+	dst := remoteDestination(remoteName, remotePath, folder, fileName, false)
+
+	client, err := upload.NewClient(w.effectiveUploadConfig(ctx))
+	if err != nil {
+		return true, err
+	}
+	upID, _ := w.insertUpload(ctx, t.ID, item.ID, remoteName, dst, info.Size)
+
+	pr, pw := io.Pipe()
+	dlErrCh := make(chan error, 1)
+	go func() {
+		dlErr := sf.DownloadStream(ctx, info, w.threads, pw, func(done, total int64) {
+			_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
+		})
+		_ = pw.CloseWithError(dlErr)
+		dlErrCh <- dlErr
+	}()
+
+	res, upErr := client.RCat(ctx, pr, dst, info.Size, func(done, total int64, speed float64) {
+		_ = w.updateUploadProgress(ctx, upID, done, total, speed)
+	})
+	_ = pr.Close()
+	dlErr := <-dlErrCh
+
+	if dlErr != nil || upErr != nil {
+		errCombined := upErr
+		if dlErr != nil {
+			errCombined = dlErr
+		}
+		_ = w.finishUpload(ctx, upID, "failed", 0, 0, errCombined.Error())
+		return true, errCombined
+	}
+	_ = w.finishUpload(ctx, upID, "success", res.Bytes, int64(res.SpeedBps), "")
+	_ = w.markFileUploaded(ctx, info.Key, remoteName, dst)
+	return true, w.settleItem(ctx, item, ItemUpdate{Status: ItemDone})
+}
+
+// maybeWriteMetadataSidecar 在啟用元資料歸檔時寫入 `<finalPath>.meta.json` 並持久化至 task_items.metadata_json。
+func (w *Worker) maybeWriteMetadataSidecar(ctx context.Context, t *Task, item Item, finalPath, fileName string, size int64, hash string) {
+	enabled := t.Config.SaveMetadata || strings.EqualFold(w.readSettingString(ctx, "archive.save_metadata"), "true")
+	if !enabled || finalPath == "" {
+		return
+	}
+	var msgText, mediaGroupID, chatTitle, chatUser string
+	var msgDate int64
+	if item.PeerType != "" && item.PeerID > 0 && item.MessageID > 0 {
+		_ = w.svc.db.QueryRowContext(ctx,
+			`SELECT COALESCE(text,''), COALESCE(media_group_id,''), COALESCE(date,0)
+			 FROM messages WHERE peer_type=? AND peer_id=? AND message_id=?`,
+			item.PeerType, item.PeerID, item.MessageID).Scan(&msgText, &mediaGroupID, &msgDate)
+		_ = w.svc.db.QueryRowContext(ctx,
+			`SELECT COALESCE(title,''), COALESCE(username,'')
+			 FROM chats WHERE peer_type=? AND peer_id=?`,
+			item.PeerType, item.PeerID).Scan(&chatTitle, &chatUser)
+	}
+	dateStr := ""
+	if msgDate > 0 {
+		dateStr = time.Unix(msgDate, 0).UTC().Format(time.RFC3339)
+	}
+	meta := metadata.FileMetadata{
+		Version: metadata.SchemaVersion,
+		Message: metadata.MessageInfo{
+			ID:           item.MessageID,
+			Date:         dateStr,
+			Chat:         metadata.ChatInfo{PeerType: item.PeerType, PeerID: item.PeerID, Title: chatTitle, Username: chatUser},
+			Text:         msgText,
+			MediaGroupID: mediaGroupID,
+			Link:         metadata.BuildLink(item.PeerType, item.PeerID, chatUser, item.MessageID),
+			SourceURL:    item.SourceURL,
+		},
+		File: metadata.FileInfo{
+			Name:         fileName,
+			OriginalName: item.FileName,
+			MediaType:    item.MediaType,
+			MimeType:     item.MimeType,
+			Size:         size,
+			ContentHash:  hash,
+			MediaKey:     item.MediaKey,
+		},
+	}
+	if rawJSON, err := meta.Marshal(); err == nil {
+		_, _ = w.svc.db.ExecContext(ctx, "UPDATE task_items SET metadata_json=? WHERE id=?", string(rawJSON), item.ID)
+	}
+	if _, err := metadata.WriteSidecar(finalPath, meta); err != nil {
+		w.log.Warn("寫入 .meta.json 失敗（不影響主檔）", "path", finalPath, "error", err)
+	}
+}
+
+// uploadMetadataSidecarIfPresent 若本地存在伴隨的 .meta.json，於主檔上傳成功後一併上傳至遠端同目錄。
+func (w *Worker) uploadMetadataSidecarIfPresent(ctx context.Context, client *upload.Client, localPath, remoteDst string) {
+	if localPath == "" || remoteDst == "" {
+		return
+	}
+	sidecar := localPath + metadata.SidecarSuffix
+	if _, err := os.Stat(sidecar); err != nil {
+		return
+	}
+	_, _ = client.CopyTo(ctx, sidecar, remoteDst+metadata.SidecarSuffix, nil)
+}
+
+func (w *Worker) resolveEffectiveFileName(ctx context.Context, t *Task, item Item, origName string) string {
+	tmpl := strings.TrimSpace(t.Config.FilenameTemplate)
+	if tmpl == "" {
+		tmpl = strings.TrimSpace(w.readSettingString(ctx, "archive.filename_template"))
+	}
+	if tmpl == "" {
+		return origName
+	}
+	var caption string
+	var msgDate int64
+	if item.PeerType != "" && item.PeerID > 0 && item.MessageID > 0 {
+		_ = w.svc.db.QueryRowContext(ctx,
+			`SELECT COALESCE(text,''), COALESCE(date,0) FROM messages WHERE peer_type=? AND peer_id=? AND message_id=?`,
+			item.PeerType, item.PeerID, item.MessageID).Scan(&caption, &msgDate)
+	}
+	ts := time.Now().UTC()
+	if msgDate > 0 {
+		ts = time.Unix(msgDate, 0).UTC()
+	}
+	return rules.RenderFileName(tmpl, rules.NamingVars{
+		Date:      ts,
+		MessageID: item.MessageID,
+		ChatID:    item.PeerID,
+		OrigName:  origName,
+		Caption:   caption,
+	})
+}
+
+func (w *Worker) effectiveConflictPolicy(ctx context.Context, cfg Config) string {
+	if p := strings.TrimSpace(cfg.ConflictPolicy); p != "" {
+		return p
+	}
+	return strings.TrimSpace(w.readSettingString(ctx, "archive.conflict_policy"))
+}
+
+func (w *Worker) readSettingString(ctx context.Context, key string) string {
+	if w.svc == nil || w.svc.db == nil {
+		return ""
+	}
+	var raw string
+	if err := w.svc.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", key).Scan(&raw); err != nil {
+		return ""
+	}
+	var s string
+	if json.Unmarshal([]byte(raw), &s) == nil {
+		return s
+	}
+	return strings.Trim(raw, `"`)
+}
+
+func (w *Worker) readSettingLines(ctx context.Context, key string) []string {
+	raw := w.readSettingString(ctx, key)
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, ln := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}

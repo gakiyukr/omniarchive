@@ -1,0 +1,416 @@
+// Package notify 實作任務生命週期通知：支援 HTTP Webhook（含可選 HMAC-SHA256 簽章）、
+// 本機 Exec Hook（環境變數安全傳參）以及進程內事件訂閱者（如 Telegram Bot 通知）。
+package notify
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/tg-archive/internal/database"
+)
+
+const (
+	KindWebhook = "webhook"
+	KindExec    = "exec"
+
+	EventTaskCompleted    = "task_completed"
+	EventTaskFailed       = "task_failed"
+	EventTaskPaused       = "task_paused"
+	EventMonitorTriggered = "monitor_triggered"
+	EventTest             = "test"
+)
+
+// Event 為派發給所有通知管道的結構化事件。
+type Event struct {
+	Type        string `json:"type"`
+	Timestamp   int64  `json:"timestamp"`
+	TaskID      int64  `json:"task_id,omitempty"`
+	TaskType    string `json:"task_type,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Status      string `json:"status,omitempty"`
+	DoneItems   int    `json:"done_items,omitempty"`
+	TotalItems  int    `json:"total_items,omitempty"`
+	FailedItems int    `json:"failed_items,omitempty"`
+	Error       string `json:"error,omitempty"`
+	Message     string `json:"message,omitempty"`
+}
+
+// HookRow 為回傳給前端的通知目標視圖（簽章密鑰脫敏）。
+type HookRow struct {
+	ID        int64    `json:"id"`
+	Name      string   `json:"name"`
+	Kind      string   `json:"kind"`
+	Target    string   `json:"target"`
+	HasSecret bool     `json:"has_secret"`
+	Events    []string `json:"events"`
+	Enabled   bool     `json:"enabled"`
+	CreatedAt int64    `json:"created_at"`
+	UpdatedAt int64    `json:"updated_at"`
+}
+
+// HookInput 為新增／更新通知目標的請求參數。
+type HookInput struct {
+	Name       string   `json:"name"`
+	Kind       string   `json:"kind"`
+	Target     string   `json:"target"`
+	Secret     string   `json:"secret"`
+	KeepSecret bool     `json:"keep_secret"`
+	Events     []string `json:"events"`
+	Enabled    bool     `json:"enabled"`
+}
+
+// Listener 為進程內額外通知訂閱者（例如 Telegram Bot 即時推送）。
+type Listener func(ctx context.Context, ev Event)
+
+// Service 管理 webhooks 表並負責異步派發事件。
+type Service struct {
+	db   *database.DB
+	key  [crypt.KeySize]byte
+	log  *slog.Logger
+	http *http.Client
+
+	mu        sync.RWMutex
+	listeners []Listener
+}
+
+func NewService(db *database.DB, key [crypt.KeySize]byte, log *slog.Logger) *Service {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Service{
+		db:   db,
+		key:  key,
+		log:  log,
+		http: &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+// AddListener 註冊進程內通知訂閱者（例如 Telegram Bot）。
+func (s *Service) AddListener(fn Listener) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.listeners = append(s.listeners, fn)
+	s.mu.Unlock()
+}
+
+func validateHookInput(in HookInput) error {
+	if strings.TrimSpace(in.Name) == "" {
+		return errors.New("notify: 名稱不可為空")
+	}
+	target := strings.TrimSpace(in.Target)
+	if target == "" {
+		return errors.New("notify: 目標位址／指令不可為空")
+	}
+	if strings.ContainsAny(target, "\r\n\x00") {
+		return errors.New("notify: 目標不可包含控制字元")
+	}
+	switch in.Kind {
+	case KindWebhook:
+		u, err := url.Parse(target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("notify: Webhook 目標必須為有效的 http:// 或 https:// URL")
+		}
+	case KindExec:
+		// Exec Hook 必須為單一可執行檔路徑，不透過 shell 解析，避免指令注入
+		if strings.ContainsAny(target, ";&|`$") {
+			return errors.New("notify: Exec Hook 僅接受可執行檔路徑，不可包含 shell 控制符號")
+		}
+	default:
+		return fmt.Errorf("notify: 不支援的類型 %q（支援 webhook / exec）", in.Kind)
+	}
+	return nil
+}
+
+func normalizeEvents(events []string) []string {
+	if len(events) == 0 {
+		return []string{EventTaskCompleted, EventTaskFailed}
+	}
+	out := make([]string, 0, len(events))
+	seen := make(map[string]bool)
+	for _, e := range events {
+		e = strings.TrimSpace(e)
+		if e != "" && !seen[e] {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+	if len(out) == 0 {
+		return []string{EventTaskCompleted, EventTaskFailed}
+	}
+	return out
+}
+
+func (s *Service) List(ctx context.Context) ([]HookRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT
+		id, name, kind, target, secret_enc, events, enabled, created_at, updated_at
+		FROM webhooks ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []HookRow{}
+	for rows.Next() {
+		var r HookRow
+		var sec []byte
+		var evJSON string
+		var en int
+		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Target, &sec, &evJSON, &en, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		r.HasSecret = len(sec) > 0
+		r.Enabled = en != 0
+		_ = json.Unmarshal([]byte(evJSON), &r.Events)
+		if r.Events == nil {
+			r.Events = []string{}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) Create(ctx context.Context, in HookInput) (HookRow, error) {
+	if in.Kind == "" {
+		in.Kind = KindWebhook
+	}
+	if err := validateHookInput(in); err != nil {
+		return HookRow{}, err
+	}
+	var secEnc []byte
+	if sec := strings.TrimSpace(in.Secret); sec != "" {
+		var err error
+		secEnc, err = crypt.Encrypt(s.key, []byte(sec))
+		if err != nil {
+			return HookRow{}, err
+		}
+	}
+	events := normalizeEvents(in.Events)
+	evBytes, _ := json.Marshal(events)
+	now := time.Now().UnixMilli()
+	en := 0
+	if in.Enabled {
+		en = 1
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO webhooks
+		(name, kind, target, secret_enc, events, enabled, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		strings.TrimSpace(in.Name), in.Kind, strings.TrimSpace(in.Target), secEnc, string(evBytes), en, now, now)
+	if err != nil {
+		return HookRow{}, err
+	}
+	id, _ := res.LastInsertId()
+	return HookRow{
+		ID: id, Name: strings.TrimSpace(in.Name), Kind: in.Kind, Target: strings.TrimSpace(in.Target),
+		HasSecret: len(secEnc) > 0, Events: events, Enabled: in.Enabled, CreatedAt: now, UpdatedAt: now,
+	}, nil
+}
+
+func (s *Service) Update(ctx context.Context, id int64, in HookInput) (HookRow, error) {
+	if in.Kind == "" {
+		in.Kind = KindWebhook
+	}
+	if err := validateHookInput(in); err != nil {
+		return HookRow{}, err
+	}
+	var existingSec []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT secret_enc FROM webhooks WHERE id=?`, id).Scan(&existingSec); err != nil {
+		return HookRow{}, err
+	}
+	var secEnc []byte
+	if sec := strings.TrimSpace(in.Secret); sec != "" {
+		var err error
+		secEnc, err = crypt.Encrypt(s.key, []byte(sec))
+		if err != nil {
+			return HookRow{}, err
+		}
+	} else if in.KeepSecret {
+		secEnc = existingSec
+	}
+	events := normalizeEvents(in.Events)
+	evBytes, _ := json.Marshal(events)
+	now := time.Now().UnixMilli()
+	en := 0
+	if in.Enabled {
+		en = 1
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE webhooks SET
+		name=?, kind=?, target=?, secret_enc=?, events=?, enabled=?, updated_at=? WHERE id=?`,
+		strings.TrimSpace(in.Name), in.Kind, strings.TrimSpace(in.Target), secEnc, string(evBytes), en, now, id)
+	if err != nil {
+		return HookRow{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return HookRow{}, sql.ErrNoRows
+	}
+	return HookRow{
+		ID: id, Name: strings.TrimSpace(in.Name), Kind: in.Kind, Target: strings.TrimSpace(in.Target),
+		HasSecret: len(secEnc) > 0, Events: events, Enabled: in.Enabled, UpdatedAt: now,
+	}, nil
+}
+
+func (s *Service) Delete(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM webhooks WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// Test 同步發送一筆測試事件給指定 Hook，立即回報成功或錯誤。
+func (s *Service) Test(ctx context.Context, id int64) error {
+	var kind, target string
+	var secEnc []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT kind, target, secret_enc FROM webhooks WHERE id=?`, id).
+		Scan(&kind, &target, &secEnc); err != nil {
+		return err
+	}
+	var secret string
+	if len(secEnc) > 0 {
+		if plain, err := crypt.Decrypt(s.key, secEnc); err == nil {
+			secret = string(plain)
+		}
+	}
+	ev := Event{
+		Type:      EventTest,
+		Timestamp: time.Now().UnixMilli(),
+		Title:     "tg-archive 通知測試",
+		Status:    "ok",
+		Message:   "這是一則來自 tg-archive 的測試通知。",
+	}
+	return s.deliverOne(ctx, kind, target, secret, ev)
+}
+
+// Dispatch 異步將事件派發至所有匹配的啟用 Hook 與進程內訂閱者（永不阻塞呼叫方）。
+func (s *Service) Dispatch(ev Event) {
+	if ev.Timestamp == 0 {
+		ev.Timestamp = time.Now().UnixMilli()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		// 進程內訂閱者（例如 Telegram Bot）
+		s.mu.RLock()
+		listeners := append([]Listener(nil), s.listeners...)
+		s.mu.RUnlock()
+		for _, fn := range listeners {
+			fn(ctx, ev)
+		}
+
+		if s.db == nil {
+			return
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT id, name, kind, target, secret_enc, events FROM webhooks WHERE enabled=1`)
+		if err != nil {
+			return
+		}
+		type item struct {
+			id      int64
+			name    string
+			kind    string
+			target  string
+			secEnc  []byte
+			events  []string
+		}
+		var targets []item
+		for rows.Next() {
+			var it item
+			var evJSON string
+			if err := rows.Scan(&it.id, &it.name, &it.kind, &it.target, &it.secEnc, &evJSON); err == nil {
+				_ = json.Unmarshal([]byte(evJSON), &it.events)
+				targets = append(targets, it)
+			}
+		}
+		_ = rows.Close()
+
+		for _, t := range targets {
+			if !subscribes(t.events, ev.Type) {
+				continue
+			}
+			var secret string
+			if len(t.secEnc) > 0 {
+				if plain, err := crypt.Decrypt(s.key, t.secEnc); err == nil {
+					secret = string(plain)
+				}
+			}
+			if err := s.deliverOne(ctx, t.kind, t.target, secret, ev); err != nil {
+				s.log.Warn("派發通知失敗", "hook", t.name, "kind", t.kind, "event", ev.Type, "error", err)
+			}
+		}
+	}()
+}
+
+func subscribes(events []string, evType string) bool {
+	for _, e := range events {
+		if e == "*" || e == evType {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) deliverOne(ctx context.Context, kind, target, secret string, ev Event) error {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case KindWebhook:
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "tg-archive-webhook/1.0")
+		req.Header.Set("X-TG-Archive-Event", ev.Type)
+		if secret != "" {
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write(payload)
+			req.Header.Set("X-TG-Archive-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		}
+		resp, err := s.http.Do(req)
+		if err != nil {
+			return err
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return nil
+	case KindExec:
+		cmd := exec.CommandContext(ctx, target)
+		cmd.Env = append(cmd.Environ(),
+			"TG_ARCHIVE_EVENT="+ev.Type,
+			"TG_ARCHIVE_TASK_ID="+fmt.Sprint(ev.TaskID),
+			"TG_ARCHIVE_TASK_TITLE="+ev.Title,
+			"TG_ARCHIVE_TASK_STATUS="+ev.Status,
+			"TG_ARCHIVE_TASK_ERROR="+ev.Error,
+			"TG_ARCHIVE_PAYLOAD="+string(payload),
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("exec hook 失敗: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	default:
+		return fmt.Errorf("未知通知類型 %q", kind)
+	}
+}

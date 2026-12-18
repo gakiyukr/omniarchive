@@ -26,6 +26,79 @@ const progressThrottle = 200 * time.Millisecond
 // partSize 為 gotd Downloader 預設分塊大小；withOffset 必須對齊此倍數。
 const partSize = 512 * 1024
 
+// globalRPCLimiter 控制全域同時在途的 UploadGetFile 分塊 RPC 上限，
+// 避免多任務並發下載時單進程打爆 Telegram DC 限流觸發大面積 FloodWait。
+var (
+	rpcLimitMu  sync.RWMutex
+	rpcLimitSem = make(chan struct{}, 16)
+)
+
+// SetGlobalRPCLimit 動態調整全域分塊 RPC 併發上限（預設 16，範圍 2–64）。
+func SetGlobalRPCLimit(n int) {
+	if n < 2 {
+		n = 2
+	}
+	if n > 64 {
+		n = 64
+	}
+	rpcLimitMu.Lock()
+	rpcLimitSem = make(chan struct{}, n)
+	rpcLimitMu.Unlock()
+}
+
+func currentRPCSem() chan struct{} {
+	rpcLimitMu.RLock()
+	s := rpcLimitSem
+	rpcLimitMu.RUnlock()
+	return s
+}
+
+// BestDownloadThreads 依檔案大小動態決定最適分塊下載執行緒數：
+// 小檔不浪費多連線開銷，大檔充分利用設定的上限。
+func BestDownloadThreads(fileSize int64, configured int) int {
+	if configured <= 0 {
+		configured = 4
+	}
+	if configured > 8 {
+		configured = 8
+	}
+	switch {
+	case fileSize <= 0:
+		return min(configured, 4)
+	case fileSize <= 1<<20: // <= 1 MiB
+		return 1
+	case fileSize <= 10<<20: // <= 10 MiB
+		return min(configured, 2)
+	case fileSize <= 100<<20: // <= 100 MiB
+		return min(configured, 4)
+	default:
+		return configured
+	}
+}
+
+// eofAwareClient 包裝 gotd downloader.Client：
+//  1. 當檔案大小剛好是 partSize 整數倍時，gotd 會額外送出 offset == size 請求，
+//     Telegram 會回傳 400 OFFSET_INVALID 導致整份下載失敗；此處直接回傳空塊修復。
+//  2. 套用全域 RPC 併發信號量，防止多任務同帳號並發打爆限流。
+type eofAwareClient struct {
+	downloader.Client
+	size int64
+}
+
+func (c eofAwareClient) UploadGetFile(ctx context.Context, req *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+	if c.size > 0 && req.Offset >= c.size {
+		return &tg.UploadFile{}, nil
+	}
+	sem := currentRPCSem()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return c.Client.UploadGetFile(ctx, req)
+}
+
 // partCheckpointSuffix 為連續前綴檢查點檔後綴（與 .part 同目錄）。
 const partCheckpointSuffix = ".contig"
 
@@ -174,10 +247,11 @@ func (m *Manager) DownloadMedia(ctx context.Context, info MediaInfo, partPath st
 	tracker := newPartTracker(file, offset)
 
 	err = m.Run(ctx, func(ctx context.Context, client *gotdTelegram.Client, api *tg.Client) error {
-		// api 必須傳給 builder：後續 hashes 等請求需要
-		d := downloader.NewDownloader()
-		builder := d.Download(api, info.Location).
-			WithThreads(threads).
+		effectiveThreads := BestDownloadThreads(info.Size, threads)
+		d := downloader.NewDownloader().WithPartSize(partSize)
+		wrappedClient := eofAwareClient{Client: api, size: info.Size}
+		builder := d.Download(wrappedClient, info.Location).
+			WithThreads(effectiveThreads).
 			WithSize(info.Size)
 		if offset > 0 {
 			builder = builder.WithOffset(offset)
@@ -234,4 +308,38 @@ func (m *Manager) DownloadMedia(ctx context.Context, info MediaInfo, partPath st
 		return nil
 	})
 	return err
+}
+
+// DownloadStream 以串流模式下載媒體至 dst（搭配 io.Pipe + rclone rcat 實現零落盤直傳）。
+func (m *Manager) DownloadStream(ctx context.Context, info MediaInfo, threads int, dst io.Writer, onProgress DownloadProgress) error {
+	return m.Run(ctx, func(ctx context.Context, client *gotdTelegram.Client, api *tg.Client) error {
+		effectiveThreads := BestDownloadThreads(info.Size, threads)
+		d := downloader.NewDownloader().WithPartSize(partSize)
+		wrappedClient := eofAwareClient{Client: api, size: info.Size}
+		builder := d.Download(wrappedClient, info.Location).
+			WithThreads(effectiveThreads).
+			WithSize(info.Size)
+
+		var (
+			mu       sync.Mutex
+			lastCall time.Time
+		)
+		builder = builder.WithProgress(func(done, total int64) {
+			now := time.Now()
+			mu.Lock()
+			shouldEmit := now.Sub(lastCall) >= progressThrottle || (total > 0 && done >= total)
+			if shouldEmit {
+				lastCall = now
+			}
+			mu.Unlock()
+			if shouldEmit && onProgress != nil {
+				onProgress(done, total)
+			}
+		})
+
+		if _, err := builder.Stream(ctx, dst); err != nil {
+			return fmt.Errorf("telegram: 流式下載失敗: %w", err)
+		}
+		return nil
+	})
 }

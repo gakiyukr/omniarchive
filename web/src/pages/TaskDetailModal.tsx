@@ -55,6 +55,7 @@ export default function TaskDetailModal({
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+  const [metaPreview, setMetaPreview] = useState<{ name: string; raw: string } | null>(null);
 
   useEffect(() => {
     if (!taskId) {
@@ -284,8 +285,24 @@ export default function TaskDetailModal({
                         <StatusChip status={it.status} />
                       </td>
                       <td>{humanBytes(it.file_size)}</td>
-                      <td className="max-w-56 truncate text-dim" title={it.skip_reason || it.error}>
-                        {it.skip_reason || it.error || "-"}
+                      <td className="max-w-56 text-dim" title={it.skip_reason || it.error}>
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate">{it.skip_reason || it.error || "-"}</span>
+                          {it.metadata_json && (
+                            <button
+                              type="button"
+                              className="shrink-0 rounded border border-line bg-panel2 px-1.5 py-0.5 text-[11px] text-main hover:bg-panel2h"
+                              onClick={() =>
+                                setMetaPreview({
+                                  name: it.file_name || `項目 #${it.id}`,
+                                  raw: it.metadata_json ?? "",
+                                })
+                              }
+                            >
+                              元資料
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -314,6 +331,29 @@ export default function TaskDetailModal({
         }}
         onClose={() => setConfirmCancelOpen(false)}
       />
+      <Modal
+        open={metaPreview !== null}
+        onClose={() => setMetaPreview(null)}
+        title={`元資料 Sidecar：${metaPreview?.name ?? ""}`}
+        size="lg"
+        footer={
+          <Button variant="secondary" onPress={() => setMetaPreview(null)}>
+            關閉
+          </Button>
+        }
+      >
+        <pre className="max-h-96 overflow-auto rounded-lg border border-line bg-panel2/60 p-3 font-mono text-xs text-main">
+          {metaPreview
+            ? (() => {
+                try {
+                  return JSON.stringify(JSON.parse(metaPreview.raw), null, 2);
+                } catch {
+                  return metaPreview.raw;
+                }
+              })()
+            : ""}
+        </pre>
+      </Modal>
     </Modal>
   );
 }

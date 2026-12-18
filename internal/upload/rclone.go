@@ -45,6 +45,8 @@ type Config struct {
 	Retries   int
 	// ExtraEnv 為 isolated 模式注入的 RCLONE_CONFIG_* 環境變數（敏感值）。
 	ExtraEnv []string
+	// ConflictPolicy 控制遠端同名檔案的處理策略（overwrite|skip|rename；預設 overwrite）。
+	ConflictPolicy string
 }
 
 // Client 為 rclone 調用客戶端（每次操作一個短生命週期子進程）。
@@ -103,6 +105,9 @@ func (c *Client) transportArgs() []string {
 	}
 	if c.cfg.BWLimit != "" {
 		args = append(args, "--bwlimit", c.cfg.BWLimit)
+	}
+	if strings.EqualFold(strings.TrimSpace(c.cfg.ConflictPolicy), "skip") {
+		args = append(args, "--ignore-existing")
 	}
 	return args
 }
@@ -300,6 +305,250 @@ func (c *Client) TestRemote(ctx context.Context, remoteName string) (*RemoteTest
 		LatencyMS: elapsed,
 		Entries:   count,
 	}, nil
+}
+
+// RemoteEntry 為遠端目錄瀏覽器（`rclone lsjson`）的單一條目。
+type RemoteEntry struct {
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	Size     int64  `json:"size"`
+	MimeType string `json:"mime_type,omitempty"`
+	ModTime  string `json:"mod_time,omitempty"`
+	IsDir    bool   `json:"is_dir"`
+}
+
+// ListDir 以 `rclone lsjson` 列出指定 Remote 與路徑下的目錄／檔案（供前端遠端目錄選擇器使用）。
+func (c *Client) ListDir(ctx context.Context, remoteName, dirPath string, dirsOnly bool) ([]RemoteEntry, error) {
+	if err := ValidateRemoteName(remoteName); err != nil {
+		return nil, err
+	}
+	cleanPath := strings.Trim(filepath.ToSlash(strings.TrimSpace(dirPath)), "/")
+	if strings.Contains(cleanPath, "..") {
+		return nil, errors.New("upload: 遠端路徑不可包含 '..'")
+	}
+	target := remoteName + ":" + cleanPath
+	args := append([]string{}, c.baseArgs()...)
+	args = append(args, "lsjson", "--contimeout", "10s", "--timeout", "20s", "--retries", "1")
+	if dirsOnly {
+		args = append(args, "--dirs-only")
+	}
+	args = append(args, "--", target)
+
+	cmd := exec.CommandContext(ctx, c.cfg.Path, args...)
+	cmd.Env = c.env()
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = err.Error()
+		}
+		return nil, fmt.Errorf("upload: 列出遠端目錄失敗: %s", detail)
+	}
+
+	var raw []struct {
+		Path     string `json:"Path"`
+		Name     string `json:"Name"`
+		Size     int64  `json:"Size"`
+		MimeType string `json:"MimeType"`
+		ModTime  string `json:"ModTime"`
+		IsDir    bool   `json:"IsDir"`
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &raw); err != nil {
+		return nil, fmt.Errorf("upload: 解析 lsjson 失敗: %w", err)
+	}
+	out := make([]RemoteEntry, 0, len(raw))
+	for _, it := range raw {
+		full := it.Name
+		if cleanPath != "" {
+			full = cleanPath + "/" + it.Name
+		}
+		out = append(out, RemoteEntry{
+			Path:     full,
+			Name:     it.Name,
+			Size:     it.Size,
+			MimeType: it.MimeType,
+			ModTime:  it.ModTime,
+			IsDir:    it.IsDir,
+		})
+	}
+	return out, nil
+}
+
+// progressReader 追蹤流式上傳（rclone rcat）的實時已傳位元組與速率。
+type progressReader struct {
+	r        io.Reader
+	total    int64
+	done     int64
+	started  time.Time
+	lastEmit time.Time
+	onProg   ProgressFn
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.done += int64(n)
+		now := time.Now()
+		if p.onProg != nil && (now.Sub(p.lastEmit) >= 300*time.Millisecond || err == io.EOF) {
+			p.lastEmit = now
+			elapsed := now.Sub(p.started).Seconds()
+			var speed float64
+			if elapsed > 0 {
+				speed = float64(p.done) / elapsed
+			}
+			p.onProg(p.done, p.total, speed)
+		}
+	}
+	return n, err
+}
+
+// RCat 以 `rclone rcat` 將串流（reader）直接上傳至遠端目標，零本地磁碟落地。
+func (c *Client) RCat(ctx context.Context, reader io.Reader, dst string, totalBytes int64, onProgress ProgressFn) (*UploadResult, error) {
+	if reader == nil || dst == "" {
+		return nil, errors.New("upload: 流式上傳來源與目標不可為空")
+	}
+	if _, _, err := SplitRemotePath(dst); err != nil {
+		return nil, err
+	}
+	args := append([]string{}, c.baseArgs()...)
+	args = append(args, "rcat")
+	if totalBytes > 0 {
+		args = append(args, "--size", fmt.Sprint(totalBytes))
+	}
+	if c.cfg.BWLimit != "" {
+		args = append(args, "--bwlimit", c.cfg.BWLimit)
+	}
+	args = append(args, "--", dst)
+
+	cmd := exec.CommandContext(ctx, c.cfg.Path, args...)
+	cmd.Env = c.env()
+	pr := &progressReader{
+		r:       reader,
+		total:   totalBytes,
+		started: time.Now(),
+		onProg:  onProgress,
+	}
+	cmd.Stdin = pr
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		exit := -1
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exit = exitErr.ExitCode()
+		}
+		return nil, &ExitError{Exit: exit, Err: err, Detail: strings.TrimSpace(stderr.String())}
+	}
+	elapsed := time.Since(pr.started).Seconds()
+	var speed float64
+	if elapsed > 0 {
+		speed = float64(pr.done) / elapsed
+	}
+	return &UploadResult{
+		Bytes:      pr.done,
+		TotalBytes: max(totalBytes, pr.done),
+		Elapsed:    elapsed,
+		SpeedBps:   speed,
+	}, nil
+}
+
+// Transfer 以 `rclone copy` 在兩個 Rclone Remote 之間直接跨雲互傳（支援可選 include glob/regex 篩選）。
+func (c *Client) Transfer(ctx context.Context, srcRemotePath, dstRemotePath, includePattern string, onProgress ProgressFn) (*UploadResult, error) {
+	if _, _, err := SplitRemotePath(srcRemotePath); err != nil {
+		return nil, fmt.Errorf("來源路徑無效: %w", err)
+	}
+	if _, _, err := SplitRemotePath(dstRemotePath); err != nil {
+		return nil, fmt.Errorf("目標路徑無效: %w", err)
+	}
+	args := append([]string{}, c.baseArgs()...)
+	args = append(args, "copy")
+	args = append(args, c.transportArgs()...)
+	if p := strings.TrimSpace(includePattern); p != "" {
+		if strings.ContainsAny(p, "\r\n\x00") {
+			return nil, errors.New("upload: 過濾規則不可包含控制字元")
+		}
+		// 支援正則（{{regex}} 語法為 rclone 原生 filter regex 寫法）
+		args = append(args, "--include", "{{"+p+"}}")
+	}
+	args = append(args, "--", srcRemotePath, dstRemotePath)
+
+	cmd := exec.CommandContext(ctx, c.cfg.Path, args...)
+	cmd.Env = c.env()
+
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, fmt.Errorf("upload: 建立管道失敗: %w", err)
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("upload: 建立管道失敗: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("upload: 啟動 rclone 失敗: %w", err)
+	}
+
+	var (
+		last       *Stats
+		errLines   []string
+		stdoutDone = make(chan struct{})
+		stderrDone = make(chan struct{})
+	)
+	go func() {
+		defer close(stdoutDone)
+		drainLines(stdoutPipe)
+	}()
+	go func() {
+		defer close(stderrDone)
+		scanner := bufio.NewScanner(stderrPipe)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			if st := parseStatsLine(line); st != nil {
+				last = st
+				if onProgress != nil {
+					onProgress(st.Bytes, st.TotalBytes, st.Speed)
+				}
+				continue
+			}
+			if detail := extractErrorDetail(line); detail != "" {
+				if len(errLines) == 0 || errLines[len(errLines)-1] != detail {
+					errLines = append(errLines, detail)
+					if len(errLines) > 3 {
+						errLines = errLines[len(errLines)-3:]
+					}
+				}
+			}
+		}
+	}()
+	<-stdoutDone
+	<-stderrDone
+	if err := cmd.Wait(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		exit := -1
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exit = exitErr.ExitCode()
+		}
+		if exit == 9 {
+			if last == nil {
+				last = &Stats{}
+			}
+			return &UploadResult{Bytes: last.Bytes, TotalBytes: last.TotalBytes, Elapsed: last.ElapsedTime, SpeedBps: last.Speed}, nil
+		}
+		return nil, &ExitError{Exit: exit, Err: err, Detail: strings.Join(errLines, "; ")}
+	}
+	if last == nil {
+		last = &Stats{}
+	}
+	return &UploadResult{Bytes: last.Bytes, TotalBytes: last.TotalBytes, Elapsed: last.ElapsedTime, SpeedBps: last.Speed}, nil
 }
 
 // UploadResult 為單次上傳結果。

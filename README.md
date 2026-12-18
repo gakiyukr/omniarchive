@@ -8,18 +8,27 @@
 
 | 能力 | 說明 |
 |---|---|
-| 媒體下載 | gotd/td 併發分塊下載；`.part` 斷點續傳；`media_key`（Document/Photo ID）身份去重 + SHA-256 內容去重雙保險 |
+| 媒體下載 | gotd/td 併發分塊下載（含 `eofAwareClient` 防 `OFFSET_INVALID`、動態分塊執行緒與全域 RPC 限流）；`.part` 斷點續傳；`media_key`（Document/Photo ID）身份去重 + SHA-256 內容去重雙保險；支援 **Helper Bots + 中轉頻道**單檔多路分塊加速（遇禁轉頻道自動回退） |
+| 流式直傳 | 支援 `stream=true` 單檔邊下邊傳（`rclone rcat`），零磁碟落地，不佔本機空間 |
+| 元資料歸檔 | 可選自動輸出 `.meta.json` Sidecar（含來源訊息、原帖連結、`#hashtag` 標籤與雜湊），並與媒體檔一併上傳至 Rclone，Web 詳情頁可直接檢視 |
+| 檔名模板與衝突策略 | 自訂檔名模板（`{date}`/`{time}`/`{msg_id}`/`{name}`/`{ext}`/`{caption}`）與三種衝突策略（`rename` / `overwrite` / `skip`） |
 | 連結下載 | 貼 `t.me/...` 連結即解析（公開 username 經 resolveUsername、私有 `c/<id>` 直查）；解析後由使用者**手動勾選**下載範圍：訊息媒體 / 評論區 / 訊息＋評論區（**單一任務**混合兩個 peer，產物落同一資料夾） / 壓縮文件（下載後解壓），程式不自行判斷；**轉發消息**顯示 fwd 溯源並可**反查原消息與原帖評論區**（原頻道可達時）；**相冊組**自動探測整組消息 ID 支援下載整組 |
+| 外部下載源 | 內建 **yt-dlp**（含安全旗標黑名單與多代理自動輪換）、**安全 HTTP 直鏈**（SSRF 防護 + `.part` Range 續傳）與 **Aria2 JSON-RPC**（支援磁力連結與直鏈），並無縫銜接解壓與 Rclone 上傳 |
+| JS 解析器插件 | 內建純 Go 沙盒（`goja`，零 CGO），相容 ABI v1（`registerParser` / `ghttp` / `console`），15 秒執行逾時保護，內建 FxTwitter 範例，支援 Web 即時試跑與一鍵建任務 |
 | Telegraph 圖片 | 貼 `telegra.ph/<頁面>` 連結，經官方 `api.telegra.ph/getPage` 解析頁面並下載**全部圖片**（jpg/png/gif/webp）；不需 Telegram 帳號，`.part` 續傳 + SHA-256 去重，可選下載後上傳 |
 | 目標資料夾 | `config.dest_name` 將產物落入 `files/<名稱>/`；去重命中時複製既有檔案而非重新下載，確保檔案確實落在指定資料夾 |
 | 壓縮包處理 | Magic Bytes 實際格式判定（ZIP/7Z/RAR5）；7zz 解壓；密碼庫（AES-GCM 落庫）；Zip Slip / Zip Bomb 兩層防護；保守失敗分類 |
-| 雲端上傳 | rclone 雙模式（`user_config` / `isolated`）；Web 端內建**可視化 rclone 配置編輯器**（10 種雲端模板、敏感欄位脫敏與留空保秘、`rclone obscure` 自動混淆、原始 INI 編輯、`.bak` 原子備份、一鍵連通性測試）；NDJSON 結構化進度；內建 hash 校驗；上傳併發 1–16 |
+| 雲端上傳與跨雲互傳 | rclone 雙模式（`user_config` / `isolated`）；Web 端內建**可視化 rclone 配置編輯器**、**遠端目錄瀏覽器**（`rclone lsjson`）與**跨 Remote 互傳**（`rclone copy` + 正則過濾）；NDJSON 結構化進度；內建 hash 校驗；上傳併發 1–16 |
+| 自動分類規則引擎 | 支援 `filename_regex`、`message_regex`、`is_album`（含 `NEW-FOR-ALBUM` 相冊獨立子目錄）依優先級路由至指定 Rclone Remote／路徑，並支援一鍵匯入 5 大預設分類 |
+| Telegram Bot 遙控 | 官方 Bot API 長輪詢入口（不干擾 UserBot MTProto）：管理員白名單、「轉發即歸檔」、傳連結彈出內聯按鈕、指令（`/status` `/tasks` `/rules` `/watch` `/transfer`）與任務終態主動推播 |
+| 生命週期通知 | 支援 HTTP Webhook（HMAC-SHA256 簽章）與本機 Exec Hook，於任務完成／失敗／暫停／監聽觸發時異步派發 |
 | 純上傳任務 | 對已完成 / 失敗任務的全部產物另建 upload 型任務，Claim 直接進 UPLOADING（**絕不重新下載**）；**預設保留本地產物**（`keep_local=true`），用於補傳或更換目標 |
 | 本地檔案管理 | 列出本地產物與上傳狀態；預設僅清理「已上傳成功」的檔案，亦可由使用者經**額外二次確認**強制刪除未上傳檔案。路徑白名單（含父目錄符號連結防逃逸）+ 進行中任務引用保護 + 預覽（dry-run）+ 顯式確認，程式絕不自動清理 |
-| 頻道監聽 | 依自訂頻率輪詢追蹤指定頻道（支援 `@username`、`https://t.me/...`、`channel:<id>`），以水位線游標增量掃描新媒體並自動建立下載／解壓／上傳任務；支援手動立即檢查與啟停 |
+| 頻道監聽 | 依自訂頻率輪詢追蹤指定頻道（支援 `@username`、`https://t.me/...`、`channel:<id>`），支援**正文正則過濾**（`message_regex`）與可選**即時 MTProto 推送模式**（5 秒防抖 + 定時輪詢雙保險），以水位線游標增量掃描並自動套用分類規則 |
+| 線上自我更新 | Web 設定頁一鍵檢查 GitHub Releases 最新版本，強制校驗 GitHub 原生 SHA-256 Digest 後原子替換二進位並重啟 |
 | 任務系統 | SQLite 狀態機；階段獨立恢復（**上傳失敗絕不重新下載**）；任務指紋防重複；Pause/Cancel 即時中斷在途 Worker；跨磁碟原子搬移回退；磁碟空間不足暫停（非失敗）；Scheduler daemon |
 | 多賬號分流 | 賬號卡片化管理（每卡獨立加密 session、可單獨 API 憑證、獨立 `account_chats` access_hash 映射）；下載任務在啟用賬號間**逐任務輪詢**，攤平單賬號 API 調用量避免封號；手機號 / QR / tdata（支援多賬號 tdata 一次匯入）皆建新卡 |
-| Web UI | HttpOnly Cookie + CSRF + 登入限流；手機號 / QR 掃碼 / tdata 匯入三種登入；淺 / 深主題；模態彈窗式任務操作；總覽 / 帳號（卡片）/ 頻道監聽 / 任務 / 壓縮包 / 上傳 / 本地檔案 / 設定 / 日誌（按頁懶載入切分） |
+| Web UI | HttpOnly Cookie + CSRF + 登入限流；手機號 / QR 掃碼 / tdata 匯入三種登入；淺 / 深主題；模態彈窗式任務操作；總覽 / Telegram / 頻道監聽 / 任務 / 壓縮包 / 上傳 / 自動化與插件 / 本地檔案 / 設定 / 日誌（按頁懶載入切分） |
 
 ## 快速開始
 

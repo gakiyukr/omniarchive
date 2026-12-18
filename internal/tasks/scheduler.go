@@ -211,7 +211,7 @@ func (s *Scheduler) releaseInFlight(id int64) {
 func (s *Scheduler) pendingCandidates(ctx context.Context, canFetch bool, limit int) []int64 {
 	query := "SELECT id FROM tasks WHERE status = 'pending'"
 	if !canFetch {
-		query += " AND type IN ('telegraph','upload')"
+		query += " AND type IN ('telegraph','upload','transfer','ytdlp','direct_link','aria2')"
 	}
 	query += " ORDER BY created_at LIMIT ?"
 	rows, err := s.svc.db.QueryContext(ctx, query, limit)

@@ -4,6 +4,7 @@ import { Account, api, ChatRow, fmtTime } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import { notify } from "../components/toast-provider";
+import HelperBotsSection from "./HelperBotsSection";
 
 // Telegram 頁：賬號卡片（多賬號管理）→「+ 新增賬號」登入（手機號+SMS+2FA
 // 或掃碼或 tdata）→ 聊天列表。每張卡片一個 Telegram 賬號（獨立 session），
@@ -161,6 +162,9 @@ export default function TelegramPage() {
 
           {/* 聊天列表（全域，取自有權限訪問的賬號） */}
           {accounts.some((a) => a.enabled) && <ChatList onLoggedOut={reload} />}
+
+          {/* Helper Bots 中轉加速池 */}
+          <HelperBotsSection />
         </section>
     </div>
   );

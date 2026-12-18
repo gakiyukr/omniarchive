@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@heroui/react/button";
 import { Card } from "@heroui/react/card";
-import { RefreshCw, RotateCcw, Upload } from "lucide-react";
+import { ArrowRightLeft, FolderOpen, RefreshCw, RotateCcw, Upload } from "lucide-react";
 import { api, humanBytes, UploadRow } from "../api";
 import { StatusChip } from "../components/chip";
+import Modal, { Field, inputClass, primaryBtn, secondaryBtn } from "../components/Modal";
+import RcloneBrowserModal from "../components/RcloneBrowserModal";
 import { Table } from "../components/table-lazy";
 import { notify } from "../components/toast-provider";
 import { Input } from "../components/ui/input";
@@ -27,6 +29,12 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
   const [path, setPath] = useState("");
   const [folder, setFolder] = useState("");
   const [busy, setBusy] = useState(false);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferSrc, setTransferSrc] = useState("");
+  const [transferDst, setTransferDst] = useState("");
+  const [transferFilter, setTransferFilter] = useState("");
+  const [transferBrowseSide, setTransferBrowseSide] = useState<"src" | "dst" | null>(null);
 
   useEffect(() => {
     api
@@ -74,13 +82,47 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
     ...remotes.map((r) => ({ value: r, label: r })),
   ];
 
+  const createTransfer = async () => {
+    if (!transferSrc.trim() || !transferDst.trim()) {
+      notify.error("請填寫來源與目的 remote:路徑");
+      return;
+    }
+    setBusy(true);
+    try {
+      const t = await api.post<{ id: number }>("/api/rclone/transfer", {
+        source_remote: transferSrc.trim(),
+        target_remote: transferDst.trim(),
+        filter: transferFilter.trim(),
+      });
+      notify.success(`跨雲互傳任務 #${t.id} 已排入佇列`);
+      setTransferOpen(false);
+      setTransferSrc("");
+      setTransferDst("");
+      setTransferFilter("");
+    } catch (e: any) {
+      notify.error(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <Card className="border border-line bg-panel">
-      <Card.Header>
-        <Card.Title className="text-sm font-medium">上傳目標（預設）</Card.Title>
-        <Card.Description className="text-xs text-dim">
-          選擇下方已設定的 rclone Remote 作為新任務與補上傳的預設目標；上傳時會建立與本機下載資料夾同名的目錄，不另加任務號層級。
-        </Card.Description>
+      <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-2">
+        <div>
+          <Card.Title className="text-sm font-medium">上傳目標（預設）</Card.Title>
+          <Card.Description className="text-xs text-dim">
+            選擇下方已設定的 rclone Remote 作為新任務與補上傳的預設目標；支援可視化瀏覽遠端目錄與跨 Remote 互傳。
+          </Card.Description>
+        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          onPress={() => setTransferOpen(true)}
+        >
+          <ArrowRightLeft className="h-3.5 w-3.5" />
+          <span>跨雲互傳（rclone copy）</span>
+        </Button>
       </Card.Header>
       <Card.Content className="p-4 text-sm">
         <div className="flex flex-row flex-wrap items-center gap-2">
@@ -96,6 +138,15 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
             value={path}
             onChange={(e) => setPath(e.target.value)}
           />
+          <Button
+            variant="secondary"
+            size="sm"
+            isDisabled={remotes.length === 0}
+            onPress={() => setBrowserOpen(true)}
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>瀏覽目錄</span>
+          </Button>
           <Input
             className="w-56"
             placeholder="資料夾名（選填；留空 = 與本機同名）"
@@ -107,6 +158,105 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
           </Button>
         </div>
       </Card.Content>
+
+      {/* 預設目標目錄瀏覽器 */}
+      <RcloneBrowserModal
+        open={browserOpen}
+        onClose={() => setBrowserOpen(false)}
+        remotes={remotes}
+        initialRemote={remote || remotes[0] || ""}
+        initialPath={path}
+        title="選擇預設上傳遠端目錄"
+        onSelect={(r, p) => {
+          setRemote(r);
+          setPath(p);
+        }}
+      />
+
+      {/* 跨 Remote 互傳彈窗 */}
+      <Modal
+        open={transferOpen}
+        onClose={() => setTransferOpen(false)}
+        title="Rclone 跨雲互傳（remote → remote）"
+        subtitle="直接以 rclone copy 在兩個遠端儲存之間複製檔案，不經 Telegram 也不佔用磁碟空間。"
+        footer={
+          <>
+            <button
+              type="button"
+              className={secondaryBtn}
+              onClick={() => setTransferOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              className={primaryBtn}
+              onClick={createTransfer}
+            >
+              {busy ? "建立中…" : "開始跨雲互傳"}
+            </button>
+          </>
+        }
+      >
+        <Field label="來源目標（remote:path）">
+          <div className="flex gap-2">
+            <input
+              className={inputClass}
+              value={transferSrc}
+              onChange={(e) => setTransferSrc(e.target.value)}
+              placeholder="例如：cloudA:archive/source"
+            />
+            <button
+              type="button"
+              className={`${secondaryBtn} shrink-0 text-xs`}
+              onClick={() => setTransferBrowseSide("src")}
+            >
+              瀏覽
+            </button>
+          </div>
+        </Field>
+        <Field label="目的目標（remote:path）">
+          <div className="flex gap-2">
+            <input
+              className={inputClass}
+              value={transferDst}
+              onChange={(e) => setTransferDst(e.target.value)}
+              placeholder="例如：cloudB:backup/target"
+            />
+            <button
+              type="button"
+              className={`${secondaryBtn} shrink-0 text-xs`}
+              onClick={() => setTransferBrowseSide("dst")}
+            >
+              瀏覽
+            </button>
+          </div>
+        </Field>
+        <Field
+          label="檔名正則過濾（選填，對應 rclone --include-from / 正則篩選）"
+          hint="留空代表複製來源目錄內全部檔案"
+        >
+          <input
+            className={inputClass}
+            value={transferFilter}
+            onChange={(e) => setTransferFilter(e.target.value)}
+            placeholder={`例如：\\.(mp4|mkv)$`}
+          />
+        </Field>
+      </Modal>
+
+      <RcloneBrowserModal
+        open={transferBrowseSide !== null}
+        onClose={() => setTransferBrowseSide(null)}
+        remotes={remotes}
+        title={transferBrowseSide === "src" ? "選擇來源遠端目錄" : "選擇目的遠端目錄"}
+        onSelect={(r, p) => {
+          const val = `${r}:${p}`;
+          if (transferBrowseSide === "src") setTransferSrc(val);
+          if (transferBrowseSide === "dst") setTransferDst(val);
+        }}
+      />
     </Card>
   );
 }

@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/tg-archive/internal/notify"
+	"github.com/gakiyukr/tg-archive/internal/rules"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
 )
@@ -43,6 +46,8 @@ type Monitor struct {
 	PasswordMode    string   `json:"password_mode"`
 	PasswordIDs     []int64  `json:"password_ids"`
 	MediaKinds      []string `json:"media_kinds"`
+	MessageRegex    string   `json:"message_regex"`
+	Realtime        bool     `json:"realtime"`
 	LastCheckedAt   int64    `json:"last_checked_at"`
 	LastTaskID      int64    `json:"last_task_id"`
 	LastError       string   `json:"last_error"`
@@ -62,6 +67,8 @@ type CreateMonitorParams struct {
 	PasswordMode    string   `json:"password_mode"`
 	PasswordIDs     []int64  `json:"password_ids"`
 	MediaKinds      []string `json:"media_kinds"`
+	MessageRegex    string   `json:"message_regex"`
+	Realtime        bool     `json:"realtime"`
 	StartFromLatest *bool    `json:"start_from_latest"`
 }
 
@@ -77,6 +84,8 @@ type UpdateMonitorParams struct {
 	PasswordMode    *string  `json:"password_mode"`
 	PasswordIDs     []int64  `json:"password_ids"`
 	MediaKinds      []string `json:"media_kinds"`
+	MessageRegex    *string  `json:"message_regex"`
+	Realtime        *bool    `json:"realtime"`
 }
 
 // MonitorService 管理頻道監聽規則，並定期增量掃描新媒體自動建任務。
@@ -88,6 +97,8 @@ type MonitorService struct {
 	// fallbackProvider 動態解析全域憑證（Web 設定頁熱更新免重啟）；
 	// 非 nil 時優先於 fallbackMgr。
 	fallbackProvider func(ctx context.Context) (*telegram.Manager, error)
+	rulesSvc         *rules.Service
+	notifier         *notify.Service
 	log              *slog.Logger
 
 	checkMu sync.Mutex // 避免手動觸發與背景輪詢同時檢查同一監聽游標
@@ -118,12 +129,23 @@ func (s *MonitorService) SetFallbackManagerProvider(provider func(ctx context.Co
 	s.fallbackProvider = provider
 }
 
+// SetRuleService 注入自動分類規則引擎（監聽建任務時可依檔名／正文自動路由）。
+func (s *MonitorService) SetRuleService(rs *rules.Service) {
+	s.rulesSvc = rs
+}
+
+// SetNotifier 注入通知派發器（監聽命中建立任務時推送 monitor_triggered 事件）。
+func (s *MonitorService) SetNotifier(n *notify.Service) {
+	s.notifier = n
+}
+
 // List 回傳所有頻道監聽規則（依建立時間降序）。
 func (s *MonitorService) List(ctx context.Context) ([]Monitor, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT
 		id, peer_type, peer_id, title, username, enabled, interval_seconds,
 		last_message_id, dest_name, target_remote, auto_upload, keep_local,
 		extract, password_mode, password_ids, media_kinds,
+		COALESCE(message_regex,''), COALESCE(realtime,0),
 		last_checked_at, last_task_id, last_error, created_at, updated_at
 		FROM channel_monitors ORDER BY id DESC`)
 	if err != nil {
@@ -148,6 +170,7 @@ func (s *MonitorService) Get(ctx context.Context, id int64) (Monitor, error) {
 		id, peer_type, peer_id, title, username, enabled, interval_seconds,
 		last_message_id, dest_name, target_remote, auto_upload, keep_local,
 		extract, password_mode, password_ids, media_kinds,
+		COALESCE(message_regex,''), COALESCE(realtime,0),
 		last_checked_at, last_task_id, last_error, created_at, updated_at
 		FROM channel_monitors WHERE id = ?`, id)
 	m, err := scanMonitorRow(row)
@@ -219,16 +242,22 @@ func (s *MonitorService) Create(ctx context.Context, p CreateMonitorParams) (Mon
 
 	pwJSON, _ := json.Marshal(nonNilInt64s(p.PasswordIDs))
 	kindsJSON, _ := json.Marshal(nonNilStrings(p.MediaKinds))
+	msgRegex := strings.TrimSpace(p.MessageRegex)
+	if msgRegex != "" {
+		if _, err := regexp.Compile(msgRegex); err != nil {
+			return Monitor{}, fmt.Errorf("正文正則過濾無效：%w", err)
+		}
+	}
 	now := time.Now().UnixMilli()
 
 	res, err := s.db.ExecContext(ctx, `INSERT INTO channel_monitors
 		(peer_type, peer_id, title, username, enabled, interval_seconds, last_message_id,
 		 dest_name, target_remote, auto_upload, keep_local, extract, password_mode,
-		 password_ids, media_kinds, last_checked_at, last_task_id, last_error, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?)`,
+		 password_ids, media_kinds, message_regex, realtime, last_checked_at, last_task_id, last_error, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?)`,
 		string(peer.Type), peer.ID, title, username, interval, lastMsgID,
 		destName, normalizeRemoteSpec(p.TargetRemote), boolInt(autoUpload), boolInt(keepLocal),
-		boolInt(p.Extract), pwMode, string(pwJSON), string(kindsJSON), now, now)
+		boolInt(p.Extract), pwMode, string(pwJSON), string(kindsJSON), msgRegex, boolInt(p.Realtime), now, now)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return Monitor{}, fmt.Errorf("該頻道（%s）已在監聽列表中", peer.Ref())
@@ -285,6 +314,18 @@ func (s *MonitorService) Update(ctx context.Context, id int64, p UpdateMonitorPa
 	if p.MediaKinds != nil {
 		m.MediaKinds = p.MediaKinds
 	}
+	if p.MessageRegex != nil {
+		reStr := strings.TrimSpace(*p.MessageRegex)
+		if reStr != "" {
+			if _, err := regexp.Compile(reStr); err != nil {
+				return Monitor{}, fmt.Errorf("正文正則過濾無效：%w", err)
+			}
+		}
+		m.MessageRegex = reStr
+	}
+	if p.Realtime != nil {
+		m.Realtime = *p.Realtime
+	}
 
 	pwJSON, _ := json.Marshal(nonNilInt64s(m.PasswordIDs))
 	kindsJSON, _ := json.Marshal(nonNilStrings(m.MediaKinds))
@@ -292,11 +333,11 @@ func (s *MonitorService) Update(ctx context.Context, id int64, p UpdateMonitorPa
 	_, err = s.db.ExecContext(ctx, `UPDATE channel_monitors SET
 		enabled = ?, interval_seconds = ?, dest_name = ?, target_remote = ?,
 		auto_upload = ?, keep_local = ?, extract = ?, password_mode = ?,
-		password_ids = ?, media_kinds = ?, updated_at = ?
+		password_ids = ?, media_kinds = ?, message_regex = ?, realtime = ?, updated_at = ?
 		WHERE id = ?`,
 		boolInt(m.Enabled), m.IntervalSeconds, m.DestName, m.TargetRemote,
 		boolInt(m.AutoUpload), boolInt(m.KeepLocal), boolInt(m.Extract), m.PasswordMode,
-		string(pwJSON), string(kindsJSON), now, id)
+		string(pwJSON), string(kindsJSON), m.MessageRegex, boolInt(m.Realtime), now, id)
 	if err != nil {
 		return Monitor{}, err
 	}
@@ -372,6 +413,7 @@ func (s *MonitorService) checkDue(ctx context.Context) {
 		id, peer_type, peer_id, title, username, enabled, interval_seconds,
 		last_message_id, dest_name, target_remote, auto_upload, keep_local,
 		extract, password_mode, password_ids, media_kinds,
+		COALESCE(message_regex,''), COALESCE(realtime,0),
 		last_checked_at, last_task_id, last_error, created_at, updated_at
 		FROM channel_monitors
 		WHERE enabled = 1 AND (? - last_checked_at) >= interval_seconds * 1000
@@ -446,7 +488,7 @@ func (s *MonitorService) checkOne(ctx context.Context, m Monitor) (int, int64, e
 		return 0, 0, err
 	}
 
-	filtered := filterMonitorRows(rows, m.MediaKinds)
+	filtered := filterMonitorRows(rows, m.MediaKinds, m.MessageRegex)
 	var taskID int64
 	if len(filtered) > 0 {
 		if err := s.saveMonitorMessages(ctx, peer, filtered); err != nil {
@@ -458,11 +500,38 @@ func (s *MonitorService) checkOne(ctx context.Context, m Monitor) (int, int64, e
 			msgIDs = append(msgIDs, r.MessageID)
 		}
 		taskType := tasks.TypeMediaDownload
-		if m.Extract {
-			taskType = tasks.TypeArchive
-		}
+		extract := m.Extract
+		keepLocal := m.KeepLocal
+		streamMode := false
+		destName := m.DestName
 		targetRemote := normalizeRemoteSpec(m.TargetRemote)
 		autoUpload := m.AutoUpload
+
+		// 若配置了分類規則引擎，依首筆新訊息特徵嘗試自動路由覆寫
+		if s.rulesSvc != nil {
+			first := filtered[0]
+			if mr, ok, _ := s.rulesSvc.Match(ctx, rules.MatchInput{
+				FileName:       first.FileName,
+				MessageText:    first.Text,
+				IsAlbum:        first.MediaGroupID != "",
+				AlbumGroupName: destName,
+			}); ok && mr != nil {
+				if mr.TargetRemote != "" {
+					targetRemote = normalizeRemoteSpec(mr.TargetRemote + ":" + mr.TargetPath)
+					autoUpload = true
+				} else if mr.TargetPath != "" {
+					destName = mr.TargetPath
+				}
+				if mr.Extract {
+					extract = true
+				}
+				keepLocal = mr.KeepLocal
+				streamMode = mr.Stream
+			}
+		}
+		if extract {
+			taskType = tasks.TypeArchive
+		}
 		if autoUpload && targetRemote == "" {
 			targetRemote = s.defaultRemoteTarget(ctx)
 			if targetRemote == "" {
@@ -476,11 +545,12 @@ func (s *MonitorService) checkOne(ctx context.Context, m Monitor) (int, int64, e
 			Config: tasks.Config{
 				TargetRemote: targetRemote,
 				AutoUpload:   autoUpload,
-				KeepLocal:    m.KeepLocal,
-				Extract:      m.Extract,
+				KeepLocal:    keepLocal,
+				Extract:      extract,
+				Stream:       streamMode,
 				PasswordMode: m.PasswordMode,
 				PasswordIDs:  m.PasswordIDs,
-				DestName:     m.DestName,
+				DestName:     destName,
 			},
 		})
 		if terr != nil {
@@ -496,6 +566,17 @@ func (s *MonitorService) checkOne(ctx context.Context, m Monitor) (int, int64, e
 			taskID = t.ID
 			s.log.Info("頻道監聽發現新媒體並已建立任務",
 				"monitor_id", m.ID, "title", m.Title, "new_messages", len(filtered), "task_id", taskID)
+			if s.notifier != nil {
+				s.notifier.Dispatch(notify.Event{
+					Type:       notify.EventMonitorTriggered,
+					TaskID:     taskID,
+					TaskType:   string(taskType),
+					Title:      m.Title,
+					Status:     "pending",
+					TotalItems: len(filtered),
+					Message:    fmt.Sprintf("頻道「%s」偵測到 %d 個新媒體，已建立任務 #%d", m.Title, len(filtered), taskID),
+				})
+			}
 		}
 	}
 
@@ -767,9 +848,10 @@ func (s *MonitorService) defaultRemoteTarget(ctx context.Context) string {
 	return remote + ":" + path
 }
 
-func filterMonitorRows(rows []telegram.MessageRow, kinds []string) []telegram.MessageRow {
-	if len(kinds) == 0 {
-		return rows
+func filterMonitorRows(rows []telegram.MessageRow, kinds []string, msgRegex string) []telegram.MessageRow {
+	var re *regexp.Regexp
+	if strings.TrimSpace(msgRegex) != "" {
+		re, _ = regexp.Compile(msgRegex)
 	}
 	allow := make(map[string]bool, len(kinds))
 	for _, k := range kinds {
@@ -777,11 +859,18 @@ func filterMonitorRows(rows []telegram.MessageRow, kinds []string) []telegram.Me
 			allow[k] = true
 		}
 	}
+	if len(allow) == 0 && re == nil {
+		return rows
+	}
 	out := make([]telegram.MessageRow, 0, len(rows))
 	for _, r := range rows {
-		if allow[r.MediaType] {
-			out = append(out, r)
+		if len(allow) > 0 && !allow[r.MediaType] {
+			continue
 		}
+		if re != nil && !re.MatchString(r.Text) {
+			continue
+		}
+		out = append(out, r)
 	}
 	return out
 }
@@ -795,12 +884,14 @@ func scanMonitorRow(rs rowScanner) (Monitor, error) {
 		m                  Monitor
 		enabled, autoUp    int
 		keepLocal, extract int
+		realtime           int
 		pwJSON, kindsJSON  string
 	)
 	err := rs.Scan(
 		&m.ID, &m.PeerType, &m.PeerID, &m.Title, &m.Username, &enabled, &m.IntervalSeconds,
 		&m.LastMessageID, &m.DestName, &m.TargetRemote, &autoUp, &keepLocal,
 		&extract, &m.PasswordMode, &pwJSON, &kindsJSON,
+		&m.MessageRegex, &realtime,
 		&m.LastCheckedAt, &m.LastTaskID, &m.LastError, &m.CreatedAt, &m.UpdatedAt,
 	)
 	if err != nil {
@@ -810,6 +901,7 @@ func scanMonitorRow(rs rowScanner) (Monitor, error) {
 	m.AutoUpload = autoUp != 0
 	m.KeepLocal = keepLocal != 0
 	m.Extract = extract != 0
+	m.Realtime = realtime != 0
 	_ = json.Unmarshal([]byte(pwJSON), &m.PasswordIDs)
 	_ = json.Unmarshal([]byte(kindsJSON), &m.MediaKinds)
 	if m.PasswordIDs == nil {

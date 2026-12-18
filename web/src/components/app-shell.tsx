@@ -13,6 +13,7 @@ import {
   ScrollText,
   Send,
   Settings,
+  Sparkles,
   Sun,
   UserCheck,
   X,
@@ -27,6 +28,7 @@ export type Page =
   | "tasks"
   | "archives"
   | "uploads"
+  | "automation"
   | "localfiles"
   | "settings"
   | "logs";
@@ -38,6 +40,7 @@ export const NAV_ITEMS: { key: Page; label: string; icon: typeof LayoutDashboard
   { key: "tasks", label: "任務", icon: ListTodo },
   { key: "archives", label: "壓縮包與密碼", icon: Archive },
   { key: "uploads", label: "上傳", icon: CloudUpload },
+  { key: "automation", label: "自動化與插件", icon: Sparkles },
   { key: "localfiles", label: "本地檔案", icon: HardDrive },
   { key: "settings", label: "設定", icon: Settings },
   { key: "logs", label: "日誌", icon: ScrollText },

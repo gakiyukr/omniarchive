@@ -8,6 +8,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -146,6 +147,24 @@ func Decrypt(key [KeySize]byte, data []byte) ([]byte, error) {
 	}
 	nonce, ciphertext := data[:gcm.NonceSize()], data[gcm.NonceSize():]
 	return gcm.Open(nil, nonce, ciphertext, nil)
+}
+
+// EncryptBase64 加密後以標準 Base64 字串回傳，便於存入文字設定欄位。
+func EncryptBase64(key [KeySize]byte, plaintext []byte) (string, error) {
+	enc, err := Encrypt(key, plaintext)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(enc), nil
+}
+
+// DecryptBase64 解碼標準 Base64 密文字串並解密。
+func DecryptBase64(key [KeySize]byte, encoded string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("crypt: Base64 解碼失敗: %w", err)
+	}
+	return Decrypt(key, raw)
 }
 
 func newGCM(key [KeySize]byte) (cipher.AEAD, error) {

@@ -5,6 +5,10 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
   archive: "壓縮包",
   telegraph: "Telegraph 圖集",
   upload: "補上傳",
+  transfer: "跨雲互傳",
+  ytdlp: "yt-dlp 音視頻",
+  direct_link: "HTTP 直鏈",
+  aria2: "Aria2 下載",
 };
 
 export const PHASE_LABELS: Record<string, string> = {

@@ -66,15 +66,19 @@ func TestMonitorServiceCRUDAndFilter(t *testing.T) {
 		t.Fatalf("Toggle(false) 失敗: %v", err)
 	}
 
-	// 測試媒體過濾
+	// 測試媒體過濾與正文正則過濾
 	rows := []telegram.MessageRow{
-		{MessageID: 51, MediaType: "photo"},
-		{MessageID: 52, MediaType: "document"},
-		{MessageID: 53, MediaType: "video"},
+		{MessageID: 51, MediaType: "photo", Text: "#動畫 截圖"},
+		{MessageID: 52, MediaType: "document", Text: "附件"},
+		{MessageID: 53, MediaType: "video", Text: "#實況 錄影"},
 	}
-	filtered := filterMonitorRows(rows, updated.MediaKinds)
+	filtered := filterMonitorRows(rows, updated.MediaKinds, "")
 	if len(filtered) != 2 || filtered[0].MessageID != 51 || filtered[1].MessageID != 53 {
 		t.Errorf("媒體過濾結果不符: %+v", filtered)
+	}
+	regexFiltered := filterMonitorRows(rows, updated.MediaKinds, `#動畫`)
+	if len(regexFiltered) != 1 || regexFiltered[0].MessageID != 51 {
+		t.Errorf("正文正則過濾結果不符: %+v", regexFiltered)
 	}
 
 	// 測試 saveMonitorMessages 落庫

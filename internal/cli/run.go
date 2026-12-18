@@ -10,9 +10,14 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gakiyukr/tg-archive/internal/bot"
+	"github.com/gakiyukr/tg-archive/internal/notify"
+	"github.com/gakiyukr/tg-archive/internal/plugins"
+	"github.com/gakiyukr/tg-archive/internal/rules"
 	"github.com/gakiyukr/tg-archive/internal/server"
 	"github.com/gakiyukr/tg-archive/internal/service"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
+	"github.com/gakiyukr/tg-archive/internal/telegram"
 )
 
 // newRunCmd 以 daemon 模式運行任務調度器（--web 同時啟動 Web UI）。
@@ -62,6 +67,36 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 
 			svc := tasks.NewService(app.DB)
 			pwSvc := service.NewPasswordService(app.DB, app.Key, app.Log)
+			rulesSvc := rules.NewService(app.DB)
+			pluginsSvc := plugins.NewService(app.DB, app.Log)
+			helperBotsSvc := service.NewHelperBotService(app.DB, app.Key)
+			notifierSvc := notify.NewService(app.DB, app.Key, app.Log)
+
+			// 掛載任務狀態轉移事件 → Webhook / Exec Hook / Telegram Bot 通知
+			svc.SetTransitionHook(func(t *tasks.Task, to tasks.Status, errMsg string) {
+				var evType string
+				switch to {
+				case tasks.StatusCompleted:
+					evType = notify.EventTaskCompleted
+				case tasks.StatusFailed:
+					evType = notify.EventTaskFailed
+				case tasks.StatusPaused:
+					evType = notify.EventTaskPaused
+				default:
+					return
+				}
+				notifierSvc.Dispatch(notify.Event{
+					Type:        evType,
+					TaskID:      t.ID,
+					TaskType:    string(t.Type),
+					Title:       t.Title,
+					Status:      string(to),
+					DoneItems:   t.DoneItems,
+					TotalItems:  t.TotalItems,
+					FailedItems: t.FailedItems,
+					Error:       errMsg,
+				})
+			})
 
 			worker := tasks.NewWorker(dynFetcher, svc, tasks.WorkerOptions{
 				DownloadsDir:   app.Cfg.Paths.Downloads,
@@ -77,6 +112,7 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				MinFreeSpace:   app.Cfg.Limits.MinFreeSpaceMB << 20,
 				Upload:         app.uploadConfig(),
 				Accounts:       accountPool,
+				RelayProvider:  helperBotsSvc.RelayOptions,
 			})
 
 			scheduler := tasks.NewScheduler(nil, svc, tasks.SchedulerOptions{
@@ -99,10 +135,46 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			// 頻道增量監聽背景輪詢（到期即掃描並自動建任務下載與上傳）
+			// 頻道增量監聽背景輪詢 + 即時 MTProto 推送監聽
 			monitorSvc := service.NewMonitorService(app.DB, svc, accountPool, nil, app.Log)
 			monitorSvc.SetFallbackManagerProvider(dynFetcher.manager)
+			monitorSvc.SetRuleService(rulesSvc)
+			monitorSvc.SetNotifier(notifierSvc)
 			go monitorSvc.RunPoller(ctx)
+			go monitorSvc.RunRealtime(ctx)
+
+			// Telegram Bot 遙控器與即時任務通知
+			botCtrl := bot.NewController(bot.Deps{
+				DB:       app.DB,
+				Key:      app.Key,
+				Tasks:    svc,
+				Rules:    rulesSvc,
+				Monitors: monitorSvc,
+				Plugins:  pluginsSvc,
+				LinkScanner: func(lctx context.Context, rawLink string) (*service.LinkScanResult, error) {
+					var (
+						accID int64
+						mgr   *telegram.Manager
+					)
+					if id, f, err := accountPool.NextFetcher(lctx); err == nil && f != nil {
+						if m, ok := f.(*telegram.Manager); ok {
+							accID, mgr = id, m
+						}
+					}
+					if mgr == nil {
+						var err error
+						mgr, err = dynFetcher.manager(lctx)
+						if err != nil {
+							return nil, err
+						}
+						accID = 0
+					}
+					return service.NewScanServiceForAccount(accID, mgr, app.DB, app.Log).ResolveLink(lctx, rawLink)
+				},
+				Log: app.Log,
+			})
+			notifierSvc.AddListener(botCtrl.NotifyListener)
+			go botCtrl.Run(ctx)
 
 			// --web：同進程啟動 Web 服務（CLI 與 Web 共用 Service Layer）
 			if webEnabled {
@@ -112,6 +184,7 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				}
 				webServer.SetTaskService(svc)
 				webServer.SetMonitorService(monitorSvc)
+				webServer.SetAutomationServices(rulesSvc, pluginsSvc, helperBotsSvc, notifierSvc, botCtrl)
 				go func() {
 					if err := webServer.ListenAndServe(ctx); err != nil {
 						app.Log.Error("Web 服務異常", "error", err)

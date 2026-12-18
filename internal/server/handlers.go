@@ -109,11 +109,15 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 			AutoUpload *bool `json:"auto_upload"`
 			// KeepLocal 省略時預設 true：上傳成功不應自動刪除使用者已下載的
 			// 檔案，清理權交給「本地檔案」頁的顯式確認流程。
-			KeepLocal    *bool   `json:"keep_local"`
-			Extract      bool    `json:"extract"`
-			PasswordMode string  `json:"password_mode"`
-			PasswordIDs  []int64 `json:"password_ids"`
-			DestName     string  `json:"dest_name"`
+			KeepLocal        *bool   `json:"keep_local"`
+			Extract          bool    `json:"extract"`
+			PasswordMode     string  `json:"password_mode"`
+			PasswordIDs      []int64 `json:"password_ids"`
+			DestName         string  `json:"dest_name"`
+			Stream           bool    `json:"stream"`
+			SaveMetadata     bool    `json:"save_metadata"`
+			ConflictPolicy   string  `json:"conflict_policy"`
+			FilenameTemplate string  `json:"filename_template"`
 		} `json:"config"`
 	}
 	if err := readJSON(r, &req); err != nil {
@@ -171,13 +175,17 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		MessageIDs: req.MessageIDs,
 		Groups:     groups,
 		Config: tasks.Config{
-			TargetRemote: targetRemote,
-			AutoUpload:   autoUpload,
-			KeepLocal:    keepLocal,
-			Extract:      req.Config.Extract,
-			PasswordMode: req.Config.PasswordMode,
-			PasswordIDs:  req.Config.PasswordIDs,
-			DestName:     req.Config.DestName,
+			TargetRemote:     targetRemote,
+			AutoUpload:       autoUpload,
+			KeepLocal:        keepLocal,
+			Extract:          req.Config.Extract,
+			PasswordMode:     req.Config.PasswordMode,
+			PasswordIDs:      req.Config.PasswordIDs,
+			DestName:         req.Config.DestName,
+			Stream:           req.Config.Stream,
+			SaveMetadata:     req.Config.SaveMetadata,
+			ConflictPolicy:   req.Config.ConflictPolicy,
+			FilenameTemplate: req.Config.FilenameTemplate,
 		},
 	})
 	if errors.Is(err, tasks.ErrDuplicate) {
@@ -606,6 +614,22 @@ type settingsData struct {
 		// 以 CredentialStore（settings 優先）為準，與 Telegram 頁顯示一致
 		CredentialsSet bool `json:"credentials_set"`
 	} `json:"telegram"`
+	Archive struct {
+		SaveMetadata     bool   `json:"save_metadata"`
+		FilenameTemplate string `json:"filename_template"`
+		ConflictPolicy   string `json:"conflict_policy"`
+	} `json:"archive"`
+	Relay struct {
+		ChannelID    string `json:"channel_id"`
+		MinSizeMB    int64  `json:"min_size_mb"`
+		KeepMessages bool   `json:"keep_messages"`
+	} `json:"relay"`
+	External struct {
+		YtdlpPath    string `json:"ytdlp_path"`
+		YtdlpProxies string `json:"ytdlp_proxies"`
+		Aria2RPCURL  string `json:"aria2_rpc_url"`
+		Aria2HasSec  bool   `json:"aria2_has_secret"`
+	} `json:"external"`
 }
 
 // settingsView 以啟動配置為預設，再以 settings 表的熱更新值覆蓋。
@@ -651,6 +675,22 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.Limits.EventsRetentionDays = s.settingInt(ctx, "limits.events_retention_days", v.Limits.EventsRetentionDays)
 
 	v.Telegram.CredentialsSet = s.credStore.CredentialsSet(ctx)
+	v.Archive.SaveMetadata = strings.EqualFold(s.settingString(ctx, "archive.save_metadata"), "true")
+	v.Archive.FilenameTemplate = s.settingString(ctx, "archive.filename_template")
+	v.Archive.ConflictPolicy = s.settingString(ctx, "archive.conflict_policy")
+	if v.Archive.ConflictPolicy == "" {
+		v.Archive.ConflictPolicy = "rename"
+	}
+	v.Relay.ChannelID = s.settingString(ctx, "relay.channel_id")
+	v.Relay.MinSizeMB = s.settingInt64(ctx, "relay.min_size_mb", 50)
+	v.Relay.KeepMessages = strings.EqualFold(s.settingString(ctx, "relay.keep_messages"), "true")
+	v.External.YtdlpPath = s.settingString(ctx, "ytdlp.path")
+	if v.External.YtdlpPath == "" {
+		v.External.YtdlpPath = "yt-dlp"
+	}
+	v.External.YtdlpProxies = s.settingString(ctx, "ytdlp.proxies")
+	v.External.Aria2RPCURL = s.settingString(ctx, "aria2.rpc_url")
+	v.External.Aria2HasSec = s.settingString(ctx, "aria2.secret") != ""
 	return v
 }
 
@@ -759,6 +799,44 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		return decodeInt64(0, 0)
 	case "limits.events_retention_days":
 		return decodeInt64(1, 0)
+	case "archive.save_metadata", "relay.keep_messages":
+		var b bool
+		if err := json.Unmarshal(raw, &b); err == nil {
+			out, _ := json.Marshal(fmt.Sprint(b))
+			return string(out), nil
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil && (s == "true" || s == "false") {
+			out, _ := json.Marshal(s)
+			return string(out), nil
+		}
+		return "", fmt.Errorf("設定項 %q 必須為布林值 true/false", key)
+	case "archive.conflict_policy":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return "", fmt.Errorf("設定項 %q 必須為字串", key)
+		}
+		v = strings.TrimSpace(v)
+		if v != "" && v != "rename" && v != "overwrite" && v != "skip" {
+			return "", fmt.Errorf("設定項 %q 僅支援 rename / overwrite / skip", key)
+		}
+		out, _ := json.Marshal(v)
+		return string(out), nil
+	case "archive.filename_template", "relay.channel_id", "ytdlp.path", "aria2.rpc_url", "aria2.secret":
+		return decodeString(true)
+	case "ytdlp.proxies":
+		// 多行代理清單允許 \n，僅禁止 NUL 控制字元
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return "", fmt.Errorf("設定項 %q 必須為字串", key)
+		}
+		if strings.ContainsRune(v, '\x00') {
+			return "", fmt.Errorf("設定項 %q 不可包含控制字元", key)
+		}
+		out, _ := json.Marshal(strings.TrimSpace(v))
+		return string(out), nil
+	case "relay.min_size_mb":
+		return decodeInt64(1, 4096)
 	default:
 		return "", fmt.Errorf("不允許修改的設定項 %q", key)
 	}

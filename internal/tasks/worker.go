@@ -76,6 +76,8 @@ type Worker struct {
 
 	// accounts 為多賬號分流池（nil = 單賬號模式，下載一律用 mgr）。
 	accounts AccountPool
+	// relayProvider 提供中轉頻道與 Helper Bot 加速參數（nil = 停用中轉加速）。
+	relayProvider func(ctx context.Context) telegram.RelayOptions
 
 	// 上傳階段依賴（rclone 模板配置；任務 config 提供目標 remote）
 	uploadCfg upload.Config
@@ -112,6 +114,8 @@ type WorkerOptions struct {
 	Log            *slog.Logger
 	// Accounts 為多賬號分流池（nil = 單賬號，全部下載用 mgr）。
 	Accounts AccountPool
+	// RelayProvider 動態回傳 Helper Bot 中轉加速設定。
+	RelayProvider func(ctx context.Context) telegram.RelayOptions
 	// 上傳相關（rclone 模板；任務 config.target_remote 提供目標）
 	Upload upload.Config
 	// MinFreeSpace 為下載目錄最低可用空間（位元組；0 = 不檢查）
@@ -143,6 +147,7 @@ func NewWorker(mgr telegram.Fetcher, svc *Service, opt WorkerOptions) *Worker {
 		maxFileCount:      opt.MaxFileCount,
 		pw:                opt.Passwords,
 		accounts:          opt.Accounts,
+		relayProvider:     opt.RelayProvider,
 		uploadCfg:         opt.Upload,
 		minFreeSpace:      opt.MinFreeSpace,
 		allowedImageHosts: opt.AllowedImageHosts,
@@ -216,7 +221,7 @@ func (w *Worker) RunTask(ctx context.Context, taskID int64) error {
 		accountID int64
 		fetcher   telegram.Fetcher
 	)
-	if start == StatusDownloading && t.Type != TypeTelegraph {
+	if start == StatusDownloading && !isNonMTProtoTask(t.Type) {
 		accountID, fetcher, err = w.taskFetcher(runCtx, taskID)
 		if err != nil {
 			if runCtx.Err() != nil {
@@ -328,6 +333,10 @@ func (w *Worker) runDownloadPhase(ctx context.Context, taskID, accountID int64, 
 	// Telegraph 圖片為一般 HTTP 下載，不經 MTProto（無 peer / file_reference）
 	if t.Type == TypeTelegraph {
 		return w.runTelegraphDownloadPhase(ctx, t)
+	}
+	// 外部下載源（yt-dlp / HTTP 直鏈 / Aria2）不經 MTProto
+	if t.Type == TypeYtdlp || t.Type == TypeDirectLink || t.Type == TypeAria2 {
+		return w.runExternalDownloadPhase(ctx, t)
 	}
 	items, err := w.svc.Items(ctx, taskID, "")
 	if err != nil {
@@ -881,6 +890,9 @@ func hasUploadSource(item Item) bool {
 // runUploadPhase 執行上傳階段：rclone copyto（單檔）/ copy（解壓目錄）。
 // 上傳失敗僅重試上傳（item 保留 downloaded/extracted 產物，R1 保證不重下載）。
 func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
+	if t.Type == TypeTransfer {
+		return w.runTransferPhase(ctx, t)
+	}
 	items, err := w.svc.Items(ctx, t.ID, "")
 	if err != nil {
 		return err
@@ -1027,6 +1039,9 @@ func (w *Worker) effectiveUploadConfig(ctx context.Context) upload.Config {
 			cfg.Retries = n
 		}
 	}
+	if v, ok := read("archive.conflict_policy"); ok && v != "" {
+		cfg.ConflictPolicy = v
+	}
 	return cfg
 }
 
@@ -1133,6 +1148,11 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item) error {
 		if item.LocalPath != "" && item.ExtractedDir == "" {
 			w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
 		}
+	}
+
+	// 上傳成功：若同目錄有伴隨的 .meta.json 元資料檔，一併同步上傳
+	if !useCopyDir {
+		w.uploadMetadataSidecarIfPresent(ctx, client, src, dst)
 	}
 
 	return w.settleItem(ctx, item, ItemUpdate{Status: ItemDone})
@@ -1465,6 +1485,13 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 		})
 	}
 
+	// 3.5 流式直傳模式：若任務啟用 stream 且不保留本地、不需解壓，直接邊下邊傳 Rclone rcat
+	if taskObj, gerr := w.svc.Get(ctx, item.TaskID); gerr == nil {
+		if handled, serr := w.tryStreamDownloadUpload(ctx, fetcher, taskObj, item, info); handled {
+			return serr
+		}
+	}
+
 	// 4. .part 續傳：只信任與 .part 同目錄的連續前綴檢查點。gotd 多執行緒
 	//    寫入可能亂序使檔案大小超前於實際連續前綴；無檢查點（例如舊版殘留）
 	//    時必須從頭下載，絕不可沿用 DB part_offset 或 st.Size()。
@@ -1476,23 +1503,41 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 		}
 	}
 
-	// 5. 下載（gotd 斷點續傳 + 進度節流落庫）
-	err = fetcher.DownloadMedia(ctx, info, partPath, partOffset, w.threads,
-		func(done, total int64) {
-			_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
-				Status:        ItemDownloading,
-				PartOffset:    done,
-				HasPartOffset: true,
-			})
+	// 5. 下載（支援 Helper Bot 中轉多路加速 + gotd 斷點續傳 + 進度節流落庫）
+	progFn := func(done, total int64) {
+		_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{
+			Status:        ItemDownloading,
+			PartOffset:    done,
+			HasPartOffset: true,
 		})
+	}
+	if mgr, ok := fetcher.(*telegram.Manager); ok && w.relayProvider != nil {
+		relayOpt := w.relayProvider(ctx)
+		err = mgr.DownloadMediaWithRelay(ctx, peer, item.MessageID, info, partPath, partOffset, w.threads, relayOpt, progFn)
+	} else {
+		err = fetcher.DownloadMedia(ctx, info, partPath, partOffset, w.threads, progFn)
+	}
 	if err != nil {
 		return fmt.Errorf("下載失敗: %w", err)
 	}
 
-	// 6. 下載完成：rename 到最終路徑（衝突處理），清除 .part 語意
-	finalPath, err := w.finalizeAndRename(partPath, item.TaskID, destName, info.FileName)
+	// 6. 下載完成：套用自訂檔名模板並依衝突策略（rename / overwrite / skip）落地
+	effectiveName := info.FileName
+	policy := "rename"
+	if taskObj, gerr := w.svc.Get(ctx, item.TaskID); gerr == nil {
+		effectiveName = w.resolveEffectiveFileName(ctx, taskObj, item, info.FileName)
+		policy = w.effectiveConflictPolicy(ctx, taskObj.Config)
+	}
+	finalPath, skippedConflict, err := w.finalizeAndRenameWithPolicy(partPath, item.TaskID, destName, effectiveName, policy)
 	if err != nil {
 		return err
+	}
+	if skippedConflict {
+		return w.settleItem(ctx, item, ItemUpdate{
+			Status:     ItemSkipped,
+			SkipReason: "conflict_skip",
+			LocalPath:  finalPath,
+		})
 	}
 
 	// 7. SHA-256 內容去重（架構 §5.3 第二階段）
@@ -1546,6 +1591,9 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 	// 8. 登記 files 表（身份鍵唯一；衝突視為併發重複）
 	if err := w.registerFile(ctx, info, finalPath, hash); err != nil {
 		return err
+	}
+	if taskObj, gerr := w.svc.Get(ctx, item.TaskID); gerr == nil {
+		w.maybeWriteMetadataSidecar(ctx, taskObj, item, finalPath, filepath.Base(finalPath), info.Size, hash)
 	}
 
 	// 9. 項目結算：有後續階段（解壓/上傳）→ downloaded；否則 done
@@ -1715,18 +1763,47 @@ func (w *Worker) partDir(taskID int64) string {
 // 當 tmp 與 files_dir 位於不同磁碟／掛載點導致 rename 報跨裝置錯誤時，
 // 自動回退為同目錄暫存檔複製 + 原子替換，避免 EXDEV 中斷任務。
 func (w *Worker) finalizeAndRename(partPath string, taskID int64, destName, fileName string) (string, error) {
+	finalPath, _, err := w.finalizeAndRenameWithPolicy(partPath, taskID, destName, fileName, "rename")
+	return finalPath, err
+}
+
+// finalizeAndRenameWithPolicy 依衝突策略（rename | overwrite | skip）發布暫存檔至目標目錄。
+// 若策略為 skip 且目標已存在，會刪除暫存檔並回傳 (既有路徑, true, nil)。
+func (w *Worker) finalizeAndRenameWithPolicy(partPath string, taskID int64, destName, fileName, policy string) (string, bool, error) {
 	w.finalPathMu.Lock()
 	defer w.finalPathMu.Unlock()
-	finalPath, err := w.finalizePath(taskID, destName, fileName)
-	if err != nil {
-		return "", err
+
+	dir := w.finalDir(taskID, destName)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", false, fmt.Errorf("建立下載目錄失敗: %w", err)
 	}
-	if err := os.Rename(partPath, finalPath); err != nil {
-		if merr := moveFileCrossDevice(partPath, finalPath); merr != nil {
-			return "", fmt.Errorf("發布檔案失敗: %w（跨裝置搬移回退亦失敗: %v）", err, merr)
+	base := sanitizeFileName(fileName)
+	candidate := filepath.Join(dir, base)
+
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "skip":
+		if _, err := os.Stat(candidate); err == nil {
+			_ = os.Remove(partPath)
+			return candidate, true, nil
+		}
+	case "overwrite":
+		// Windows 上 os.Rename 目標已存在會失敗，因此先移除舊檔再搬移
+		_ = os.Remove(candidate)
+	default:
+		// rename：沿用 _1 / _2 序號避開衝突
+		var err error
+		candidate, err = w.finalizePath(taskID, destName, fileName)
+		if err != nil {
+			return "", false, err
 		}
 	}
-	return finalPath, nil
+
+	if err := os.Rename(partPath, candidate); err != nil {
+		if merr := moveFileCrossDevice(partPath, candidate); merr != nil {
+			return "", false, fmt.Errorf("發布檔案失敗: %w（跨裝置搬移回退亦失敗: %v）", err, merr)
+		}
+	}
+	return candidate, false, nil
 }
 
 // moveFileCrossDevice 以「複製到目標同目錄暫存檔 → Sync → 原子 rename → 移除來源」

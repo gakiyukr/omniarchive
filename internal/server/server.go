@@ -15,9 +15,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/bot"
 	"github.com/gakiyukr/tg-archive/internal/config"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/tg-archive/internal/notify"
+	"github.com/gakiyukr/tg-archive/internal/plugins"
+	"github.com/gakiyukr/tg-archive/internal/rules"
 	"github.com/gakiyukr/tg-archive/internal/service"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
 )
@@ -44,6 +48,12 @@ type Server struct {
 	localFiles *service.LocalFileService
 	// 頻道增量監聽
 	monitors *service.MonitorService
+	// 自動分類規則、JS 解析器插件、Helper Bots 加速池、通知派發與 Telegram Bot 遙控器
+	rules      *rules.Service
+	parsers    *plugins.Service
+	helperBots *service.HelperBotService
+	notifier   *notify.Service
+	botCtrl    *bot.Controller
 	// taskSvc 為全 Server 共用（與 run 的 Scheduler 共用時可即時取消在途 Worker）；
 	// 不再每個請求新建 Service，否則 Pause/Cancel 的 activeRuns 註冊表互相看不到。
 	taskSvcMu sync.Mutex
@@ -69,6 +79,14 @@ func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySi
 	s.taskSvc = tasks.NewService(db)
 	s.monitors = service.NewMonitorService(db, s.taskSvc,
 		service.NewAccountPool(s.accounts), nil, log)
+	s.rules = rules.NewService(db)
+	s.parsers = plugins.NewService(db, log)
+	s.helperBots = service.NewHelperBotService(db, key)
+	s.notifier = notify.NewService(db, key, log)
+	s.botCtrl = bot.NewController(bot.Deps{
+		DB: db, Key: key, Tasks: s.taskSvc, Rules: s.rules,
+		Monitors: s.monitors, Plugins: s.parsers, Log: log,
+	})
 	s.localFiles = service.NewLocalFileService(db, log,
 		cfg.Paths.Files, cfg.Paths.Downloads, cfg.Paths.Extract)
 	if err := s.ensureAdminPassword(); err != nil {
@@ -84,6 +102,25 @@ func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySi
 func (s *Server) SetMonitorService(m *service.MonitorService) {
 	if m != nil {
 		s.monitors = m
+	}
+}
+
+// SetAutomationServices 注入與 run daemon 共用的規則、插件、通知與 Bot 服務。
+func (s *Server) SetAutomationServices(rs *rules.Service, ps *plugins.Service, hb *service.HelperBotService, ns *notify.Service, bc *bot.Controller) {
+	if rs != nil {
+		s.rules = rs
+	}
+	if ps != nil {
+		s.parsers = ps
+	}
+	if hb != nil {
+		s.helperBots = hb
+	}
+	if ns != nil {
+		s.notifier = ns
+	}
+	if bc != nil {
+		s.botCtrl = bc
 	}
 }
 
@@ -218,6 +255,49 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/monitors/{id}/toggle", s.requireAuthCSRF(s.handleMonitorsToggle))
 	mux.Handle("POST /api/monitors/{id}/check", s.requireAuthCSRF(s.handleMonitorsCheck))
 	mux.Handle("DELETE /api/monitors/{id}", s.requireAuthCSRF(s.handleMonitorsDelete))
+
+	// 分類規則引擎
+	mux.Handle("GET /api/rules", s.requireAuth(s.handleRulesList))
+	mux.Handle("POST /api/rules", s.requireAuthCSRF(s.handleRulesCreate))
+	mux.Handle("PUT /api/rules/{id}", s.requireAuthCSRF(s.handleRulesUpdate))
+	mux.Handle("DELETE /api/rules/{id}", s.requireAuthCSRF(s.handleRulesDelete))
+	mux.Handle("POST /api/rules/presets", s.requireAuthCSRF(s.handleRulesImportPresets))
+
+	// Rclone 遠端目錄瀏覽器 & 跨 Remote 互傳
+	mux.Handle("GET /api/rclone/browse", s.requireAuth(s.handleRcloneBrowse))
+	mux.Handle("POST /api/rclone/transfer", s.requireAuthCSRF(s.handleRcloneTransferCreate))
+
+	// 外部下載源（yt-dlp / HTTP 直鏈 / Aria2）
+	mux.Handle("POST /api/external/tasks", s.requireAuthCSRF(s.handleExternalTaskCreate))
+
+	// JavaScript 解析器插件
+	mux.Handle("GET /api/parsers", s.requireAuth(s.handleParsersList))
+	mux.Handle("POST /api/parsers", s.requireAuthCSRF(s.handleParsersSave))
+	mux.Handle("POST /api/parsers/{id}/toggle", s.requireAuthCSRF(s.handleParsersToggle))
+	mux.Handle("DELETE /api/parsers/{id}", s.requireAuthCSRF(s.handleParsersDelete))
+	mux.Handle("POST /api/parsers/resolve", s.requireAuthCSRF(s.handleParsersResolve))
+
+	// Helper Bots 中轉加速池
+	mux.Handle("GET /api/telegram/helper-bots", s.requireAuth(s.handleHelperBotsList))
+	mux.Handle("POST /api/telegram/helper-bots", s.requireAuthCSRF(s.handleHelperBotsCreate))
+	mux.Handle("POST /api/telegram/helper-bots/{id}/toggle", s.requireAuthCSRF(s.handleHelperBotsToggle))
+	mux.Handle("POST /api/telegram/helper-bots/{id}/test", s.requireAuthCSRF(s.handleHelperBotsTest))
+	mux.Handle("DELETE /api/telegram/helper-bots/{id}", s.requireAuthCSRF(s.handleHelperBotsDelete))
+
+	// 任務通知 Webhook / Exec Hook
+	mux.Handle("GET /api/webhooks", s.requireAuth(s.handleWebhooksList))
+	mux.Handle("POST /api/webhooks", s.requireAuthCSRF(s.handleWebhooksCreate))
+	mux.Handle("PUT /api/webhooks/{id}", s.requireAuthCSRF(s.handleWebhooksUpdate))
+	mux.Handle("DELETE /api/webhooks/{id}", s.requireAuthCSRF(s.handleWebhooksDelete))
+	mux.Handle("POST /api/webhooks/{id}/test", s.requireAuthCSRF(s.handleWebhooksTest))
+
+	// Telegram Bot 遙控器設定
+	mux.Handle("GET /api/bot/config", s.requireAuth(s.handleBotConfigGet))
+	mux.Handle("PUT /api/bot/config", s.requireAuthCSRF(s.handleBotConfigPut))
+
+	// 系統一鍵線上自我更新
+	mux.Handle("GET /api/system/update", s.requireAuth(s.handleSystemUpdateCheck))
+	mux.Handle("POST /api/system/update", s.requireAuthCSRF(s.handleSystemUpdateApply))
 
 	// 靜態資源（embed 前端；SPA fallback）
 	mux.Handle("/", s.handleStatic())

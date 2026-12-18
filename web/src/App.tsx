@@ -7,6 +7,7 @@ import Login from "./pages/Login";
 
 // 各功能頁面採按需懶載入，縮減首屏 JS 打包體積
 const Archives = lazy(() => import("./pages/Archives"));
+const Automation = lazy(() => import("./pages/Automation"));
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const LocalFiles = lazy(() => import("./pages/LocalFiles"));
 const Logs = lazy(() => import("./pages/Logs"));
@@ -93,6 +94,7 @@ export default function App() {
               {page === "tasks" && <TasksPage />}
               {page === "archives" && <Archives />}
               {page === "uploads" && <Uploads />}
+              {page === "automation" && <Automation />}
               {page === "localfiles" && <LocalFiles />}
               {page === "settings" && <SettingsPage />}
               {page === "logs" && <Logs />}

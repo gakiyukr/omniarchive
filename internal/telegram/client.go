@@ -67,6 +67,17 @@ func (m *Manager) Run(ctx context.Context, fn func(ctx context.Context, client *
 	})
 }
 
+// RunWithUpdates 建立啟用 MTProto 即時更新流的長連線（供即時頻道監聽使用）。
+func (m *Manager) RunWithUpdates(ctx context.Context, handler telegram.UpdateHandler, fn func(ctx context.Context, client *telegram.Client, api *tg.Client) error) error {
+	waiter := floodwait.NewWaiter()
+	client := newClient(m.cfg, m.Storage(), waiter, false, handler)
+	return waiter.Run(ctx, func(ctx context.Context) error {
+		return client.Run(ctx, func(ctx context.Context) error {
+			return fn(ctx, client, client.API())
+		})
+	})
+}
+
 // newClient 共用客戶端構造：中間件（floodwait 由呼叫方 Run 包覆，
 // 此處掛 ratelimit）、設備資訊、更新流開關。
 // noUpdates=true 為主動拉取模式（CLI/任務）；false 需提供 handler

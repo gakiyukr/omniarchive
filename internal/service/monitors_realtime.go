@@ -1,0 +1,100 @@
+package service
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// RunRealtime 在有頻道啟用 realtime=true 時維持一條輕量 MTProto 更新長連線：
+// 收到新頻道訊息（UpdateNewChannelMessage）時，針對該頻道套用 5 秒防抖（Debounce），
+// 隨後立即呼叫 CheckNow 拉取並建任務（同時保留 RunPoller 作為斷線補漏雙保險）。
+func (s *MonitorService) RunRealtime(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		realtimeIDs := s.realtimeChannelMap(ctx)
+		if len(realtimeIDs) == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				continue
+			}
+		}
+
+		_, mgr, err := s.pickManager(ctx)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				continue
+			}
+		}
+
+		var (
+			mu     sync.Mutex
+			timers = make(map[int64]*time.Timer)
+		)
+		triggerDebounced := func(channelID int64) {
+			monMap := s.realtimeChannelMap(ctx)
+			monID, ok := monMap[channelID]
+			if !ok {
+				return
+			}
+			mu.Lock()
+			if old, exists := timers[monID]; exists {
+				old.Stop()
+			}
+			timers[monID] = time.AfterFunc(5*time.Second, func() {
+				mu.Lock()
+				delete(timers, monID)
+				mu.Unlock()
+				if ctx.Err() != nil {
+					return
+				}
+				if _, err := s.CheckNow(ctx, monID); err != nil {
+					s.log.Warn("即時監聽觸發檢查失敗", "monitor_id", monID, "error", err)
+				}
+			})
+			mu.Unlock()
+		}
+
+		err = mgr.ListenChannelMedia(ctx, triggerDebounced)
+		mu.Lock()
+		for _, t := range timers {
+			t.Stop()
+		}
+		mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			s.log.Warn("即時頻道監聽連線中斷，10 秒後重連", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+func (s *MonitorService) realtimeChannelMap(ctx context.Context) map[int64]int64 {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, peer_id FROM channel_monitors WHERE enabled = 1 AND realtime = 1 AND peer_type = 'channel'`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make(map[int64]int64)
+	for rows.Next() {
+		var id, peerID int64
+		if err := rows.Scan(&id, &peerID); err == nil {
+			out[peerID] = id
+		}
+	}
+	return out
+}

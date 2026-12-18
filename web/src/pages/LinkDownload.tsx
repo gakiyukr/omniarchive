@@ -165,6 +165,11 @@ export default function LinkDownload({
   const [inspecting, setInspecting] = useState(false);
   const [wholeAlbum, setWholeAlbum] = useState(true);
   const [origWholeAlbum, setOrigWholeAlbum] = useState(true);
+  // 進階歸檔選項（流式直傳 / 元資料 Sidecar / 衝突策略 / 檔名模板）
+  const [streamMode, setStreamMode] = useState(false);
+  const [saveMetadata, setSaveMetadata] = useState(false);
+  const [conflictPolicy, setConflictPolicy] = useState("");
+  const [filenameTemplate, setFilenameTemplate] = useState("");
 
   useEffect(() => {
     api
@@ -218,6 +223,19 @@ export default function LinkDownload({
       cfg.auto_upload = true;
     } else {
       cfg.auto_upload = false; // 明確不上傳（避免被後端預設目標覆蓋）
+    }
+    if (streamMode && uploadChoice !== "none") {
+      cfg.stream = true;
+      cfg.keep_local = false;
+    }
+    if (saveMetadata) {
+      cfg.save_metadata = true;
+    }
+    if (conflictPolicy) {
+      cfg.conflict_policy = conflictPolicy;
+    }
+    if (filenameTemplate.trim()) {
+      cfg.filename_template = filenameTemplate.trim();
     }
     return cfg;
   };
@@ -828,6 +846,50 @@ export default function LinkDownload({
               <p className="text-xs text-dim2">（無可用 Remote——請檢查 rclone 配置）</p>
             )}
           </div>
+
+          {/* 進階歸檔選項 */}
+          <details className="rounded-lg border border-line bg-panel2/40 px-3 py-2 text-xs">
+            <summary className="cursor-pointer select-none font-medium text-soft">
+              進階歸檔選項（流式直傳、.meta.json、命名模板、衝突策略）
+            </summary>
+            <div className="mt-3 space-y-2.5">
+              <div className="flex flex-wrap gap-4 text-soft">
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <Checkbox
+                    checked={streamMode}
+                    disabled={uploadChoice === "none" || choice === "archive"}
+                    onCheckedChange={(c) => setStreamMode(c === true)}
+                  />
+                  <span>流式直傳雲端（邊下邊傳 rclone rcat，不落盤；需啟用上傳且非解壓任務）</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <Checkbox
+                    checked={saveMetadata}
+                    onCheckedChange={(c) => setSaveMetadata(c === true)}
+                  />
+                  <span>輸出元資料 Sidecar（.meta.json）並同步上傳</span>
+                </label>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <input
+                  className={inputClass}
+                  value={filenameTemplate}
+                  onChange={(e) => setFilenameTemplate(e.target.value)}
+                  placeholder="檔名模板（留空用全域，如 {date}_{msg_id}_{name}{ext}）"
+                />
+                <select
+                  className={inputClass}
+                  value={conflictPolicy}
+                  onChange={(e) => setConflictPolicy(e.target.value)}
+                >
+                  <option value="">衝突策略：沿用全域預設</option>
+                  <option value="rename">自動重命名（rename）</option>
+                  <option value="overwrite">覆蓋既有檔案（overwrite）</option>
+                  <option value="skip">跳過已存在檔案（skip）</option>
+                </select>
+              </div>
+            </div>
+          </details>
 
           {commentStats && (
             <p className="text-xs text-soft">

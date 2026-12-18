@@ -1,9 +1,13 @@
 package telegram
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/gotd/td/telegram/downloader"
+	"github.com/gotd/td/tg"
 )
 
 // memWriterAt 為測試用 WriterAt：高位移寫入也會擴張檔案大小（模擬 os.File）。
@@ -91,5 +95,59 @@ func TestPartCheckpointRoundTrip(t *testing.T) {
 	}
 	if _, ok := LoadPartCheckpoint(part); ok {
 		t.Fatal("損毀檢查點應回 ok=false")
+	}
+}
+
+func TestBestDownloadThreads(t *testing.T) {
+	if got := BestDownloadThreads(100<<10, 8); got != 1 {
+		t.Fatalf("小於 1MB 應回傳 1 執行緒，得 %d", got)
+	}
+	if got := BestDownloadThreads(5<<20, 8); got != 2 {
+		t.Fatalf("5MB 應回傳 2 執行緒，得 %d", got)
+	}
+	if got := BestDownloadThreads(50<<20, 8); got != 4 {
+		t.Fatalf("50MB 應回傳 4 執行緒，得 %d", got)
+	}
+	if got := BestDownloadThreads(500<<20, 4); got != 4 {
+		t.Fatalf("應受 maxThreads=4 上限約束，得 %d", got)
+	}
+	if got := BestDownloadThreads(500<<20, 8); got != 8 {
+		t.Fatalf("500MB 且 maxThreads=8 應回傳 8，得 %d", got)
+	}
+}
+
+type stubUploadClient struct {
+	downloader.Client
+	calls int
+}
+
+func (s *stubUploadClient) UploadGetFile(ctx context.Context, req *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+	s.calls++
+	return &tg.UploadFile{Bytes: []byte("abc")}, nil
+}
+
+func TestEOFAwareClientPreventsOffsetInvalid(t *testing.T) {
+	stub := &stubUploadClient{}
+	c := eofAwareClient{Client: stub, size: 1024}
+
+	// offset >= fileSize 時必須直接回傳空區塊且不可呼叫底層 RPC
+	res, err := c.UploadGetFile(context.Background(), &tg.UploadGetFileRequest{Offset: 1024, Limit: 512})
+	if err != nil {
+		t.Fatalf("預期回傳空區塊而非錯誤: %v", err)
+	}
+	f, ok := res.(*tg.UploadFile)
+	if !ok || len(f.Bytes) != 0 {
+		t.Fatalf("預期空 UploadFile，得 %#v", res)
+	}
+	if stub.calls != 0 {
+		t.Fatalf("不應呼叫底層 UploadGetFile，實際呼叫 %d 次", stub.calls)
+	}
+
+	// 合法 offset < fileSize 應正常透傳
+	if _, err := c.UploadGetFile(context.Background(), &tg.UploadGetFileRequest{Offset: 512, Limit: 512}); err != nil {
+		t.Fatalf("合法 offset 透傳失敗: %v", err)
+	}
+	if stub.calls != 1 {
+		t.Fatalf("應透傳 1 次底層呼叫，實際 %d 次", stub.calls)
 	}
 }

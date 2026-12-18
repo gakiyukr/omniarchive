@@ -139,6 +139,8 @@ export interface TaskItem {
   extracted_dir?: string;
   /** 非 Telegram 來源的下載位址（Telegraph 圖片） */
   source_url?: string;
+  /** 歸檔產出的元資料 Sidecar JSON 內容 */
+  metadata_json?: string;
 }
 
 export interface PasswordRow {
@@ -263,6 +265,8 @@ export interface MonitorRow {
   password_mode: string;
   password_ids: number[];
   media_kinds: string[];
+  message_regex?: string;
+  realtime?: boolean;
   last_checked_at: number;
   last_task_id: number;
   last_error: string;
@@ -291,6 +295,101 @@ export interface Stats {
   upload_speed_bps: number;
   disk_free_bytes: number;
   session: boolean;
+}
+
+export interface RoutingRule {
+  id: number;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  rule_type: "filename_regex" | "message_regex" | "is_album" | string;
+  pattern: string;
+  target_remote: string;
+  target_path: string;
+  extract: boolean;
+  keep_local: boolean;
+  stream: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RemoteEntry {
+  name: string;
+  path: string;
+  size: number;
+  is_dir: boolean;
+  mod_time?: string;
+  mime_type?: string;
+}
+
+export interface ParserPluginRow {
+  id: number;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  enabled: boolean;
+  script: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ParserResource {
+  url: string;
+  filename: string;
+  mime_type?: string;
+  headers?: Record<string, string>;
+}
+
+export interface ParseResult {
+  plugin: string;
+  site: string;
+  url: string;
+  title: string;
+  resources: ParserResource[];
+}
+
+export interface HelperBotRow {
+  id: number;
+  label: string;
+  username: string;
+  bot_user_id: number;
+  enabled: boolean;
+  last_used_at: number;
+  created_at: number;
+}
+
+export interface WebhookRow {
+  id: number;
+  name: string;
+  kind: "webhook" | "exec" | string;
+  target: string;
+  has_secret: boolean;
+  events: string[];
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BotConfigView {
+  enabled: boolean;
+  token_set: boolean;
+  allowed_users: number[];
+  notify_enabled: boolean;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  asset_name: string;
+  download_url?: string;
+  sha256?: string;
+  release_url?: string;
+  release_notes?: string;
+  published_at?: string;
+  can_apply: boolean;
+  reason?: string;
 }
 
 export function humanBytes(n: number): string {

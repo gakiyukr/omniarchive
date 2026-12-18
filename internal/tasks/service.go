@@ -43,6 +43,12 @@ const (
 	// TypeTelegraph 為 telegra.ph 頁面圖片下載任務：來源不是 Telegram 媒體，
 	// items 以 source_url 記錄圖片 URL，由 Worker 以 HTTP 下載。
 	TypeTelegraph TaskType = "telegraph"
+	// TypeTransfer 為 Rclone 跨 Remote 互傳任務（免 Telegram，直接 rclone copy）。
+	TypeTransfer TaskType = "transfer"
+	// TypeYtdlp / TypeDirectLink / TypeAria2 為外部下載源任務（免 Telegram，可接續解壓與 Rclone 上傳）。
+	TypeYtdlp      TaskType = "ytdlp"
+	TypeDirectLink TaskType = "direct_link"
+	TypeAria2      TaskType = "aria2"
 )
 
 // Config 為任務參數（序列化於 tasks.config JSON 欄位）。
@@ -68,6 +74,26 @@ type Config struct {
 	// RetryItemID > 0 時，上傳階段只重試這個 task_item（Web「單筆上傳重試」）。
 	// 任務整體 Retry 會清空此欄，恢復為重試所有 failed_up 項目。
 	RetryItemID int64 `json:"retry_item_id,omitempty"`
+
+	// 流式直傳（邊下邊傳 Rclone rcat，不落盤；僅限純媒體直傳且 keep_local=false）
+	Stream bool `json:"stream,omitempty"`
+	// SaveMetadata 為 true 時於同目錄輸出 .meta.json 並一併上傳至雲端
+	SaveMetadata bool `json:"save_metadata,omitempty"`
+	// ConflictPolicy 控制同名檔衝突策略（rename | overwrite | skip）
+	ConflictPolicy string `json:"conflict_policy,omitempty"`
+	// FilenameTemplate 自訂檔名模板（支援 {date}/{time}/{msg_id}/{name}/{ext}/{caption}）
+	FilenameTemplate string `json:"filename_template,omitempty"`
+
+	// Rclone 跨 Remote 互傳專用參數
+	SourceRemote   string `json:"source_remote,omitempty"`
+	TransferFilter string `json:"transfer_filter,omitempty"`
+
+	// 外部下載源參數（yt-dlp / HTTP 直鏈）
+	YtdlpFormat  string            `json:"ytdlp_format,omitempty"`
+	ExtractAudio bool              `json:"extract_audio,omitempty"`
+	AudioFormat  string            `json:"audio_format,omitempty"`
+	YtdlpArgs    []string          `json:"ytdlp_args,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
 }
 
 type activeRun struct {
@@ -75,12 +101,21 @@ type activeRun struct {
 	cancel context.CancelFunc
 }
 
+// TransitionHook 於任務狀態成功轉移後被呼叫（供通知派發器訂閱終態／暫停事件）。
+type TransitionHook func(t *Task, to Status, errMsg string)
+
 // Service 提供任務的建立、查詢與狀態操作；CLI 與 Web 共用。
 type Service struct {
-	db         *database.DB
-	cancelMu   sync.Mutex
-	cancelSeq  uint64
-	activeRuns map[int64]activeRun
+	db             *database.DB
+	cancelMu       sync.Mutex
+	cancelSeq      uint64
+	activeRuns     map[int64]activeRun
+	transitionHook TransitionHook
+}
+
+// SetTransitionHook 註冊任務狀態轉移回調（通知派發用）。
+func (s *Service) SetTransitionHook(fn TransitionHook) {
+	s.transitionHook = fn
 }
 
 // NewService 建立任務服務。
@@ -179,8 +214,9 @@ type Item struct {
 	ContentHash    string     `json:"content_hash"`
 	// Attempts 為「重試次數」：僅在 Retry 重排項目時遞增，
 	// 不代表下載進度更新次數（後者可能高達數十次，沒有可讀語意）。
-	Attempts int    `json:"attempts"`
-	Error    string `json:"error"`
+	Attempts     int    `json:"attempts"`
+	Error        string `json:"error"`
+	MetadataJSON string `json:"metadata_json,omitempty"`
 }
 
 // fingerprint 計算任務指紋：type + peer + 排序後 message_ids + dest_name 的
@@ -585,7 +621,7 @@ func (s *Service) Items(ctx context.Context, taskID int64, status string) ([]Ite
 		COALESCE(source_url,''),
 		status, COALESCE(skip_reason,''), COALESCE(local_path,''), COALESCE(part_offset,0),
 		COALESCE(archive_format,''), format_mismatch, COALESCE(extracted_dir,''), COALESCE(content_hash,''),
-		attempts, COALESCE(error,'')
+		attempts, COALESCE(error,''), COALESCE(metadata_json,'')
 		FROM task_items WHERE task_id = ? AND (? = '' OR status = ?)
 		ORDER BY message_id`, taskID, status, status)
 	if err != nil {
@@ -604,7 +640,7 @@ func (s *Service) Items(ctx context.Context, taskID int64, status string) ([]Ite
 			&it.SourceURL,
 			&itStatus, &it.SkipReason, &it.LocalPath, &it.PartOffset,
 			&it.ArchiveFormat, &it.FormatMismatch, &it.ExtractedDir, &it.ContentHash,
-			&it.Attempts, &it.Error); err != nil {
+			&it.Attempts, &it.Error, &it.MetadataJSON); err != nil {
 			return nil, err
 		}
 		it.Status = ItemStatus(itStatus)
@@ -717,6 +753,11 @@ func (s *Service) transition(ctx context.Context, id int64, onlyFrom Status, to 
 
 		// 狀態變化寫入事件流（SSE / 日誌頁共用；架構 §5.6 events 表）
 		s.recordEvent(ctx, id, to, errMsg)
+		if s.transitionHook != nil && (to == StatusCompleted || to == StatusFailed || to == StatusPaused) {
+			if latest, gerr := s.Get(context.WithoutCancel(ctx), id); gerr == nil {
+				s.transitionHook(latest, to, errMsg)
+			}
+		}
 		return nil
 	}
 	return fmt.Errorf("%w: 任務 %d 狀態被其他操作頻繁變更", ErrInvalidTransition, id)

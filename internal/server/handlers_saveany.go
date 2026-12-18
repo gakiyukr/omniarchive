@@ -1,0 +1,551 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gakiyukr/tg-archive/internal/external"
+	"github.com/gakiyukr/tg-archive/internal/notify"
+	"github.com/gakiyukr/tg-archive/internal/plugins"
+	"github.com/gakiyukr/tg-archive/internal/rules"
+	"github.com/gakiyukr/tg-archive/internal/selfupdate"
+	"github.com/gakiyukr/tg-archive/internal/tasks"
+	"github.com/gakiyukr/tg-archive/internal/version"
+)
+
+// ── 1. 自動分類規則引擎（/api/rules）──
+
+func (s *Server) handleRulesList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.rules.List(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"items": list})
+}
+
+func (s *Server) handleRulesCreate(w http.ResponseWriter, r *http.Request) {
+	var req rules.Rule
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	created, err := s.rules.Create(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, created)
+}
+
+func (s *Server) handleRulesUpdate(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效規則 ID")
+		return
+	}
+	var req rules.Rule
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	updated, err := s.rules.Update(r.Context(), id, req)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "規則不存在")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, updated)
+}
+
+func (s *Server) handleRulesDelete(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效規則 ID")
+		return
+	}
+	if err := s.rules.Delete(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "規則不存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRulesImportPresets(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TargetRemote string `json:"target_remote"`
+		BasePath     string `json:"base_path"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	created, err := s.rules.ImportPresets(r.Context(), req.TargetRemote, req.BasePath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"items": created})
+}
+
+// ── 2. Rclone 遠端目錄瀏覽器 & 跨 Remote 互傳 ──
+
+func (s *Server) handleRcloneBrowse(w http.ResponseWriter, r *http.Request) {
+	remote := strings.TrimSpace(r.URL.Query().Get("remote"))
+	dirPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	dirsOnly := r.URL.Query().Get("dirs_only") != "false"
+	client, _, err := s.rcloneClientForCurrentMode(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	entries, err := client.ListDir(r.Context(), remote, dirPath, dirsOnly)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "RCLONE_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{
+		"remote":  remote,
+		"path":    dirPath,
+		"entries": entries,
+	})
+}
+
+func (s *Server) handleRcloneTransferCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SourceRemote string `json:"source_remote"`
+		TargetRemote string `json:"target_remote"`
+		Filter       string `json:"filter"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	t, err := s.taskService().CreateTransfer(r.Context(), req.SourceRemote, req.TargetRemote, req.Filter)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, t)
+}
+
+// ── 3. 外部下載源（yt-dlp / HTTP 直鏈 / Aria2）──
+
+func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Type         string               `json:"type"` // ytdlp | direct_link | aria2
+		Title        string               `json:"title"`
+		URLs         []tasks.ExternalItem `json:"urls"`
+		DestName     string               `json:"dest_name"`
+		TargetRemote string               `json:"target_remote"`
+		AutoUpload   *bool                `json:"auto_upload"`
+		KeepLocal    *bool                `json:"keep_local"`
+		Extract      bool                 `json:"extract"`
+		YtdlpFormat  string               `json:"ytdlp_format"`
+		ExtractAudio bool                 `json:"extract_audio"`
+		AudioFormat  string               `json:"audio_format"`
+		YtdlpArgs    []string             `json:"ytdlp_args"`
+		Headers      map[string]string    `json:"headers"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if req.Type == string(tasks.TypeYtdlp) {
+		if err := external.ValidateYtdlpArgs(req.YtdlpArgs); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+			return
+		}
+	}
+	targetRemote, autoUpload := s.resolveUploadTarget(r.Context(), req.TargetRemote, req.AutoUpload)
+	keepLocal := true
+	if req.KeepLocal != nil {
+		keepLocal = *req.KeepLocal
+	}
+	t, err := s.taskService().CreateExternal(r.Context(), tasks.CreateExternalParams{
+		Type:  tasks.TaskType(req.Type),
+		Title: req.Title,
+		URLs:  req.URLs,
+		Config: tasks.Config{
+			DestName:     req.DestName,
+			TargetRemote: targetRemote,
+			AutoUpload:   autoUpload,
+			KeepLocal:    keepLocal,
+			Extract:      req.Extract,
+			YtdlpFormat:  req.YtdlpFormat,
+			ExtractAudio: req.ExtractAudio,
+			AudioFormat:  req.AudioFormat,
+			YtdlpArgs:    req.YtdlpArgs,
+			Headers:      req.Headers,
+		},
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, t)
+}
+
+func (s *Server) resolveUploadTarget(ctx context.Context, explicit string, autoUpload *bool) (string, bool) {
+	target := strings.TrimSpace(explicit)
+	if autoUpload != nil && !*autoUpload {
+		return "", false
+	}
+	if target != "" {
+		if !strings.Contains(target, ":") {
+			target += ":"
+		}
+		if autoUpload != nil {
+			return target, *autoUpload
+		}
+		return target, true
+	}
+	defRemote, defPath := s.defaultUploadTarget(ctx)
+	if defRemote != "" {
+		return normalizeRemoteTarget(defRemote, defPath), true
+	}
+	return "", false
+}
+
+// ── 4. JavaScript 解析器插件（/api/parsers）──
+
+func (s *Server) handleParsersList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.parsers.List(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{
+		"items":          list,
+		"example_script": plugins.ExampleFXTwitterScript,
+	})
+}
+
+func (s *Server) handleParsersSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Script  string `json:"script"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	en := true
+	if req.Enabled != nil {
+		en = *req.Enabled
+	}
+	saved, err := s.parsers.Save(r.Context(), req.Script, en)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, saved)
+}
+
+func (s *Server) handleParsersToggle(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效插件 ID")
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if err := s.parsers.Toggle(r.Context(), id, req.Enabled); err != nil {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "插件不存在")
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handleParsersDelete(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效插件 ID")
+		return
+	}
+	if err := s.parsers.Delete(r.Context(), id); err != nil {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "插件不存在")
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handleParsersResolve(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL    string `json:"url"`
+		Script string `json:"script"` // 可選：未保存腳本即時試跑
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if strings.TrimSpace(req.URL) == "" {
+		writeError(w, http.StatusBadRequest, "INVALID", "請輸入欲解析的 URL")
+		return
+	}
+	if strings.TrimSpace(req.Script) != "" {
+		res, handled, err := s.parsers.Engine().Execute(r.Context(), req.Script, req.URL)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "PARSE_FAILED", err.Error())
+			return
+		}
+		if !handled {
+			writeError(w, http.StatusBadRequest, "NOT_HANDLED", "此插件的 canHandle(url) 回傳 false")
+			return
+		}
+		writeJSON(w, res)
+		return
+	}
+	res, err := s.parsers.ResolveURL(r.Context(), req.URL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "PARSE_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, res)
+}
+
+// ── 5. Helper Bots 中轉加速池（/api/telegram/helper-bots）──
+
+func (s *Server) handleHelperBotsList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.helperBots.List(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	opt := s.helperBots.RelayOptions(r.Context())
+	writeJSON(w, map[string]any{
+		"items":         list,
+		"channel_id":    opt.ChannelID,
+		"min_size_mb":   opt.MinSizeBytes >> 20,
+		"keep_messages": opt.KeepMessages,
+	})
+}
+
+func (s *Server) handleHelperBotsCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name   string `json:"name"`
+		Token  string `json:"token"`
+		Verify *bool  `json:"verify"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	verify := true
+	if req.Verify != nil {
+		verify = *req.Verify
+	}
+	row, err := s.helperBots.Create(r.Context(), req.Name, req.Token, verify)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, row)
+}
+
+func (s *Server) handleHelperBotsToggle(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效 Helper Bot ID")
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if err := s.helperBots.Toggle(r.Context(), id, req.Enabled); err != nil {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Helper Bot 不存在")
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handleHelperBotsTest(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效 Helper Bot ID")
+		return
+	}
+	username, err := s.helperBots.Test(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "BOT_TEST_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "username": username})
+}
+
+func (s *Server) handleHelperBotsDelete(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效 Helper Bot ID")
+		return
+	}
+	if err := s.helperBots.Delete(r.Context(), id); err != nil {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Helper Bot 不存在")
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// ── 6. Webhook / Exec Hook 通知（/api/webhooks）──
+
+func (s *Server) handleWebhooksList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.notifier.List(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"items": list})
+}
+
+func (s *Server) handleWebhooksCreate(w http.ResponseWriter, r *http.Request) {
+	var req notify.HookInput
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	row, err := s.notifier.Create(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, row)
+}
+
+func (s *Server) handleWebhooksUpdate(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效通知 ID")
+		return
+	}
+	var req notify.HookInput
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	row, err := s.notifier.Update(r.Context(), id, req)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "通知設定不存在")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, row)
+}
+
+func (s *Server) handleWebhooksDelete(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效通知 ID")
+		return
+	}
+	if err := s.notifier.Delete(r.Context(), id); err != nil {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "通知設定不存在")
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handleWebhooksTest(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效通知 ID")
+		return
+	}
+	if err := s.notifier.Test(r.Context(), id); err != nil {
+		writeError(w, http.StatusBadGateway, "NOTIFY_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// ── 7. Telegram Bot 遙控器設定（/api/bot/config）──
+
+func (s *Server) handleBotConfigGet(w http.ResponseWriter, r *http.Request) {
+	if s.botCtrl == nil {
+		writeJSON(w, map[string]any{"enabled": false, "token_set": false, "allowed_users": []int64{}, "notify_enabled": false})
+		return
+	}
+	view, _ := s.botCtrl.ReadConfig(r.Context())
+	writeJSON(w, view)
+}
+
+func (s *Server) handleBotConfigPut(w http.ResponseWriter, r *http.Request) {
+	if s.botCtrl == nil {
+		writeError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "Bot 控制器未初始化")
+		return
+	}
+	var req struct {
+		Enabled       bool    `json:"enabled"`
+		NotifyEnabled bool    `json:"notify_enabled"`
+		Token         string  `json:"token"`
+		AllowedUsers  []int64 `json:"allowed_users"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if err := s.botCtrl.SaveConfig(r.Context(), req.Enabled, req.NotifyEnabled, req.Token, req.AllowedUsers); err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	view, _ := s.botCtrl.ReadConfig(r.Context())
+	writeJSON(w, view)
+}
+
+// ── 8. Web 一鍵自我更新（/api/system/update）──
+
+func (s *Server) handleSystemUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	u := &selfupdate.Updater{CurrentVersion: version.Version}
+	res, err := u.Check(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "UPDATE_CHECK_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, res)
+}
+
+func (s *Server) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request) {
+	u := &selfupdate.Updater{CurrentVersion: version.Version}
+	res, err := u.Apply(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "UPDATE_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":             true,
+		"latest_version": res.LatestVersion,
+		"message":        "新版二進位已驗證並替換，服務將於 1 秒後自動重啟生效",
+	})
+	// 異步退出觸發 systemd Restart=on-failure 拉起新版
+	go func() {
+		time.Sleep(1 * time.Second)
+		os.Exit(0)
+	}()
+}
+
+// 確保 context 導入不被誤刪
+var _ context.Context

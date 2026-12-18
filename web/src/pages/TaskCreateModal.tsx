@@ -1,16 +1,18 @@
 import { useState } from "react";
 import Modal, { secondaryBtn } from "../components/Modal";
+import ExternalDownload from "./ExternalDownload";
 import LinkDownload from "./LinkDownload";
 import TelegraphDownload from "./TelegraphDownload";
 
-// 「+ 新增任務」彈窗：兩種來源分頁——Telegram 連結（t.me）與 Telegraph
-// 網頁圖片（telegra.ph）。建立成功即關閉彈窗，由任務頁顯示結果。
+// 「+ 新增任務」彈窗：三種來源分頁——Telegram 連結（t.me）、Telegraph
+// 網頁圖片（telegra.ph）與外部下載源（yt-dlp / 直鏈 / Aria2 / JS 插件）。
 
-type Source = "telegram" | "telegraph";
+type Source = "telegram" | "telegraph" | "external";
 
 const TABS: { key: Source; label: string }[] = [
   { key: "telegram", label: "Telegram 連結" },
   { key: "telegraph", label: "Telegraph 圖片" },
+  { key: "external", label: "外部下載 / 插件" },
 ];
 
 export default function TaskCreateModal({
@@ -60,11 +62,18 @@ export default function TaskCreateModal({
               onClose();
             }}
           />
-        ) : (
+        ) : source === "telegraph" ? (
           <TelegraphDownload
             onChanged={() => onCreated()}
             onCreated={() => {
               onCreated("任務已建立，調度器將自動執行。");
+              onClose();
+            }}
+          />
+        ) : (
+          <ExternalDownload
+            onCreated={() => {
+              onCreated("外部下載任務已建立，調度器將自動執行。");
               onClose();
             }}
           />

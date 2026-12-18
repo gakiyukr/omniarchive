@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"io"
 	"log/slog"
 
 	"github.com/gakiyukr/tg-archive/internal/config"
@@ -49,4 +50,12 @@ func (f *dynamicFetcher) DownloadMedia(ctx context.Context, info telegram.MediaI
 		return err
 	}
 	return mgr.DownloadMedia(ctx, info, partPath, partOffset, threads, onProgress)
+}
+
+func (f *dynamicFetcher) DownloadStream(ctx context.Context, info telegram.MediaInfo, threads int, dst io.Writer, onProgress telegram.DownloadProgress) error {
+	mgr, err := f.manager(ctx)
+	if err != nil {
+		return err
+	}
+	return mgr.DownloadStream(ctx, info, threads, dst, onProgress)
 }
