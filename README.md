@@ -274,7 +274,7 @@ make build-linux-all   # 同時編譯 Linux amd64 與 arm64
 ### 自動化 CI 與版本發布
 
 - **CI（`.github/workflows/ci.yml`）**：每次推送至 `main` 或建立 Pull Request 時，自動建置前端並執行 `go vet`、`go test` 與 Linux `amd64` / `arm64` 交叉編譯驗證。
-- **Release（`.github/workflows/release.yml`）**：推送 `v*` 語意化版本標籤（例如 `git tag v0.1.0 && git push origin v0.1.0`）或於 GitHub Actions 手動觸發時，自動建置內嵌 Web UI 的純 Go 靜態二進位，打包 Linux `amd64`（x86_64）與 `arm64` 發布壓縮包與 `SHA256SUMS.txt` 並建立 GitHub Release。
+- **Release（`.github/workflows/release.yml`）**：推送 `v*` 語意化版本標籤（例如 `git tag -s v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`）或於 GitHub Actions 手動觸發時，自動建置內嵌 Web UI 的純 Go 靜態裸二進位（`tg-archive-linux-amd64` 與 `tg-archive-linux-arm64`）並建立 GitHub Release。
 
 依賴以 `go.mod` 為準：gotd/td v0.166.0、gotd/contrib v0.26.0、modernc.org/sqlite v1.62.0（純 Go 無 CGO）、cobra v1.10.2、yaml.v3 v3.0.1。
 

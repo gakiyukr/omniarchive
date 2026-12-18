@@ -1,4 +1,4 @@
-# 版本發布：推送 v* 標籤或手動觸發時，建置內嵌 Web UI 的 Linux amd64 與 arm64 靜態產物並發布 GitHub Release。
+# 版本發布：推送 v* 標籤或手動觸發時，建置內嵌 Web UI 的 Linux amd64 與 arm64 靜態裸二進位並發布 GitHub Release。
 name: Release
 
 on:
@@ -74,7 +74,7 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
-      - name: 建置並打包 Linux amd64 / arm64 產物
+      - name: 建置 Linux amd64 / arm64 裸二進位
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.tag }}
@@ -91,35 +91,14 @@ jobs:
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
               go build -trimpath -ldflags "${LDFLAGS}" -o "${BIN_PATH}" ./cmd/tg-archive
             chmod 0755 "${BIN_PATH}"
-
-            STAGE_DIR="dist/stage/tg-archive_${VERSION}_linux_${arch}"
-            mkdir -p "${STAGE_DIR}/deploy"
-            cp "${BIN_PATH}" "${STAGE_DIR}/tg-archive"
-            cp README.md "${STAGE_DIR}/README.md"
-            cp deploy/config.example.yaml deploy/tg-archive.service deploy/install.sh "${STAGE_DIR}/deploy/"
-            chmod 0755 "${STAGE_DIR}/deploy/install.sh"
-
-            tar -C "dist/stage" -czf "dist/tg-archive_${VERSION}_linux_${arch}.tar.gz" "tg-archive_${VERSION}_linux_${arch}"
           done
-
-          rm -rf dist/stage
 
           # 驗證 amd64 二進位版本資訊注入正確
           ./dist/tg-archive-linux-amd64 version
+          ls -lh dist/
           file dist/tg-archive-linux-amd64 dist/tg-archive-linux-arm64
 
-          (
-            cd dist
-            sha256sum \
-              tg-archive-linux-amd64 \
-              tg-archive-linux-arm64 \
-              "tg-archive_${VERSION}_linux_amd64.tar.gz" \
-              "tg-archive_${VERSION}_linux_arm64.tar.gz" \
-              > SHA256SUMS.txt
-          )
-          cat dist/SHA256SUMS.txt
-
-      - name: 建立或更新 GitHub Release 並上傳產物
+      - name: 建立或更新 GitHub Release 並上傳裸二進位
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -130,9 +109,6 @@ jobs:
           ASSETS=(
             "dist/tg-archive-linux-amd64"
             "dist/tg-archive-linux-arm64"
-            "dist/tg-archive_${TAG}_linux_amd64.tar.gz"
-            "dist/tg-archive_${TAG}_linux_arm64.tar.gz"
-            "dist/SHA256SUMS.txt"
           )
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
