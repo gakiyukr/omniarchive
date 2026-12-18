@@ -1142,8 +1142,8 @@ func (s *Service) InferStartStatus(ctx context.Context, id int64) (Status, error
 	if cfg.RetryItemID > 0 {
 		return StatusUploading, nil
 	}
-	// archive 任務且已下載的項目仍需解壓（強制解壓時含非 .zip/.7z/.rar 副檔名的 document；格式不符者 runExtractPhase 會略過）
-	if cfg.Extract && TaskType(taskType) == TypeArchive {
+	// archive 或外部下載任務啟用解壓且已下載的項目仍需解壓（格式不符者 runExtractPhase 會略過）
+	if shouldExtractTask(TaskType(taskType), cfg) {
 		var n int
 		_ = s.db.QueryRowContext(ctx,
 			"SELECT COUNT(*) FROM task_items WHERE task_id = ? AND status = 'downloaded' AND (archive_format IS NULL OR archive_format <> 'none')",

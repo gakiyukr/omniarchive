@@ -495,86 +495,132 @@ func (s *MonitorService) checkOne(ctx context.Context, m Monitor) (int, int64, e
 			s.saveCheckError(ctx, m.ID, now, err.Error())
 			return 0, 0, err
 		}
-		msgIDs := make([]int64, 0, len(filtered))
-		for _, r := range filtered {
-			msgIDs = append(msgIDs, r.MessageID)
-		}
-		taskType := tasks.TypeMediaDownload
-		extract := m.Extract
-		keepLocal := m.KeepLocal
-		streamMode := false
-		destName := m.DestName
-		targetRemote := normalizeRemoteSpec(m.TargetRemote)
-		autoUpload := m.AutoUpload
 
-		// 若配置了分類規則引擎，依首筆新訊息特徵嘗試自動路由覆寫
-		if s.rulesSvc != nil {
-			first := filtered[0]
-			if mr, ok, _ := s.rulesSvc.Match(ctx, rules.MatchInput{
-				FileName:       first.FileName,
-				MessageText:    first.Text,
-				IsAlbum:        first.MediaGroupID != "",
-				AlbumGroupName: destName,
-			}); ok && mr != nil {
-				if mr.TargetRemote != "" {
-					targetRemote = normalizeRemoteSpec(mr.TargetRemote + ":" + mr.TargetPath)
-					autoUpload = true
-				} else if mr.TargetPath != "" {
-					destName = mr.TargetPath
+		// 逐條訊息套用分類規則，並依最終路由設定分組建立任務（不同規則目標不再互相錯配）
+		type routeGroupKey struct {
+			taskType     tasks.TaskType
+			targetRemote string
+			autoUpload   bool
+			keepLocal    bool
+			extract      bool
+			streamMode   bool
+			destName     string
+		}
+		type routeBucket struct {
+			key    routeGroupKey
+			msgIDs []int64
+		}
+		var buckets []*routeBucket
+		bucketIdx := make(map[routeGroupKey]*routeBucket)
+
+		baseRemote := normalizeRemoteSpec(m.TargetRemote)
+		defaultRemote := s.defaultRemoteTarget(ctx)
+		for _, row := range filtered {
+			extract := m.Extract
+			keepLocal := m.KeepLocal
+			streamMode := false
+			destName := m.DestName
+			targetRemote := baseRemote
+			autoUpload := m.AutoUpload
+
+			if s.rulesSvc != nil {
+				if mr, ok, _ := s.rulesSvc.Match(ctx, rules.MatchInput{
+					FileName:       row.FileName,
+					MessageText:    row.Text,
+					IsAlbum:        row.MediaGroupID != "",
+					AlbumGroupName: destName,
+				}); ok && mr != nil {
+					if mr.TargetRemote != "" {
+						targetRemote = joinRemoteAndPath(mr.TargetRemote, mr.TargetPath)
+						autoUpload = true
+					} else if mr.TargetPath != "" {
+						// 規則留空 remote 表示使用預設遠端，並將規則子路徑附加到預設遠端路徑
+						if defaultRemote != "" {
+							targetRemote = joinRemoteAndPath(defaultRemote, mr.TargetPath)
+							autoUpload = true
+						} else if !strings.Contains(mr.TargetPath, "/") {
+							destName = mr.TargetPath
+						}
+					}
+					if mr.Extract {
+						extract = true
+					}
+					keepLocal = mr.KeepLocal
+					streamMode = mr.Stream
 				}
-				if mr.Extract {
-					extract = true
+			}
+
+			taskType := tasks.TypeMediaDownload
+			if extract {
+				taskType = tasks.TypeArchive
+			}
+			if autoUpload && targetRemote == "" {
+				targetRemote = defaultRemote
+				if targetRemote == "" {
+					autoUpload = false
 				}
-				keepLocal = mr.KeepLocal
-				streamMode = mr.Stream
 			}
-		}
-		if extract {
-			taskType = tasks.TypeArchive
-		}
-		if autoUpload && targetRemote == "" {
-			targetRemote = s.defaultRemoteTarget(ctx)
-			if targetRemote == "" {
-				autoUpload = false
+			if !autoUpload {
+				streamMode = false
+				keepLocal = true
 			}
+
+			gk := routeGroupKey{
+				taskType:     taskType,
+				targetRemote: targetRemote,
+				autoUpload:   autoUpload,
+				keepLocal:    keepLocal,
+				extract:      extract,
+				streamMode:   streamMode,
+				destName:     destName,
+			}
+			b, ok := bucketIdx[gk]
+			if !ok {
+				b = &routeBucket{key: gk}
+				bucketIdx[gk] = b
+				buckets = append(buckets, b)
+			}
+			b.msgIDs = append(b.msgIDs, row.MessageID)
 		}
-		t, terr := s.tasks.Create(ctx, tasks.CreateParams{
-			Type:       taskType,
-			PeerRef:    peer.Ref(),
-			MessageIDs: msgIDs,
-			Config: tasks.Config{
-				TargetRemote: targetRemote,
-				AutoUpload:   autoUpload,
-				KeepLocal:    keepLocal,
-				Extract:      extract,
-				Stream:       streamMode,
-				PasswordMode: m.PasswordMode,
-				PasswordIDs:  m.PasswordIDs,
-				DestName:     destName,
-			},
-		})
-		if terr != nil {
-			// 若完全相同的任務已存在（去重指紋命中），不卡死游標，直接推進游標
-			if errors.Is(terr, tasks.ErrDuplicate) {
-				s.log.Info("頻道監聽該批訊息已有相同進行中任務，略過重複建立並推進游標",
-					"monitor_id", m.ID, "title", m.Title, "messages", len(filtered))
-			} else {
+
+		for _, b := range buckets {
+			gk := b.key
+			t, terr := s.tasks.Create(ctx, tasks.CreateParams{
+				Type:       gk.taskType,
+				PeerRef:    peer.Ref(),
+				MessageIDs: b.msgIDs,
+				Config: tasks.Config{
+					TargetRemote: gk.targetRemote,
+					AutoUpload:   gk.autoUpload,
+					KeepLocal:    gk.keepLocal,
+					Extract:      gk.extract,
+					Stream:       gk.streamMode,
+					PasswordMode: m.PasswordMode,
+					PasswordIDs:  m.PasswordIDs,
+					DestName:     gk.destName,
+				},
+			})
+			if terr != nil {
+				if errors.Is(terr, tasks.ErrDuplicate) {
+					s.log.Info("頻道監聽該批訊息已有相同進行中任務，略過重複建立並推進游標",
+						"monitor_id", m.ID, "title", m.Title, "messages", len(b.msgIDs))
+					continue
+				}
 				s.saveCheckError(ctx, m.ID, now, terr.Error())
 				return 0, 0, terr
 			}
-		} else {
 			taskID = t.ID
 			s.log.Info("頻道監聽發現新媒體並已建立任務",
-				"monitor_id", m.ID, "title", m.Title, "new_messages", len(filtered), "task_id", taskID)
+				"monitor_id", m.ID, "title", m.Title, "new_messages", len(b.msgIDs), "task_id", taskID)
 			if s.notifier != nil {
 				s.notifier.Dispatch(notify.Event{
 					Type:       notify.EventMonitorTriggered,
 					TaskID:     taskID,
-					TaskType:   string(taskType),
+					TaskType:   string(gk.taskType),
 					Title:      m.Title,
 					Status:     "pending",
-					TotalItems: len(filtered),
-					Message:    fmt.Sprintf("頻道「%s」偵測到 %d 個新媒體，已建立任務 #%d", m.Title, len(filtered), taskID),
+					TotalItems: len(b.msgIDs),
+					Message:    fmt.Sprintf("頻道「%s」偵測到 %d 個新媒體，已建立任務 #%d", m.Title, len(b.msgIDs), taskID),
 				})
 			}
 		}
@@ -837,15 +883,38 @@ func (s *MonitorService) defaultRemoteTarget(ctx context.Context) string {
 		}
 		return strings.TrimSpace(raw)
 	}
-	remote := readStr("upload.default_remote")
+	remote := strings.TrimSuffix(strings.TrimSpace(readStr("upload.default_remote")), ":")
 	if remote == "" {
 		return ""
 	}
-	path := strings.TrimPrefix(readStr("upload.default_remote_path"), "/")
-	if path == "" {
-		return remote + ":"
+	return joinRemoteAndPath(remote, readStr("upload.default_remote_path"))
+}
+
+// joinRemoteAndPath 安全拼接 remote（可能含或不含冒號／基礎路徑）與子路徑，杜絕 gdrive::path 雙冒號錯誤。
+func joinRemoteAndPath(remoteSpec, subPath string) string {
+	r := strings.TrimSpace(remoteSpec)
+	if r == "" {
+		return ""
 	}
-	return remote + ":" + path
+	sub := strings.Trim(strings.TrimSpace(subPath), "/")
+	if idx := strings.IndexByte(r, ':'); idx >= 0 {
+		name := r[:idx]
+		base := strings.Trim(r[idx+1:], "/")
+		switch {
+		case base == "" && sub == "":
+			return name + ":"
+		case base == "":
+			return name + ":" + sub
+		case sub == "":
+			return name + ":" + base
+		default:
+			return name + ":" + base + "/" + sub
+		}
+	}
+	if sub == "" {
+		return r + ":"
+	}
+	return r + ":" + sub
 }
 
 func filterMonitorRows(rows []telegram.MessageRow, kinds []string, msgRegex string) []telegram.MessageRow {

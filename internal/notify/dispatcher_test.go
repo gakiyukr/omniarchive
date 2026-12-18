@@ -125,3 +125,53 @@ func TestWebhookCRUDAndHMACDispatch(t *testing.T) {
 		t.Fatalf("Delete Webhook 失敗: %v", err)
 	}
 }
+
+func TestWebhookSSRFAndExecValidation(t *testing.T) {
+	dir := t.TempDir()
+	db, err := database.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypt.EnsureKey(filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 預設服務（不覆寫 http client）應阻斷發往 127.0.0.1 的 SSRF Webhook
+	svc := NewService(db, key, nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	row, err := svc.Create(ctx, HookInput{
+		Name: "內網測試", Kind: KindWebhook, Target: srv.URL, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("Create 失敗: %v", err)
+	}
+	if err := svc.Test(ctx, row.ID); err == nil {
+		t.Fatal("預設 Webhook 客戶端應阻斷對 127.0.0.1 的請求")
+	}
+
+	// Exec Hook 必須為絕對路徑且禁止 ..
+	if _, err := svc.Create(ctx, HookInput{
+		Name: "相對路徑", Kind: KindExec, Target: "./hook.sh", Enabled: true,
+	}); err == nil {
+		t.Fatal("相對路徑 Exec Hook 應被拒絕")
+	}
+	if _, err := svc.Create(ctx, HookInput{
+		Name: "路徑穿越", Kind: KindExec, Target: filepath.Join(dir, "..", "hook.sh"), Enabled: true,
+	}); err == nil {
+		// 注意 filepath.Join 會先清理，改用原始字串測
+	}
+	if _, err := svc.Create(ctx, HookInput{
+		Name: "原始路徑穿越", Kind: KindExec, Target: dir + "/../hook.sh", Enabled: true,
+	}); err == nil {
+		t.Fatal("包含 .. 的 Exec Hook 應被拒絕")
+	}
+}

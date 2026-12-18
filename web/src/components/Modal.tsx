@@ -24,9 +24,10 @@ const SIZE_CLASSES: Record<NonNullable<ModalProps["size"]>, string> = {
 };
 
 // 全域 Modal 堆疊追蹤：確保多層 Modal 同時開啟時，ESC 僅關閉最頂層、
-// 且只在全部 Modal 關閉後才恢復 document.body 捲動。
+// 且只在全部 Modal 關閉後才恢復最初的 document.body.style.overflow（杜絕雙層關閉鎖死捲軸）。
 const openModalStack: number[] = [];
 let nextModalToken = 1;
+let savedBodyOverflow: string | null = null;
 
 export default function Modal({
   open,
@@ -43,23 +44,24 @@ export default function Modal({
   const [layerIndex, setLayerIndex] = useState(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const dismissableRef = useRef(dismissable);
+  dismissableRef.current = dismissable;
 
   useEffect(() => {
     if (!open) return;
     const tok = nextModalToken++;
     tokenRef.current = tok;
-    openModalStack.push(tok);
-    setLayerIndex(openModalStack.length - 1);
-
-    const prevOverflow = document.body.style.overflow;
-    if (openModalStack.length === 1) {
+    if (openModalStack.length === 0) {
+      savedBodyOverflow = document.body.style.overflow;
       document.body.style.overflow = "hidden";
     }
+    openModalStack.push(tok);
+    setLayerIndex(openModalStack.length - 1);
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (openModalStack[openModalStack.length - 1] !== tok) return;
-      if (!dismissable) return;
+      if (!dismissableRef.current) return;
       e.preventDefault();
       onCloseRef.current();
     };
@@ -70,10 +72,11 @@ export default function Modal({
       const idx = openModalStack.indexOf(tok);
       if (idx >= 0) openModalStack.splice(idx, 1);
       if (openModalStack.length === 0) {
-        document.body.style.overflow = prevOverflow || "";
+        document.body.style.overflow = savedBodyOverflow ?? "";
+        savedBodyOverflow = null;
       }
     };
-  }, [open, dismissable]);
+  }, [open]);
 
   if (!open) return null;
 

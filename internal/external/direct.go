@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// CheckSafePublicURL 驗證目標 URL 為公開 http/https 位址，阻擋內網／本機／雲端 metadata SSRF。
+// CheckSafePublicURL 驗證目標 URL 為公開 http/https 位址，阻擋內網／本機／CGNAT／雲端 metadata SSRF。
 func CheckSafePublicURL(rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -40,9 +40,8 @@ func CheckSafePublicURL(rawURL string) error {
 		return nil
 	}
 	ips, err := net.LookupIP(host)
-	if err != nil {
-		// DNS 暫時無法解析時交給後續實際 HTTP 請求處理；但若能解析且含私網 IP 一律拒絕
-		return nil
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("external: 無法解析主機 %q（SSRF 防護拒絕未驗證主機）", host)
 	}
 	for _, ip := range ips {
 		if isPrivateIP(ip) {
@@ -52,9 +51,95 @@ func CheckSafePublicURL(rawURL string) error {
 	return nil
 }
 
+var extraBlockedCIDRs = func() []*net.IPNet {
+	cidrs := []string{
+		"0.0.0.0/8",       // 本網段（IsUnspecified 僅含 0.0.0.0，會漏掉 0.0.0.1 等）
+		"100.64.0.0/10",   // CGNAT / Tailscale / 雲端私網常用
+		"192.0.0.0/24",    // IETF 協議保留
+		"198.18.0.0/15",   // 基準測試保留
+		"240.0.0.0/4",     // 保留位址空間
+		"169.254.0.0/16",  // Link-Local / 雲端 Metadata
+		"fc00::/7",        // IPv6 ULA
+		"fe80::/10",       // IPv6 Link-Local
+	}
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}()
+
 func isPrivateIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, block := range extraBlockedCIDRs {
+		if block.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// NewSafeHTTPClient 建立具備 Dial 階段 IP 校驗與重定向 SSRF 防護的 HTTP Client，
+// 可同時防範 302 重定向與 DNS Rebinding 攻擊。
+func NewSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if allowPrivate {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if isPrivateIP(ip) {
+					return nil, fmt.Errorf("external: 拒絕連線至內網位址 %s（SSRF 防護）", ip.String())
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("external: 無法解析主機 %q: %w", host, err)
+			}
+			for _, ipAddr := range ips {
+				if isPrivateIP(ipAddr.IP) {
+					return nil, fmt.Errorf("external: 主機 %q 解析到內網位址 %s（SSRF 防護）", host, ipAddr.IP.String())
+				}
+			}
+			// 直接連線至剛驗證通過的 IP，阻斷 TOCTOU DNS Rebinding
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("external: 重新導向次數過多")
+			}
+			if !allowPrivate {
+				return CheckSafePublicURL(r.URL.String())
+			}
+			return nil
+		},
+	}
 }
 
 // DirectRequest 描述單次安全 HTTP 直鏈下載參數（支援 .part Range 續傳與自訂 Header）。
@@ -92,17 +177,24 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 
 	client := req.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			CheckRedirect: func(r *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return errors.New("external: 重新導向次數過多")
-				}
-				if !req.AllowPrivate {
-					return CheckSafePublicURL(r.URL.String())
-				}
-				return nil
-			},
+		client = NewSafeHTTPClient(0, req.AllowPrivate)
+	} else if !req.AllowPrivate {
+		// 若呼叫端提供自訂 client，仍強制複製並包覆 CheckRedirect 防止重定向 SSRF
+		cloned := *client
+		origCheck := cloned.CheckRedirect
+		cloned.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("external: 重新導向次數過多")
+			}
+			if err := CheckSafePublicURL(r.URL.String()); err != nil {
+				return err
+			}
+			if origCheck != nil {
+				return origCheck(r, via)
+			}
+			return nil
 		}
+		client = &cloned
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)

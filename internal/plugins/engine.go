@@ -81,7 +81,7 @@ func (e *Engine) httpClient() *http.Client {
 	if e.HTTPClient != nil {
 		return e.HTTPClient
 	}
-	return &http.Client{Timeout: 15 * time.Second}
+	return external.NewSafeHTTPClient(e.timeout(), e.AllowPrivate)
 }
 
 type loadedPlugin struct {
@@ -89,21 +89,28 @@ type loadedPlugin struct {
 	meta      Metadata
 	canHandle goja.Callable
 	parseFn   goja.Callable
+	close     func()
 }
 
 func (e *Engine) load(ctx context.Context, script string) (*loadedPlugin, error) {
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("plugins: 腳本內容不可為空")
 	}
+	runCtx, cancel := context.WithTimeout(ctx, e.timeout())
 	vm := goja.New()
-	timer := time.AfterFunc(e.timeout(), func() {
-		vm.Interrupt("plugin execution timeout")
+	// 使用 context.AfterFunc 綁定中斷，避免額外 goroutine 永久持有 VM 造成洩漏
+	stop := context.AfterFunc(runCtx, func() {
+		vm.Interrupt("plugin execution timeout or cancelled")
 	})
-	defer timer.Stop()
-
-	go func() {
-		<-ctx.Done()
-		vm.Interrupt("context cancelled")
+	cleanup := func() {
+		stop()
+		cancel()
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			cleanup()
+		}
 	}()
 
 	var registered *goja.Object
@@ -135,8 +142,8 @@ func (e *Engine) load(ctx context.Context, script string) (*loadedPlugin, error)
 	_ = consoleObj.Set("error", logFn("error"))
 	_ = vm.Set("console", consoleObj)
 
-	// ghttp：內建安全 HTTP 客戶端（get / getJSON / head，附 SSRF 防護與 8MiB 回應限制）
-	e.installGHTTP(ctx, vm)
+	// ghttp：內建安全 HTTP 客戶端（get / getJSON / head，附 SSRF 防護、302 檢查與 8MiB 回應限制）
+	e.installGHTTP(runCtx, vm)
 
 	if _, err := vm.RunString(script); err != nil {
 		return nil, fmt.Errorf("plugins: 執行腳本失敗: %w", err)
@@ -149,7 +156,10 @@ func (e *Engine) load(ctx context.Context, script string) (*loadedPlugin, error)
 	if metaVal == nil || goja.IsUndefined(metaVal) || goja.IsNull(metaVal) {
 		return nil, errors.New("plugins: 缺少 metadata 物件")
 	}
-	rawMeta, _ := json.Marshal(metaVal.Export())
+	rawMeta, err := json.Marshal(metaVal.Export())
+	if err != nil {
+		return nil, fmt.Errorf("plugins: metadata 序列化失敗: %w", err)
+	}
 	var meta Metadata
 	if err := json.Unmarshal(rawMeta, &meta); err != nil {
 		return nil, fmt.Errorf("plugins: metadata 格式錯誤: %w", err)
@@ -164,20 +174,22 @@ func (e *Engine) load(ctx context.Context, script string) (*loadedPlugin, error)
 		meta.Version = "1.0.0"
 	}
 
-	canHandle, ok := goja.AssertFunction(registered.Get("canHandle"))
-	if !ok {
+	canHandle, hasCan := goja.AssertFunction(registered.Get("canHandle"))
+	if !hasCan {
 		return nil, errors.New("plugins: 缺少 canHandle(url) 函式")
 	}
-	parseFn, ok := goja.AssertFunction(registered.Get("parse"))
-	if !ok {
+	parseFn, hasParse := goja.AssertFunction(registered.Get("parse"))
+	if !hasParse {
 		return nil, errors.New("plugins: 缺少 parse(url) 函式")
 	}
 
+	ok = true
 	return &loadedPlugin{
 		vm:        vm,
 		meta:      meta,
 		canHandle: canHandle,
 		parseFn:   parseFn,
+		close:     cleanup,
 	}, nil
 }
 
@@ -246,6 +258,7 @@ func (e *Engine) ValidateScript(ctx context.Context, script string) (Metadata, e
 	if err != nil {
 		return Metadata{}, err
 	}
+	defer lp.close()
 	return lp.meta, nil
 }
 
@@ -255,10 +268,7 @@ func (e *Engine) Execute(ctx context.Context, script, targetURL string) (*ParseR
 	if err != nil {
 		return nil, false, err
 	}
-	timer := time.AfterFunc(e.timeout(), func() {
-		lp.vm.Interrupt("plugin parse timeout")
-	})
-	defer timer.Stop()
+	defer lp.close()
 
 	canVal, err := lp.canHandle(goja.Undefined(), lp.vm.ToValue(targetURL))
 	if err != nil {
@@ -271,9 +281,16 @@ func (e *Engine) Execute(ctx context.Context, script, targetURL string) (*ParseR
 	if err != nil {
 		return nil, true, fmt.Errorf("plugins: parse 執行失敗: %w", err)
 	}
-	raw, err := json.Marshal(resVal.Export())
+	if resVal == nil || goja.IsUndefined(resVal) || goja.IsNull(resVal) {
+		return nil, true, errors.New("plugins: parse 回傳空值（必須為物件）")
+	}
+	exported := resVal.Export()
+	if _, ok := exported.(map[string]any); !ok {
+		return nil, true, errors.New("plugins: parse 回傳值必須為物件")
+	}
+	raw, err := json.Marshal(exported)
 	if err != nil {
-		return nil, true, err
+		return nil, true, fmt.Errorf("plugins: parse 回傳結果無法序列化: %w", err)
 	}
 	var out ParseResult
 	if err := json.Unmarshal(raw, &out); err != nil {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/metadata"
 	"github.com/gakiyukr/tg-archive/internal/rules"
@@ -281,9 +282,10 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 		fileName = filepath.Base(finalPath)
 
 	case TypeAria2:
+		secret := w.readAria2Secret(ctx)
 		client := &external.Aria2Client{
 			RPCURL: w.readSettingString(ctx, "aria2.rpc_url"),
-			Secret: w.readSettingString(ctx, "aria2.secret"),
+			Secret: secret,
 		}
 		files, err := client.AddAndWait(ctx, item.SourceURL, destDir, func(done, total int64) {
 			_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
@@ -329,6 +331,11 @@ type streamFetcher interface {
 	DownloadStream(ctx context.Context, info telegram.MediaInfo, threads int, dst io.Writer, onProgress telegram.DownloadProgress) error
 }
 
+// relayFetcher 為支援 Helper Bot 中轉多路加速的 Fetcher 擴充介面（*telegram.Manager 與 dynamicFetcher 皆實作）。
+type relayFetcher interface {
+	DownloadMediaWithRelay(ctx context.Context, sourcePeer telegram.PeerRef, sourceMsgID int64, info telegram.MediaInfo, partPath string, partOffset int64, threads int, relayOpt telegram.RelayOptions, onProgress telegram.DownloadProgress) error
+}
+
 // tryStreamDownloadUpload 在滿足流式直傳條件時，以 io.Pipe 直接將 Telegram 下載串流接給 rclone rcat。
 // 回傳 (true, err) 表示已走流式模式處理；回傳 (false, nil) 表示不適用，繼續走標準落盤流程。
 func (w *Worker) tryStreamDownloadUpload(ctx context.Context, fetcher telegram.Fetcher, t *Task, item Item, info telegram.MediaInfo) (bool, error) {
@@ -357,10 +364,12 @@ func (w *Worker) tryStreamDownloadUpload(ctx context.Context, fetcher telegram.F
 	upID, _ := w.insertUpload(ctx, t.ID, item.ID, remoteName, dst, info.Size)
 
 	pr, pw := io.Pipe()
+	dlCtx, cancelDL := context.WithCancel(ctx)
+	defer cancelDL()
 	dlErrCh := make(chan error, 1)
 	go func() {
-		dlErr := sf.DownloadStream(ctx, info, w.threads, pw, func(done, total int64) {
-			_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
+		dlErr := sf.DownloadStream(dlCtx, info, w.threads, pw, func(done, total int64) {
+			_ = w.svc.UpdateItem(dlCtx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
 		})
 		_ = pw.CloseWithError(dlErr)
 		dlErrCh <- dlErr
@@ -369,15 +378,18 @@ func (w *Worker) tryStreamDownloadUpload(ctx context.Context, fetcher telegram.F
 	res, upErr := client.RCat(ctx, pr, dst, info.Size, func(done, total int64, speed float64) {
 		_ = w.updateUploadProgress(ctx, upID, done, total, speed)
 	})
+	// RCat 返回（無論成功或提早失敗）後立刻取消下載協程並關閉 pipe，防止阻塞
+	cancelDL()
 	_ = pr.Close()
 	dlErr := <-dlErrCh
 
 	if dlErr != nil || upErr != nil {
+		// 若 RCat 先失敗，取消管道會讓 dlErr 成為 io.ErrClosedPipe / context.Canceled，應保留真正的 rclone 錯誤
 		errCombined := upErr
-		if dlErr != nil {
+		if errCombined == nil || (dlErr != nil && !errors.Is(dlErr, io.ErrClosedPipe) && !errors.Is(dlErr, context.Canceled)) {
 			errCombined = dlErr
 		}
-		_ = w.finishUpload(ctx, upID, "failed", 0, 0, errCombined.Error())
+		_ = w.finishUpload(context.WithoutCancel(ctx), upID, "failed", 0, 0, errCombined.Error())
 		return true, errCombined
 	}
 	_ = w.finishUpload(ctx, upID, "success", res.Bytes, int64(res.SpeedBps), "")
@@ -496,6 +508,19 @@ func (w *Worker) readSettingString(ctx context.Context, key string) string {
 		return s
 	}
 	return strings.Trim(raw, `"`)
+}
+
+func (w *Worker) readAria2Secret(ctx context.Context) string {
+	if enc := strings.TrimSpace(w.readSettingString(ctx, "aria2.secret_enc")); enc != "" {
+		plain, err := crypt.DecryptBase64(w.masterKey, enc)
+		if err == nil {
+			return string(plain)
+		}
+		w.log.Warn("解密 aria2.secret_enc 失敗", "error", err)
+		return ""
+	}
+	// 向下相容舊版明文設定鍵（下次保存設定時會自動遷移為密文）
+	return w.readSettingString(ctx, "aria2.secret")
 }
 
 func (w *Worker) readSettingLines(ctx context.Context, key string) []string {

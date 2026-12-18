@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gakiyukr/tg-archive/internal/archive"
+	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
 	"github.com/gakiyukr/tg-archive/internal/telegraph"
 	"github.com/gakiyukr/tg-archive/internal/upload"
@@ -82,6 +83,9 @@ type Worker struct {
 	// 上傳階段依賴（rclone 模板配置；任務 config 提供目標 remote）
 	uploadCfg upload.Config
 
+	// masterKey 用於解密 settings 表中的加密密鑰（如 aria2.secret_enc）。
+	masterKey [crypt.KeySize]byte
+
 	// minFreeSpace 為下載目錄最低可用空間（位元組；0 = 不檢查）。
 	minFreeSpace int64
 
@@ -118,6 +122,8 @@ type WorkerOptions struct {
 	RelayProvider func(ctx context.Context) telegram.RelayOptions
 	// 上傳相關（rclone 模板；任務 config.target_remote 提供目標）
 	Upload upload.Config
+	// MasterKey 用於解密 settings 表中以 AES-256-GCM 儲存的密鑰（例如 aria2.secret_enc）。
+	MasterKey [crypt.KeySize]byte
 	// MinFreeSpace 為下載目錄最低可用空間（位元組；0 = 不檢查）
 	MinFreeSpace int64
 	// AllowedImageHosts 為額外允許的 Telegraph 圖片 host（自建鏡像 / 測試用）；
@@ -149,6 +155,7 @@ func NewWorker(mgr telegram.Fetcher, svc *Service, opt WorkerOptions) *Worker {
 		accounts:          opt.Accounts,
 		relayProvider:     opt.RelayProvider,
 		uploadCfg:         opt.Upload,
+		masterKey:         opt.MasterKey,
 		minFreeSpace:      opt.MinFreeSpace,
 		allowedImageHosts: opt.AllowedImageHosts,
 	}
@@ -704,12 +711,25 @@ func extForContentType(ct string) string {
 	return ""
 }
 
-// maybeExtractPhase 下載階段結束後：archive 任務且存在待解壓項目時進入解壓階段。
+// shouldExtractTask 判斷任務是否應執行解壓階段（支援 archive 與外部下載源）。
+func shouldExtractTask(taskType TaskType, cfg Config) bool {
+	if !cfg.Extract {
+		return false
+	}
+	switch taskType {
+	case TypeArchive, TypeYtdlp, TypeDirectLink, TypeAria2:
+		return true
+	default:
+		return false
+	}
+}
+
+// maybeExtractPhase 下載階段結束後：允許解壓的任務且存在待解壓項目時進入解壓階段。
 func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
 	if w.taskStopped(ctx, t.ID) {
 		return nil
 	}
-	if t.Type != TypeArchive || !t.Config.Extract {
+	if !shouldExtractTask(t.Type, t.Config) {
 		// 純下載任務：無解壓階段，續查上傳階段
 		return w.maybeUploadPhase(ctx, t)
 	}
@@ -718,7 +738,7 @@ func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
 	if err != nil {
 		return err
 	}
-	forceExtract := t.Type == TypeArchive && t.Config.Extract
+	forceExtract := shouldExtractTask(t.Type, t.Config)
 	hasExtractWork := false
 	for _, it := range items {
 		// archive 候選（或強制解壓模式下尚未判定為非壓縮包的項目）且已下載／解壓中／失敗 → 需解壓
@@ -767,7 +787,7 @@ func (w *Worker) runExtractPhase(ctx context.Context, t *Task) error {
 			if item.ArchiveFormat == "none" {
 				continue
 			}
-			if !(t.Type == TypeArchive && t.Config.Extract) && item.MediaType != string(telegram.MediaArchive) {
+			if !shouldExtractTask(t.Type, t.Config) && item.MediaType != string(telegram.MediaArchive) {
 				continue
 			}
 		default:
@@ -1257,6 +1277,10 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 		_ = w.svc.UpdateArchiveInfo(item.ID, "none", item.MediaType == string(telegram.MediaArchive))
 		if item.MediaType != string(telegram.MediaArchive) {
 			if t.Config.AutoUpload && t.Config.TargetRemote != "" {
+				// 退回 downloaded（特別是在 failed_ex 重試由 extracting 進來時），避免卡死於 extracting
+				if item.Status != ItemDownloaded {
+					return w.settleItem(ctx, item, ItemUpdate{Status: ItemDownloaded})
+				}
 				return nil
 			}
 			return w.settleItem(ctx, item, ItemUpdate{Status: ItemDone})
@@ -1470,8 +1494,11 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 			return w.copyRegisteredToDestWithStatus(ctx, item, existingPath, destName, nextStatus)
 		}
 		// 上傳任務或強制解壓任務：引用既有檔案（標 downloaded 供後續階段處理——
-		// 內容已在手，避免重複下載仍能完成解壓/上傳語意）
+		// 內容已在手，避免重複下載仍能完成解壓/上傳語意）；同時遞增 ref_count 防止
+		// 本任務 keep_local=false 上傳完成時誤刪其他任務保留的實體檔。
 		if autoUpload || forceExtract {
+			_, _ = w.svc.db.ExecContext(ctx,
+				"UPDATE files SET ref_count = ref_count + 1 WHERE media_key = ?", info.Key)
 			hash, _ := w.fileHashByKey(ctx, info.Key)
 			return w.settleItem(ctx, item, ItemUpdate{
 				Status:      ItemDownloaded,
@@ -1511,9 +1538,9 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 			HasPartOffset: true,
 		})
 	}
-	if mgr, ok := fetcher.(*telegram.Manager); ok && w.relayProvider != nil {
+	if rf, ok := fetcher.(relayFetcher); ok && w.relayProvider != nil {
 		relayOpt := w.relayProvider(ctx)
-		err = mgr.DownloadMediaWithRelay(ctx, peer, item.MessageID, info, partPath, partOffset, w.threads, relayOpt, progFn)
+		err = rf.DownloadMediaWithRelay(ctx, peer, item.MessageID, info, partPath, partOffset, w.threads, relayOpt, progFn)
 	} else {
 		err = fetcher.DownloadMedia(ctx, info, partPath, partOffset, w.threads, progFn)
 	}

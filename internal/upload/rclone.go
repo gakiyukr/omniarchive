@@ -458,6 +458,19 @@ func (c *Client) RCat(ctx context.Context, reader io.Reader, dst string, totalBy
 	}, nil
 }
 
+// formatRcloneIncludePattern 智慧格式化 rclone --include 篩選條件：
+// 已是 {{regex}} 原樣透傳；純正則語法自動包 {{...}}；一般 glob（如 *.mp4）直接原樣傳入避免語法錯。
+func formatRcloneIncludePattern(p string) string {
+	if strings.HasPrefix(p, "{{") && strings.HasSuffix(p, "}}") {
+		return p
+	}
+	// 偵測常見正則特徵（錨點、逸出、群組、或運算子、量詞）
+	if strings.ContainsAny(p, `^$|\()+`) {
+		return "{{" + p + "}}"
+	}
+	return p
+}
+
 // Transfer 以 `rclone copy` 在兩個 Rclone Remote 之間直接跨雲互傳（支援可選 include glob/regex 篩選）。
 func (c *Client) Transfer(ctx context.Context, srcRemotePath, dstRemotePath, includePattern string, onProgress ProgressFn) (*UploadResult, error) {
 	if _, _, err := SplitRemotePath(srcRemotePath); err != nil {
@@ -473,8 +486,12 @@ func (c *Client) Transfer(ctx context.Context, srcRemotePath, dstRemotePath, inc
 		if strings.ContainsAny(p, "\r\n\x00") {
 			return nil, errors.New("upload: 過濾規則不可包含控制字元")
 		}
-		// 支援正則（{{regex}} 語法為 rclone 原生 filter regex 寫法）
-		args = append(args, "--include", "{{"+p+"}}")
+		// 智慧識別篩選語法：
+		// 1) 已以 rclone {{regex}} 包裹 → 原樣透傳避免雙重包裝
+		// 2) 常見 glob（如 *.mp4、**/*.zip）→ 原樣透傳給 rclone --include
+		// 3) 顯式正則（含 ^ $ | \ ( ) [ ] + 等正則語法）→ 自動以 {{...}} 包裹
+		inc := formatRcloneIncludePattern(p)
+		args = append(args, "--include", inc)
 	}
 	args = append(args, "--", srcRemotePath, dstRemotePath)
 

@@ -15,7 +15,11 @@ func TestValidateYtdlpArgsAndRedactProxy(t *testing.T) {
 	if err := ValidateYtdlpArgs([]string{"--no-playlist", "--sub-langs=zh-Hant"}); err != nil {
 		t.Fatalf("合法 yt-dlp 參數不應報錯: %v", err)
 	}
-	for _, bad := range []string{"--exec", "--exec=rm -rf /", "--config-location=/etc/passwd", "-o", "--proxy=http://1.2.3.4"} {
+	for _, bad := range []string{
+		"--exec", "--exec=rm -rf /", "--exe", "--config-location=/etc/passwd",
+		"-o", "-o/tmp/pwn", "--ffmpeg-location=/bin/sh", "--alias=x",
+		"--proxy=http://1.2.3.4", "http://127.0.0.1:8080/internal",
+	} {
 		if err := ValidateYtdlpArgs([]string{bad}); err == nil {
 			t.Errorf("危險參數 %q 應被拒絕", bad)
 		}
@@ -30,6 +34,8 @@ func TestCheckSafePublicURLBlocksSSRF(t *testing.T) {
 	blocked := []string{
 		"http://127.0.0.1:8080/secret",
 		"http://localhost/admin",
+		"http://0.0.0.1/unspecified",
+		"http://100.64.0.1/cgnat",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://10.0.0.1/internal",
 		"http://192.168.1.1/",

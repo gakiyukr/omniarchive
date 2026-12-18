@@ -59,3 +59,12 @@ func (f *dynamicFetcher) DownloadStream(ctx context.Context, info telegram.Media
 	}
 	return mgr.DownloadStream(ctx, info, threads, dst, onProgress)
 }
+
+// DownloadMediaWithRelay 讓單帳號模式同樣支援 Helper Bots 中轉加速池。
+func (f *dynamicFetcher) DownloadMediaWithRelay(ctx context.Context, sourcePeer telegram.PeerRef, sourceMsgID int64, info telegram.MediaInfo, partPath string, partOffset int64, threads int, relayOpt telegram.RelayOptions, onProgress telegram.DownloadProgress) error {
+	mgr, err := f.manager(ctx)
+	if err != nil {
+		return err
+	}
+	return mgr.DownloadMediaWithRelay(ctx, sourcePeer, sourceMsgID, info, partPath, partOffset, threads, relayOpt, onProgress)
+}

@@ -29,6 +29,7 @@ import { notify } from "../components/toast-provider";
 import { Card } from "../components/ui/card";
 import { Checkbox } from "../components/ui/checkbox";
 import { CustomSelect } from "../components/ui/select";
+import { Textarea } from "../components/ui/textarea";
 import { navigatePath, parseRoute, subscribeRoute } from "../lib/router";
 
 type Tab = "rules" | "parsers" | "webhooks" | "bot";
@@ -743,7 +744,7 @@ function ParsersTab() {
                   [{parseResult.plugin}] {parseResult.title || parseResult.url}
                 </div>
                 <ul className="max-h-36 space-y-1 overflow-y-auto text-dim">
-                  {parseResult.resources.map((r, idx) => (
+                  {(parseResult.resources ?? []).map((r, idx) => (
                     <li key={idx} className="truncate">
                       • {r.filename || `resource_${idx + 1}`} — {r.url}
                     </li>
@@ -792,9 +793,9 @@ function ParsersTab() {
           )}
         </Card.Header>
         <Card.Content className="space-y-3">
-          <textarea
+          <Textarea
             rows={18}
-            className={`${inputClass} font-mono text-xs leading-relaxed`}
+            className="min-h-[22rem] font-mono text-xs leading-relaxed"
             value={script}
             onChange={(e) => setScript(e.target.value)}
             placeholder={`registerParser({\n  metadata: { name: "my-site", version: "1.0.0", apiVersion: "1", description: "..." },\n  canHandle: function(url) { return false; },\n  parse: function(url) { return { title: "", resources: [] }; }\n});`}

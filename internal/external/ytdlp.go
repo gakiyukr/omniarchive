@@ -15,40 +15,35 @@ import (
 	"strings"
 )
 
-// blockedYtdlpFlags 禁止任何可執行外部程式、讀寫任意檔案或繞過代理／配置隔離的危險旗標。
-var blockedYtdlpFlags = map[string]bool{
-	"--exec":                  true,
-	"--exec-before-download":  true,
-	"--config-location":       true,
-	"--config-locations":      true,
-	"--load-info-json":        true,
-	"--batch-file":            true,
-	"-a":                      true,
-	"--downloader":            true,
-	"--external-downloader":   true,
-	"--paths":                 true,
-	"-P":                      true,
-	"--cache-dir":             true,
-	"--postprocessor-args":    true,
-	"--ppa":                   true,
-	"--netrc":                 true,
-	"-n":                      true,
-	"--netrc-cmd":             true,
-	"--netrc-location":        true,
-	"--plugin-dirs":           true,
-	"--update":                true,
-	"-U":                      true,
-	"--update-to":             true,
-	"--proxy":                 true,
-	"--cookies":               true,
-	"--cookies-from-browser":  true,
-	"--output":                true,
-	"-o":                      true,
-	"--print-to-file":         true,
-	"--download-archive":      true,
+// allowedYtdlpFlags 採嚴格白名單校驗使用者提供的額外 yt-dlp 參數，
+// 徹底阻斷合併短旗標（如 -o/tmp/x）、長旗標前綴縮寫（--exe）、--ffmpeg-location、--alias 與位置參數 URL 繞過。
+var allowedYtdlpFlags = map[string]bool{
+	"--no-playlist":         true,
+	"--yes-playlist":        true,
+	"--write-subs":          true,
+	"--write-auto-subs":     true,
+	"--embed-subs":          true,
+	"--embed-thumbnail":     true,
+	"--embed-metadata":      true,
+	"--sub-langs":           true,
+	"--sub-format":          true,
+	"--merge-output-format": true,
+	"--remux-video":         true,
+	"--recode-video":        true,
+	"--format-sort":         true,
+	"--limit-rate":          true,
+	"--concurrent-fragments": true,
+	"--retries":             true,
+	"--fragment-retries":    true,
+	"--audio-quality":       true,
+	"--geo-bypass":          true,
+	"--ignore-errors":       true,
+	"--sponsorblock-remove": true,
+	"--sponsorblock-mark":   true,
 }
 
-// ValidateYtdlpArgs 校驗使用者提供的額外 yt-dlp 旗標，拒絕所有危險選項。
+// ValidateYtdlpArgs 以嚴格白名單校驗使用者提供的額外 yt-dlp 旗標，
+// 拒絕所有非白名單旗標、短旗標合併、長旗標縮寫及任意位置參數（防 RCE 與 SSRF）。
 func ValidateYtdlpArgs(args []string) error {
 	for _, raw := range args {
 		a := strings.TrimSpace(raw)
@@ -58,8 +53,11 @@ func ValidateYtdlpArgs(args []string) error {
 		if strings.ContainsAny(a, "\r\n\x00") {
 			return errors.New("external: yt-dlp 參數不可包含控制字元")
 		}
+		if !strings.HasPrefix(a, "--") || a == "--" {
+			return fmt.Errorf("external: 僅允許明確的長旗標白名單參數，拒絕 %q", a)
+		}
 		flagName, _, _ := strings.Cut(a, "=")
-		if blockedYtdlpFlags[flagName] {
+		if !allowedYtdlpFlags[flagName] {
 			return fmt.Errorf("external: 出於安全考量禁止使用 yt-dlp 參數 %q", flagName)
 		}
 	}

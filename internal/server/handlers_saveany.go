@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -343,6 +342,7 @@ func (s *Server) handleHelperBotsList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHelperBotsCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name   string `json:"name"`
+		Label  string `json:"label"` // 向下相容舊欄位名
 		Token  string `json:"token"`
 		Verify *bool  `json:"verify"`
 	}
@@ -350,11 +350,15 @@ func (s *Server) handleHelperBotsCreate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
 		return
 	}
+	botName := strings.TrimSpace(req.Name)
+	if botName == "" {
+		botName = strings.TrimSpace(req.Label)
+	}
 	verify := true
 	if req.Verify != nil {
 		verify = *req.Verify
 	}
-	row, err := s.helperBots.Create(r.Context(), req.Name, req.Token, verify)
+	row, err := s.helperBots.Create(r.Context(), botName, req.Token, verify)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
@@ -552,12 +556,9 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSystemRestart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"ok":      true,
-		"message": "服務將於 1 秒後重啟",
+		"message": "服務將於 1 秒後優雅重啟",
 	})
-	go func() {
-		time.Sleep(1 * time.Second)
-		os.Exit(0)
-	}()
+	s.triggerRestart(w)
 }
 
 func (s *Server) handleSystemUpdateCheck(w http.ResponseWriter, r *http.Request) {
@@ -580,13 +581,9 @@ func (s *Server) handleSystemUpdateApply(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, map[string]any{
 		"ok":             true,
 		"latest_version": res.LatestVersion,
-		"message":        "新版二進位已驗證並替換，服務將於 1 秒後自動重啟生效",
+		"message":        "新版二進位已驗證並替換，服務將於 1 秒後優雅重啟生效",
 	})
-	// 異步退出觸發 systemd Restart=on-failure 拉起新版
-	go func() {
-		time.Sleep(1 * time.Second)
-		os.Exit(0)
-	}()
+	s.triggerRestart(w)
 }
 
 // 確保 context 導入不被誤刪

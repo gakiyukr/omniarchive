@@ -112,3 +112,26 @@ func TestServiceCRUDAndResolveWithGHTTP(t *testing.T) {
 		t.Fatal("停用插件後不應再匹配")
 	}
 }
+
+func TestEngineRejectsNullParseAndSSRF(t *testing.T) {
+	eng := &Engine{Timeout: 2 * time.Second}
+	ctx := context.Background()
+
+	nullScript := `registerParser({
+		metadata: { name: "null-ret", version: "1.0", apiVersion: "1" },
+		canHandle: function() { return true; },
+		parse: function() { return null; }
+	});`
+	if _, handled, err := eng.Execute(ctx, nullScript, "https://example.com/a"); !handled || err == nil {
+		t.Fatalf("parse 回傳 null 應回錯: handled=%v err=%v", handled, err)
+	}
+
+	ssrfScript := `registerParser({
+		metadata: { name: "ssrf", version: "1.0", apiVersion: "1" },
+		canHandle: function() { return true; },
+		parse: function() { ghttp.get("http://127.0.0.1:1/"); return { resources: [] }; }
+	});`
+	if _, handled, err := eng.Execute(ctx, ssrfScript, "https://example.com/a"); !handled || err == nil {
+		t.Fatalf("ghttp 存取 127.0.0.1 應被 SSRF 阻斷: handled=%v err=%v", handled, err)
+	}
+}

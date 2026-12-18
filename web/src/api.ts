@@ -351,12 +351,12 @@ export interface ParseResult {
 
 export interface HelperBotRow {
   id: number;
-  label: string;
+  name: string;
   username: string;
-  bot_user_id: number;
   enabled: boolean;
   last_used_at: number;
   created_at: number;
+  updated_at?: number;
 }
 
 export interface WebhookRow {

@@ -70,7 +70,7 @@ export default function HelperBotsSection() {
     setBusy(true);
     try {
       await api.post("/api/telegram/helper-bots", {
-        label: label.trim() || `Helper-${bots.length + 1}`,
+        name: label.trim() || `Helper-${bots.length + 1}`,
         token: token.trim(),
       });
       setLabel("");
@@ -207,7 +207,7 @@ export default function HelperBotsSection() {
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-panel2/30 px-3.5 py-2.5 text-xs"
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <span className="truncate font-medium text-main">{b.label}</span>
+                  <span className="truncate font-medium text-main">{b.name || `Bot #${b.id}`}</span>
                   {b.username && <span className="text-dim">@{b.username}</span>}
                   <StatusChip
                     status={b.enabled ? "enabled" : "disabled"}

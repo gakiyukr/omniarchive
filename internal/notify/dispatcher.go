@@ -15,13 +15,17 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/tg-archive/internal/external"
 )
 
 const (
@@ -96,7 +100,7 @@ func NewService(db *database.DB, key [crypt.KeySize]byte, log *slog.Logger) *Ser
 		db:   db,
 		key:  key,
 		log:  log,
-		http: &http.Client{Timeout: 10 * time.Second},
+		http: external.NewSafeHTTPClient(10*time.Second, false),
 	}
 }
 
@@ -128,9 +132,17 @@ func validateHookInput(in HookInput) error {
 			return errors.New("notify: Webhook 目標必須為有效的 http:// 或 https:// URL")
 		}
 	case KindExec:
-		// Exec Hook 必須為單一可執行檔路徑，不透過 shell 解析，避免指令注入
-		if strings.ContainsAny(target, ";&|`$") {
+		// Exec Hook 必須為單一絕對可執行檔路徑，禁止相對路徑、路徑穿越與 shell 符號
+		if strings.ContainsAny(target, ";&|`$<>\"'") {
 			return errors.New("notify: Exec Hook 僅接受可執行檔路徑，不可包含 shell 控制符號")
+		}
+		if !filepath.IsAbs(target) {
+			return errors.New("notify: Exec Hook 必須為絕對路徑")
+		}
+		for _, part := range strings.Split(filepath.ToSlash(target), "/") {
+			if part == ".." {
+				return errors.New("notify: Exec Hook 路徑不可包含 '..'")
+			}
 		}
 	default:
 		return fmt.Errorf("notify: 不支援的類型 %q（支援 webhook / exec）", in.Kind)
@@ -397,7 +409,21 @@ func (s *Service) deliverOne(ctx context.Context, kind, target, secret string, e
 		}
 		return nil
 	case KindExec:
-		cmd := exec.CommandContext(ctx, target)
+		cleanTarget := filepath.Clean(target)
+		if !filepath.IsAbs(cleanTarget) {
+			return errors.New("exec hook 必須為絕對路徑")
+		}
+		st, err := os.Stat(cleanTarget)
+		if err != nil {
+			return fmt.Errorf("exec hook 檔案無效: %w", err)
+		}
+		if !st.Mode().IsRegular() {
+			return errors.New("exec hook 目標必須為常規檔案")
+		}
+		if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+			return errors.New("exec hook 目標缺少執行權限")
+		}
+		cmd := exec.CommandContext(ctx, cleanTarget)
 		cmd.Env = append(cmd.Environ(),
 			"TG_ARCHIVE_EVENT="+ev.Type,
 			"TG_ARCHIVE_TASK_ID="+fmt.Sprint(ev.TaskID),
@@ -407,7 +433,8 @@ func (s *Service) deliverOne(ctx context.Context, kind, target, secret string, e
 			"TG_ARCHIVE_PAYLOAD="+string(payload),
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("exec hook 失敗: %w (%s)", err, strings.TrimSpace(string(out)))
+			s.log.Warn("exec hook 執行失敗", "target", cleanTarget, "error", err, "output", strings.TrimSpace(string(out)))
+			return fmt.Errorf("exec hook 執行失敗: %w", err)
 		}
 		return nil
 	default:

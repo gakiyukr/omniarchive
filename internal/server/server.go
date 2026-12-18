@@ -64,6 +64,29 @@ type Server struct {
 	telegraphAPIBase string
 	// startedAt 記錄進程啟動時間（供 /api/system/info 計算運行時長）
 	startedAt time.Time
+	// restartFn 供 /api/system/restart 與 /api/system/update 觸發優雅關機並重啟
+	restartFn func()
+}
+
+// SetRestartHook 注入優雅重啟回呼（由 cli/run.go 掛載，確保關閉 DB 後以非零碼退出觸發 systemd Restart=on-failure）。
+func (s *Server) SetRestartHook(fn func()) {
+	s.restartFn = fn
+}
+
+// triggerRestart 先刷出 HTTP 回應，再異步執行優雅重啟（或以非零碼 42 退出觸發 systemd Restart=on-failure）。
+func (s *Server) triggerRestart(w http.ResponseWriter) {
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	fn := s.restartFn
+	go func() {
+		time.Sleep(800 * time.Millisecond)
+		if fn != nil {
+			fn()
+			return
+		}
+		os.Exit(42)
+	}()
 }
 
 // New 建立伺服器（含管理員密碼確保邏輯）。

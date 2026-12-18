@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -505,8 +506,13 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 		_ = c.sendMessage(ctx, token, chatID, fmt.Sprintf("✅ 已建立任務 #%d（%s），排程器將自動執行。", t.ID, dest), nil)
 
 	case "telegraph":
+		pagePath, perr := telegraph.ParsePath(act.URL)
+		if perr != nil {
+			_ = c.sendMessage(ctx, token, chatID, "❌ 無效 Telegraph 連結："+perr.Error(), nil)
+			return
+		}
 		client := telegraph.NewClient()
-		page, err := client.GetPage(ctx, act.URL)
+		page, err := client.GetPage(ctx, pagePath)
 		if err != nil {
 			_ = c.sendMessage(ctx, token, chatID, "❌ 解析 Telegraph 失敗："+err.Error(), nil)
 			return
@@ -514,6 +520,10 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 		imgs := make([]tasks.TelegraphImage, 0, len(page.Images))
 		for _, im := range page.Images {
 			imgs = append(imgs, tasks.TelegraphImage{URL: im.URL, FileName: im.FileName})
+		}
+		dest := telegraph.SuggestFolder(page)
+		if strings.TrimSpace(dest) == "" {
+			dest = fmt.Sprintf("telegraph_%d", time.Now().Unix())
 		}
 		autoUp := mode != "local" && defRemote != ""
 		t, err := c.tasks.CreateTelegraph(ctx, tasks.CreateTelegraphParams{
@@ -524,7 +534,7 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 				TargetRemote: defRemote,
 				AutoUpload:   autoUp,
 				KeepLocal:    true,
-				DestName:     telegraph.SuggestFolder(page),
+				DestName:     dest,
 			},
 		})
 		if err != nil {
@@ -750,11 +760,19 @@ func (c *Controller) getUpdates(ctx context.Context, token string, offset int64)
 	}
 	defer resp.Body.Close()
 	var body struct {
-		OK     bool       `json:"ok"`
-		Result []tgUpdate `json:"result"`
+		OK          bool       `json:"ok"`
+		ErrorCode   int        `json:"error_code"`
+		Description string     `json:"description"`
+		Result      []tgUpdate `json:"result"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("telegram bot API HTTP %d", resp.StatusCode)
+		}
 		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK || !body.OK {
+		return nil, fmt.Errorf("telegram bot getUpdates 失敗 (HTTP %d, code=%d): %s", resp.StatusCode, body.ErrorCode, body.Description)
 	}
 	return body.Result, nil
 }
@@ -778,7 +796,11 @@ func (c *Controller) sendMessage(ctx context.Context, token string, chatID int64
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("telegram sendMessage HTTP %d", resp.StatusCode)
+	}
 	return nil
 }
 
@@ -797,6 +819,10 @@ func (c *Controller) answerCallback(ctx context.Context, token, callbackID, text
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("telegram answerCallbackQuery HTTP %d", resp.StatusCode)
+	}
 	return nil
 }

@@ -140,9 +140,7 @@ func (m *Manager) DownloadMediaWithRelay(
 		}()
 
 		botCtx, cancelBots := context.WithCancel(ctx)
-		defer cancelBots()
-
-		workers, closeWorkers := startRelayBots(botCtx, m.cfg, relayOpt.Bots, relayPeer.ChannelID, relayMsgID)
+		workers, closeWorkers := startRelayBots(botCtx, cancelBots, m.cfg, relayOpt.Bots, relayPeer.ChannelID, relayMsgID)
 		defer closeWorkers()
 
 		if len(workers) < 2 {
@@ -219,7 +217,8 @@ func (m *Manager) DownloadMediaWithRelay(
 	}
 	if fallback {
 		_ = file.Close()
-		return m.DownloadMedia(ctx, info, partPath, partOffset, threads, onProgress)
+		// 傳入已對齊截斷的 offset（而非原 partOffset），防止 DownloadMedia 誤判超長清空既有 .part 進度
+		return m.DownloadMedia(ctx, info, partPath, offset, threads, onProgress)
 	}
 	return nil
 }
@@ -255,6 +254,9 @@ func (c *relayMultiClient) UploadGetFile(ctx context.Context, req *tg.UploadGetF
 	if n > 0 {
 		start := int(c.counter.Add(1)-1) % n
 		for i := 0; i < n; i++ {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			w := c.workers[(start+i)%n]
 			wReq := *req
 			wReq.Location = w.location
@@ -263,6 +265,9 @@ func (c *relayMultiClient) UploadGetFile(ctx context.Context, req *tg.UploadGetF
 				return res, nil
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return c.base.UploadGetFile(ctx, req)
 }
@@ -286,13 +291,18 @@ func (c *relayMultiClient) UploadGetWebFile(ctx context.Context, req *tg.UploadG
 // startRelayBots 並行登入 Helper Bots 並取得各自對中轉訊息的 InputFileLocation。
 func startRelayBots(
 	ctx context.Context,
+	cancelAll context.CancelFunc,
 	cfg config.TelegramConfig,
 	specs []RelayBotSpec,
 	channelID int64,
 	relayMsgID int,
 ) ([]*activeRelayWorker, func()) {
 	if cfg.APIID == 0 || cfg.APIHash == "" {
-		return nil, func() {}
+		return nil, func() {
+			if cancelAll != nil {
+				cancelAll()
+			}
+		}
 	}
 
 	var (
@@ -312,12 +322,24 @@ func startRelayBots(
 		}
 		wg.Add(1)
 		readyDone.Add(1)
-		go func(sp RelayBotSpec) {
+		botRunCtx, cancelSingle := context.WithCancel(ctx)
+		readyFlag := make(chan struct{})
+		// 單個 Bot 握手逾時 20 秒即單獨取消，避免拖住整體啟動
+		go func() {
+			select {
+			case <-readyFlag:
+			case <-readyTimeoutCtx.Done():
+				cancelSingle()
+			}
+		}()
+		go func(sp RelayBotSpec, runCtx context.Context, cancelMe context.CancelFunc, readyCh chan struct{}) {
 			defer wg.Done()
+			defer cancelMe()
 			signalled := false
 			markReady := func() {
 				if !signalled {
 					signalled = true
+					close(readyCh)
 					readyDone.Done()
 				}
 			}
@@ -333,8 +355,8 @@ func startRelayBots(
 				NoUpdates:   true,
 				Middlewares: []gotdTelegram.Middleware{waiter},
 			})
-			_ = waiter.Run(ctx, func(ctx context.Context) error {
-				return client.Run(ctx, func(ctx context.Context) error {
+			_ = waiter.Run(runCtx, func(rctx context.Context) error {
+				return client.Run(rctx, func(cctx context.Context) error {
 					if _, err := client.Auth().Bot(readyTimeoutCtx, sp.Token); err != nil {
 						markReady()
 						return err
@@ -373,19 +395,26 @@ func startRelayBots(
 					markReady()
 
 					select {
-					case <-ctx.Done():
+					case <-cctx.Done():
 					case <-doneCh:
 					}
 					return nil
 				})
 			})
-		}(spec)
+		}(spec, botRunCtx, cancelSingle, readyFlag)
 	}
 
 	readyDone.Wait()
+	var closeOnce sync.Once
 	closeFn := func() {
-		close(doneCh)
-		wg.Wait()
+		closeOnce.Do(func() {
+			// 先取消所有 Bot context，再關閉 doneCh 與等待退出，杜絕 LIFO defer 關閉死鎖
+			if cancelAll != nil {
+				cancelAll()
+			}
+			close(doneCh)
+			wg.Wait()
+		})
 	}
 	return workers, closeFn
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -111,6 +112,7 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				Log:            app.Log,
 				MinFreeSpace:   app.Cfg.Limits.MinFreeSpaceMB << 20,
 				Upload:         app.uploadConfig(),
+				MasterKey:      app.Key,
 				Accounts:       accountPool,
 				RelayProvider:  helperBotsSvc.RelayOptions,
 			})
@@ -131,9 +133,12 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				},
 			})
 
-			// SIGINT/SIGTERM → 優雅停止（在跑任務保存進度）
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			// SIGINT/SIGTERM 或 Web 請求重啟 → 優雅停止（在跑任務保存進度）
+			sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			ctx, cancelRun := context.WithCancel(sigCtx)
+			defer cancelRun()
+			var restartRequested atomic.Bool
 
 			// 頻道增量監聽背景輪詢 + 即時 MTProto 推送監聽
 			monitorSvc := service.NewMonitorService(app.DB, svc, accountPool, nil, app.Log)
@@ -185,6 +190,10 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				webServer.SetTaskService(svc)
 				webServer.SetMonitorService(monitorSvc)
 				webServer.SetAutomationServices(rulesSvc, pluginsSvc, helperBotsSvc, notifierSvc, botCtrl)
+				webServer.SetRestartHook(func() {
+					restartRequested.Store(true)
+					cancelRun()
+				})
 				go func() {
 					if err := webServer.ListenAndServe(ctx); err != nil {
 						app.Log.Error("Web 服務異常", "error", err)
@@ -213,6 +222,11 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				return err
 			}
 			fmt.Println("調度器已停止。")
+			if restartRequested.Load() {
+				// 明確先完成資源關閉與資料庫 checkpoint，再以非零碼 42 退出通知 systemd 重啟
+				app.Close()
+				os.Exit(42)
+			}
 			return nil
 		},
 	}

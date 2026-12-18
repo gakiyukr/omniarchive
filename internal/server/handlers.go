@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/service"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
@@ -690,7 +691,7 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	}
 	v.External.YtdlpProxies = s.settingString(ctx, "ytdlp.proxies")
 	v.External.Aria2RPCURL = s.settingString(ctx, "aria2.rpc_url")
-	v.External.Aria2HasSec = s.settingString(ctx, "aria2.secret") != ""
+	v.External.Aria2HasSec = s.settingString(ctx, "aria2.secret_enc") != "" || s.settingString(ctx, "aria2.secret") != ""
 	return v
 }
 
@@ -722,6 +723,35 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UnixMilli()
 	err := s.db.WithTx(func(tx *sql.Tx) error {
 		for key, val := range validated {
+			// aria2.secret 須以 AES-256-GCM 加密存於 aria2.secret_enc，禁止明文落庫
+			if key == "aria2.secret" {
+				var plain string
+				_ = json.Unmarshal([]byte(val), &plain)
+				if _, err := tx.ExecContext(r.Context(), `DELETE FROM settings WHERE key = 'aria2.secret'`); err != nil {
+					return err
+				}
+				if strings.TrimSpace(plain) == "" {
+					if _, err := tx.ExecContext(r.Context(), `DELETE FROM settings WHERE key = 'aria2.secret_enc'`); err != nil {
+						return err
+					}
+					continue
+				}
+				encB64, err := crypt.EncryptBase64(s.key, []byte(plain))
+				if err != nil {
+					return err
+				}
+				encJSON, err := json.Marshal(encB64)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(r.Context(),
+					`INSERT INTO settings (key, value, updated_at) VALUES ('aria2.secret_enc', ?, ?)
+					 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+					string(encJSON), now); err != nil {
+					return err
+				}
+				continue
+			}
 			if _, err := tx.ExecContext(r.Context(),
 				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
 				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
