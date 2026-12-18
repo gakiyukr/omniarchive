@@ -131,11 +131,36 @@ func (c *Aria2Client) AddAndWait(ctx context.Context, uri, outputDir string, onP
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
+	cleanupGID := func(targetGID string) {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = c.call(cleanCtx, "aria2.forceRemove", targetGID)
+	}
+
+	const maxConsecutiveErrs = 5
+	consecutiveErrs := 0
+
 	for {
 		st, err := c.TellStatus(ctx, gid)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				cleanupGID(gid)
+				return nil, ctx.Err()
+			}
+			consecutiveErrs++
+			if consecutiveErrs >= maxConsecutiveErrs {
+				cleanupGID(gid)
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				cleanupGID(gid)
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+				continue
+			}
 		}
+		consecutiveErrs = 0
 		if onProgress != nil {
 			onProgress(st.CompletedLength, st.TotalLength)
 		}
@@ -147,7 +172,11 @@ func (c *Aria2Client) AddAndWait(ctx context.Context, uri, outputDir string, onP
 				continue
 			}
 			return st.Files, nil
+		case "paused":
+			cleanupGID(gid)
+			return nil, errors.New("external: Aria2 任務處於已暫停狀態")
 		case "error":
+			cleanupGID(gid)
 			return nil, fmt.Errorf("external: Aria2 下載失敗: %s", st.ErrorMessage)
 		case "removed":
 			return nil, errors.New("external: Aria2 任務已被移除")
@@ -155,9 +184,7 @@ func (c *Aria2Client) AddAndWait(ctx context.Context, uri, outputDir string, onP
 
 		select {
 		case <-ctx.Done():
-			cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = c.call(cleanCtx, "aria2.forceRemove", gid)
-			cancel()
+			cleanupGID(gid)
 			return nil, ctx.Err()
 		case <-ticker.C:
 		}
@@ -178,7 +205,8 @@ func (c *Aria2Client) TellStatus(ctx context.Context, gid string) (*Aria2Status,
 		ErrorMessage    string   `json:"errorMessage"`
 		FollowedBy      []string `json:"followedBy"`
 		Files           []struct {
-			Path string `json:"path"`
+			Path     string `json:"path"`
+			Selected string `json:"selected"`
 		} `json:"files"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
@@ -188,6 +216,9 @@ func (c *Aria2Client) TellStatus(ctx context.Context, gid string) (*Aria2Status,
 	done, _ := strconv.ParseInt(wire.CompletedLength, 10, 64)
 	files := make([]string, 0, len(wire.Files))
 	for _, f := range wire.Files {
+		if f.Selected != "" && f.Selected != "true" {
+			continue
+		}
 		if strings.TrimSpace(f.Path) != "" {
 			files = append(files, f.Path)
 		}

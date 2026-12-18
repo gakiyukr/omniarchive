@@ -24,6 +24,7 @@ import (
 
 	"github.com/gakiyukr/tg-archive/internal/archive"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/tg-archive/internal/metadata"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
 	"github.com/gakiyukr/tg-archive/internal/telegraph"
 	"github.com/gakiyukr/tg-archive/internal/upload"
@@ -228,7 +229,7 @@ func (w *Worker) RunTask(ctx context.Context, taskID int64) error {
 		accountID int64
 		fetcher   telegram.Fetcher
 	)
-	if start == StatusDownloading && !isNonMTProtoTask(t.Type) {
+	if start == StatusDownloading && !IsNonMTProtoTask(t.Type) {
 		accountID, fetcher, err = w.taskFetcher(runCtx, taskID)
 		if err != nil {
 			if runCtx.Err() != nil {
@@ -1079,7 +1080,11 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item) error {
 				"且本機產物位於自動生成的數字目錄——請為任務補上資料夾名（retry 前修改 config）後重試")
 	}
 
-	client, err := upload.NewClient(w.effectiveUploadConfig(ctx))
+	cfg := w.effectiveUploadConfig(ctx)
+	if p := w.effectiveConflictPolicy(ctx, t.Config); p != "" {
+		cfg.ConflictPolicy = p
+	}
+	client, err := upload.NewClient(cfg)
 	if err != nil {
 		return err
 	}
@@ -1143,10 +1148,21 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item) error {
 	}
 
 	if uerr != nil {
-		_ = w.finishUpload(ctx, uploadID, "failed", uploadedBytes, 0, uerr.Error())
+		_ = w.finishUpload(context.WithoutCancel(ctx), uploadID, "failed", uploadedBytes, 0, uerr.Error())
 		return fmt.Errorf("上傳失敗: %w", uerr)
 	}
 	_ = w.finishUpload(ctx, uploadID, "success", result.Bytes, int64(result.SpeedBps), "")
+
+	// 先上傳伴隨的 .meta.json 元資料檔，再進行本地清理，避免 KeepLocal=false 先刪掉檔案導致漏傳
+	if !useCopyDir {
+		w.uploadMetadataSidecarIfPresent(ctx, client, src, dst)
+	} else if item.LocalPath != "" {
+		sidecar := item.LocalPath + metadata.SidecarSuffix
+		if _, statErr := os.Stat(sidecar); statErr == nil {
+			sideDst := strings.TrimRight(dst, "/") + "/" + filepath.Base(item.LocalPath) + metadata.SidecarSuffix
+			_, _ = client.CopyTo(ctx, sidecar, sideDst, nil)
+		}
+	}
 
 	// files 表更新：只有「上傳的正是 media_key 所屬的原始檔案」時才能標為
 	// uploaded。解壓目錄上傳（useCopyDir）時原始壓縮包並未被上傳；若照樣標記，
@@ -1164,15 +1180,13 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item) error {
 					"UPDATE task_items SET extracted_dir = '', updated_at = ? WHERE id = ?",
 					time.Now().UnixMilli(), item.ID)
 			}
+			if t.Config.DeleteArchiveAfterExtract && item.LocalPath != "" {
+				w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
+			}
 		}
 		if item.LocalPath != "" && item.ExtractedDir == "" {
 			w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
 		}
-	}
-
-	// 上傳成功：若同目錄有伴隨的 .meta.json 元資料檔，一併同步上傳
-	if !useCopyDir {
-		w.uploadMetadataSidecarIfPresent(ctx, client, src, dst)
 	}
 
 	return w.settleItem(ctx, item, ItemUpdate{Status: ItemDone})
@@ -1512,10 +1526,25 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 		})
 	}
 
-	// 3.5 流式直傳模式：若任務啟用 stream 且不保留本地、不需解壓，直接邊下邊傳 Rclone rcat
-	if taskObj, gerr := w.svc.Get(ctx, item.TaskID); gerr == nil {
+	// 3.5 取得任務設定：預檢 skip 衝突策略與流式直傳模式，避免白白下載已存在的目標檔
+	effectiveName := info.FileName
+	policy := "rename"
+	taskObj, taskErr := w.svc.Get(ctx, item.TaskID)
+	if taskErr == nil {
+		effectiveName = w.resolveEffectiveFileName(ctx, taskObj, item, info.FileName)
+		policy = w.effectiveConflictPolicy(ctx, taskObj.Config)
 		if handled, serr := w.tryStreamDownloadUpload(ctx, fetcher, taskObj, item, info); handled {
 			return serr
+		}
+		if strings.EqualFold(policy, "skip") {
+			candidate := filepath.Join(w.finalDir(item.TaskID, destName), sanitizeFileName(effectiveName))
+			if st, statErr := os.Stat(candidate); statErr == nil && st.Mode().IsRegular() {
+				return w.settleItem(ctx, item, ItemUpdate{
+					Status:     ItemSkipped,
+					SkipReason: "conflict_skip",
+					LocalPath:  candidate,
+				})
+			}
 		}
 	}
 
@@ -1549,12 +1578,6 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 	}
 
 	// 6. 下載完成：套用自訂檔名模板並依衝突策略（rename / overwrite / skip）落地
-	effectiveName := info.FileName
-	policy := "rename"
-	if taskObj, gerr := w.svc.Get(ctx, item.TaskID); gerr == nil {
-		effectiveName = w.resolveEffectiveFileName(ctx, taskObj, item, info.FileName)
-		policy = w.effectiveConflictPolicy(ctx, taskObj.Config)
-	}
 	finalPath, skippedConflict, err := w.finalizeAndRenameWithPolicy(partPath, item.TaskID, destName, effectiveName, policy)
 	if err != nil {
 		return err
@@ -1982,6 +2005,13 @@ func (w *Worker) copyRegisteredToDestWithStatus(ctx context.Context, item Item, 
 	}
 	// 內容 hash 來自既有登記（findRegisteredFile 場景無 hash——從 files 表取）
 	hash, _ := w.fileHashByKey(ctx, item.MediaKey)
+	if taskObj, gerr := w.svc.Get(ctx, item.TaskID); gerr == nil {
+		var sz int64
+		if st, serr := os.Stat(target); serr == nil {
+			sz = st.Size()
+		}
+		w.maybeWriteMetadataSidecar(ctx, taskObj, item, target, filepath.Base(target), sz, hash)
+	}
 	return w.settleItem(ctx, item, ItemUpdate{
 		Status:      nextStatus,
 		LocalPath:   target,
@@ -1999,6 +2029,7 @@ func (w *Worker) removeLocalIfUnshared(ctx context.Context, localPath string, me
 	}
 	if w.svc == nil || w.svc.db == nil {
 		_ = os.Remove(localPath)
+		_ = os.Remove(localPath + metadata.SidecarSuffix)
 		return
 	}
 	var preferredKey string
@@ -2026,6 +2057,7 @@ func (w *Worker) removeLocalIfUnshared(ctx context.Context, localPath string, me
 	_ = rows.Close()
 	if len(refs) == 0 {
 		_ = os.Remove(localPath)
+		_ = os.Remove(localPath + metadata.SidecarSuffix)
 		return
 	}
 	target := refs[0]
@@ -2054,6 +2086,7 @@ func (w *Worker) removeLocalIfUnshared(ctx context.Context, localPath string, me
 	}
 	if remaining == 0 {
 		_ = os.Remove(localPath)
+		_ = os.Remove(localPath + metadata.SidecarSuffix)
 	}
 }
 

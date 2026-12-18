@@ -212,7 +212,13 @@ export default function LinkDownload({
     }
   }, [link]);
 
-  const baseConfig = (): Record<string, unknown> => {
+  useEffect(() => {
+    if (choice === "archive" || uploadChoice === "none") {
+      setStreamMode(false);
+    }
+  }, [choice, uploadChoice]);
+
+  const baseConfig = (forArchive = false): Record<string, unknown> => {
     const cfg: Record<string, unknown> = { dest_name: destName.trim() };
     if (uploadChoice === "default") {
       // 預設位置：不帶 target_remote / auto_upload，由後端套用
@@ -224,7 +230,7 @@ export default function LinkDownload({
     } else {
       cfg.auto_upload = false; // 明確不上傳（避免被後端預設目標覆蓋）
     }
-    if (streamMode && uploadChoice !== "none") {
+    if (!forArchive && streamMode && uploadChoice !== "none") {
       cfg.stream = true;
       cfg.keep_local = false;
     }
@@ -314,7 +320,7 @@ export default function LinkDownload({
         type: "archive",
         peer_ref: fwdResult.original.peer_ref,
         message_ids: ids,
-        config: { ...baseConfig(), ...extra },
+        config: { ...baseConfig(true), ...extra },
       });
       setMessage(
         `原消息壓縮包任務 #${t.id} 已建立（${t.total_items} 個項目），下載後將自動解壓。`,
@@ -419,7 +425,7 @@ export default function LinkDownload({
         peer_ref: peerRef,
         message_ids: ids,
         ...(groups ? { groups } : {}),
-        config: { ...baseConfig(), ...extra },
+        config: { ...baseConfig(type === "archive"), ...extra },
       });
       created.push(`#${t.id}`);
       return t;

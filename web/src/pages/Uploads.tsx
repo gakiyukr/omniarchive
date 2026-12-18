@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { ArrowRightLeft, FolderOpen, RefreshCw, RotateCcw, Upload } from "lucide-react";
@@ -52,17 +52,23 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
   }, [reloadKey]);
 
   const save = async () => {
+    const cleanRemote = remote.trim();
+    const cleanPath = path.trim();
+    const cleanFolder = folder.trim();
     setBusy(true);
     try {
       const view = await api.put<UploadSettingsView>("/api/settings", {
-        "upload.default_remote": remote,
-        "upload.default_remote_path": path,
-        "upload.default_folder": folder,
+        "upload.default_remote": cleanRemote,
+        "upload.default_remote_path": cleanPath,
+        "upload.default_folder": cleanFolder,
       });
       const savedRemote = view.upload?.default_remote ?? "";
       const savedPath = view.upload?.default_remote_path ?? "";
       const savedFolder = view.upload?.default_folder ?? "";
-      if (savedRemote !== remote || savedPath !== path || savedFolder !== folder) {
+      setRemote(savedRemote);
+      setPath(savedPath);
+      setFolder(savedFolder);
+      if (savedRemote !== cleanRemote || savedPath !== cleanPath || savedFolder !== cleanFolder) {
         notify.error("保存後回讀值不一致，請檢查服務狀態後重試");
         return;
       }
@@ -269,22 +275,22 @@ function UploadRecordsSection() {
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
   const pageSize = 50;
+  const reqIdRef = useRef(0);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     try {
       const data = await api.get<{ items: UploadRow[]; total: number }>(
         `/api/uploads?status=${filter}&page=${page}&page_size=${pageSize}`,
       );
+      if (reqId !== reqIdRef.current) return;
       setRows(data.items ?? []);
       setTotal(data.total ?? 0);
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return;
       notify.error(e.message);
     }
   }, [filter, page]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [filter]);
 
   const pages = Math.max(1, Math.ceil(total / pageSize));
 
@@ -329,7 +335,10 @@ function UploadRecordsSection() {
               key={s || "all"}
               size="sm"
               variant={filter === s ? "primary" : "secondary"}
-              onPress={() => setFilter(s)}
+              onPress={() => {
+                setFilter(s);
+                setPage(1);
+              }}
             >
               {s ? statusLabel(s) : "全部"}
             </Button>

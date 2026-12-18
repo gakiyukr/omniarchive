@@ -81,8 +81,10 @@ func RenderFileName(tmpl string, v NamingVars) string {
 	if out == "" {
 		return orig
 	}
-	// 若模板未含 {ext}/{orig} 且結果缺副檔名，自動補回原副檔名避免媒體無法識別
-	if ext != "" && filepath.Ext(out) == "" {
+	// 若模板未顯式含 {ext}/{orig} 且輸出尾端與原副檔名不同，補回原副檔名，
+	// 避免正文含點號（如 "v1.2 更新"）被 filepath.Ext 誤判為已有副檔名而遺失 .mp4。
+	hasExtToken := strings.Contains(t, "{ext}") || strings.Contains(t, "{orig}")
+	if ext != "" && !hasExtToken && !strings.EqualFold(filepath.Ext(out), ext) {
 		out += ext
 	}
 	return out

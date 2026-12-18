@@ -145,11 +145,11 @@ function RulesTab() {
       const [rRes, rcRes] = await Promise.all([
         api.get<{ items: RoutingRule[] }>("/api/rules"),
         api
-          .get<{ remotes: { name: string }[] }>("/api/rclone/config")
+          .get<{ remotes: string[] }>("/api/rclone/remotes")
           .catch(() => ({ remotes: [] })),
       ]);
       setRules(rRes.items ?? []);
-      const names = (rcRes.remotes ?? []).map((x) => x.name);
+      const names = rcRes.remotes ?? [];
       setRemotes(names);
       if (names.length > 0) {
         setPresetRemote((cur) => cur || names[0]);
@@ -423,11 +423,6 @@ function RulesTab() {
               }
               placeholder="例如：cloud"
             />
-            <datalist id="rclone-remotes-list">
-              {remotes.map((r) => (
-                <option key={r} value={r} />
-              ))}
-            </datalist>
           </Field>
           <Field label="目標子目錄（填 NEW-FOR-ALBUM 自動為相冊建資料夾）">
             <input
@@ -517,6 +512,11 @@ function RulesTab() {
           />
         </Field>
       </Modal>
+      <datalist id="rclone-remotes-list">
+        {remotes.map((r) => (
+          <option key={r} value={r} />
+        ))}
+      </datalist>
     </div>
   );
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -140,15 +141,12 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 			defer cancelRun()
 			var restartRequested atomic.Bool
 
-			// 頻道增量監聽背景輪詢 + 即時 MTProto 推送監聽
+			// 頻道增量監聽服務 + Telegram Bot 遙控器 + Web 服務（先完成全部初始化再啟動背景 goroutine）
 			monitorSvc := service.NewMonitorService(app.DB, svc, accountPool, nil, app.Log)
 			monitorSvc.SetFallbackManagerProvider(dynFetcher.manager)
 			monitorSvc.SetRuleService(rulesSvc)
 			monitorSvc.SetNotifier(notifierSvc)
-			go monitorSvc.RunPoller(ctx)
-			go monitorSvc.RunRealtime(ctx)
 
-			// Telegram Bot 遙控器與即時任務通知
 			botCtrl := bot.NewController(bot.Deps{
 				DB:       app.DB,
 				Key:      app.Key,
@@ -179,11 +177,10 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				Log: app.Log,
 			})
 			notifierSvc.AddListener(botCtrl.NotifyListener)
-			go botCtrl.Run(ctx)
 
-			// --web：同進程啟動 Web 服務（CLI 與 Web 共用 Service Layer）
+			var webServer *server.Server
 			if webEnabled {
-				webServer, err := server.New(app.Cfg, app.Log, app.DB, app.Key)
+				webServer, err = server.New(app.Cfg, app.Log, app.DB, app.Key)
 				if err != nil {
 					return err
 				}
@@ -194,13 +191,43 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 					restartRequested.Store(true)
 					cancelRun()
 				})
+			}
+
+			// 統一用 WaitGroup 追蹤全部背景服務，確保關閉 DB 前所有協程已完成退出
+			var (
+				bgWG     sync.WaitGroup
+				webErrMu sync.Mutex
+				webErr   error
+			)
+			bgWG.Add(3)
+			go func() {
+				defer bgWG.Done()
+				monitorSvc.RunPoller(ctx)
+			}()
+			go func() {
+				defer bgWG.Done()
+				monitorSvc.RunRealtime(ctx)
+			}()
+			go func() {
+				defer bgWG.Done()
+				botCtrl.Run(ctx)
+			}()
+
+			if webServer != nil {
+				bgWG.Add(2)
 				go func() {
+					defer bgWG.Done()
 					if err := webServer.ListenAndServe(ctx); err != nil {
 						app.Log.Error("Web 服務異常", "error", err)
+						webErrMu.Lock()
+						webErr = err
+						webErrMu.Unlock()
+						cancelRun()
 					}
 				}()
 				// 週期清理過期會話
 				go func() {
+					defer bgWG.Done()
 					ticker := time.NewTicker(time.Hour)
 					defer ticker.Stop()
 					for {
@@ -218,8 +245,17 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 			fmt.Printf("  任務併發: %d\n  下載目錄: %s\n  最低空間: %d MB\n  Web: %s\n",
 				app.Cfg.Limits.DownloadWorkers, app.Cfg.Paths.Downloads,
 				app.Cfg.Limits.MinFreeSpaceMB, onOff(webEnabled, fmt.Sprintf("http://%s", app.Cfg.Server.Listen)))
-			if err := scheduler.Run(ctx); err != nil {
-				return err
+			runErr := scheduler.Run(ctx)
+			cancelRun()
+			bgWG.Wait()
+			if runErr != nil {
+				return runErr
+			}
+			webErrMu.Lock()
+			wErr := webErr
+			webErrMu.Unlock()
+			if wErr != nil {
+				return wErr
 			}
 			fmt.Println("調度器已停止。")
 			if restartRequested.Load() {

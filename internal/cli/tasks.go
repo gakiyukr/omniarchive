@@ -129,7 +129,7 @@ func runTaskForeground(ctx context.Context, app *App, taskID int64) error {
 		return err
 	}
 	var mgr *telegram.Manager
-	if t.Type != tasks.TypeTelegraph && t.Type != tasks.TypeUpload {
+	if !tasks.IsNonMTProtoTask(t.Type) {
 		mgr, err = app.telegramManager(ctx)
 		if err != nil {
 			return err
@@ -157,6 +157,7 @@ func runTaskForegroundWithManager(ctx context.Context, app *App, mgr *telegram.M
 		Log:            app.Log,
 		MinFreeSpace:   app.Cfg.Limits.MinFreeSpaceMB << 20,
 		Upload:         app.uploadConfig(),
+		MasterKey:      app.Key,
 		Accounts:       service.NewAccountPool(accSvc),
 	})
 

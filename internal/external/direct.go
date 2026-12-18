@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -197,33 +198,63 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 		client = &cloned
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("User-Agent", "tg-archive/1.0")
-	for k, v := range req.Headers {
-		if strings.TrimSpace(k) != "" && !strings.ContainsAny(v, "\r\n") {
-			httpReq.Header.Set(k, v)
+	doGet := func(reqOffset int64) (*http.Response, error) {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, req.URL, nil)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if offset > 0 {
-		httpReq.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		httpReq.Header.Set("User-Agent", "tg-archive/1.0")
+		for k, v := range req.Headers {
+			if strings.TrimSpace(k) != "" && !strings.ContainsAny(v, "\r\n") {
+				httpReq.Header.Set(k, v)
+			}
+		}
+		if reqOffset > 0 {
+			httpReq.Header.Set("Range", fmt.Sprintf("bytes=%d-", reqOffset))
+		}
+		return client.Do(httpReq)
 	}
 
-	resp, err := client.Do(httpReq)
+	resp, err := doGet(offset)
 	if err != nil {
 		return nil, fmt.Errorf("external: HTTP 請求失敗: %w", err)
 	}
+
+	// 收到 416：校驗 Content-Range: bytes */<total> 與本地 offset 一致才視為已完成，否則截斷重下
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
+		total, ok := parseTotalFrom416(resp.Header.Get("Content-Range"))
+		if ok && total == offset {
+			res := &DirectResult{
+				FileName:    inferDirectFileName(req.URL, resp),
+				ContentType: resp.Header.Get("Content-Type"),
+				Bytes:       offset,
+			}
+			_ = resp.Body.Close()
+			return res, nil
+		}
+		_ = resp.Body.Close()
+		offset = 0
+		resp, err = doGet(0)
+		if err != nil {
+			return nil, fmt.Errorf("external: HTTP 重試請求失敗: %w", err)
+		}
+	}
+
+	// 收到 206：校驗 Content-Range 起始位移確實等於 offset，避免拼接錯位片段
+	if resp.StatusCode == http.StatusPartialContent && offset > 0 {
+		if cr := strings.TrimSpace(resp.Header.Get("Content-Range")); cr != "" {
+			if start, ok := parseStartFrom206(cr); ok && start != offset {
+				_ = resp.Body.Close()
+				offset = 0
+				resp, err = doGet(0)
+				if err != nil {
+					return nil, fmt.Errorf("external: HTTP 重試請求失敗: %w", err)
+				}
+			}
+		}
+	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
-		return &DirectResult{
-			FileName:    inferDirectFileName(req.URL, resp),
-			ContentType: resp.Header.Get("Content-Type"),
-			Bytes:       offset,
-		}, nil
-	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return nil, fmt.Errorf("external: HTTP %d", resp.StatusCode)
 	}
@@ -278,17 +309,62 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 	}, nil
 }
 
+func parseTotalFrom416(cr string) (int64, bool) {
+	cr = strings.TrimSpace(cr)
+	if !strings.HasPrefix(strings.ToLower(cr), "bytes */") {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(cr[len("bytes */"):]), 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseStartFrom206(cr string) (int64, bool) {
+	cr = strings.TrimSpace(cr)
+	if !strings.HasPrefix(strings.ToLower(cr), "bytes ") {
+		return 0, false
+	}
+	rest := strings.TrimSpace(cr[len("bytes "):])
+	dash := strings.IndexByte(rest, '-')
+	if dash <= 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(rest[:dash]), 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func sanitizeDirectName(raw string) string {
+	// 同時以 / 與 \ 切取末段，阻擋跨平台路徑穿越與控制字元
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	s = path.Base(s)
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if s == "" || s == "." || s == ".." || s == "/" || strings.Contains(s, "..") {
+		return ""
+	}
+	return s
+}
+
 func inferDirectFileName(rawURL string, resp *http.Response) string {
 	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
 		if _, params, err := mime.ParseMediaType(cd); err == nil {
-			if fn := strings.TrimSpace(params["filename"]); fn != "" {
-				return filepath.Base(fn)
+			if fn := sanitizeDirectName(params["filename"]); fn != "" {
+				return fn
 			}
 		}
 	}
 	if u, err := url.Parse(rawURL); err == nil {
-		base := path.Base(u.Path)
-		if base != "" && base != "/" && base != "." {
+		if base := sanitizeDirectName(u.Path); base != "" {
 			return base
 		}
 	}

@@ -101,10 +101,14 @@ func TestRenderFileNameAndSanitize(t *testing.T) {
 		t.Fatalf("RenderFileName = %q, want %q", got, want)
 	}
 
-	// 模板未寫 {ext} 時應自動補回原副檔名
+	// 模板未寫 {ext} 時應自動補回原副檔名（即使正文含點號如 v1.2）
 	got2 := RenderFileName("{date}_{name}", NamingVars{Date: ts, OrigName: "archive.zip"})
 	if got2 != "20260501_archive.zip" {
 		t.Fatalf("自動補回副檔名失敗: %q", got2)
+	}
+	got3 := RenderFileName("{date}_{caption}", NamingVars{Date: ts, OrigName: "clip.mp4", Caption: "v1.2 更新說明"})
+	if got3 != "20260501_v1.2 更新說明.mp4" {
+		t.Fatalf("正文含點號時未補回原副檔名: %q", got3)
 	}
 
 	if !ValidConflictPolicy("rename") || !ValidConflictPolicy("overwrite") || !ValidConflictPolicy("skip") {

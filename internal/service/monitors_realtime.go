@@ -24,7 +24,7 @@ func (s *MonitorService) RunRealtime(ctx context.Context) {
 			}
 		}
 
-		_, mgr, err := s.pickManager(ctx)
+		accID, mgr, err := s.pickManager(ctx)
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -48,9 +48,12 @@ func (s *MonitorService) RunRealtime(ctx context.Context) {
 			if old, exists := timers[monID]; exists {
 				old.Stop()
 			}
-			timers[monID] = time.AfterFunc(5*time.Second, func() {
+			var self *time.Timer
+			self = time.AfterFunc(5*time.Second, func() {
 				mu.Lock()
-				delete(timers, monID)
+				if timers[monID] == self {
+					delete(timers, monID)
+				}
 				mu.Unlock()
 				if ctx.Err() != nil {
 					return
@@ -59,10 +62,37 @@ func (s *MonitorService) RunRealtime(ctx context.Context) {
 					s.log.Warn("即時監聽觸發檢查失敗", "monitor_id", monID, "error", err)
 				}
 			})
+			timers[monID] = self
 			mu.Unlock()
 		}
 
-		err = mgr.ListenChannelMedia(ctx, triggerDebounced)
+		// 定期巡檢即時監聽開關與帳號變更：若全部關閉或主帳號切換則主動重整連線
+		subCtx, subCancel := context.WithCancel(ctx)
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-subCtx.Done():
+					return
+				case <-ticker.C:
+					if len(s.realtimeChannelMap(subCtx)) == 0 {
+						subCancel()
+						return
+					}
+					if curID, _, perr := s.pickManager(subCtx); perr != nil || (accID != 0 && curID != accID) {
+						subCancel()
+						return
+					}
+				}
+			}
+		}()
+
+		err = mgr.ListenChannelMedia(subCtx, triggerDebounced)
+		subCancel()
+		<-watchDone
 		mu.Lock()
 		for _, t := range timers {
 			t.Stop()
@@ -71,7 +101,7 @@ func (s *MonitorService) RunRealtime(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
+		if err != nil && subCtx.Err() == nil {
 			s.log.Warn("即時頻道監聽連線中斷，10 秒後重連", "error", err)
 		}
 		select {

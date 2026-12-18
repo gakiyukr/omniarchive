@@ -121,11 +121,27 @@ func LoadPartCheckpoint(partPath string) (int64, bool) {
 	return n, true
 }
 
-// writePartCheckpoint 以 temp + rename 原子寫入連續前綴（僅同一下載者使用）。
+var partCheckpointMu sync.Mutex
+
+// writePartCheckpoint 以鎖與唯一 temp + rename 原子寫入連續前綴，避免多執行緒進度回調競態。
 func writePartCheckpoint(partPath string, offset int64) error {
+	partCheckpointMu.Lock()
+	defer partCheckpointMu.Unlock()
+
 	path := partCheckpointPath(partPath)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(offset, 10)), 0o600); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".contig-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.WriteString(strconv.FormatInt(offset, 10)); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {

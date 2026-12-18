@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -126,20 +127,23 @@ func RunYtdlp(ctx context.Context, req YtdlpRequest) ([]string, error) {
 		attempts = cleanedProxies
 	}
 
-	// 記錄下載前目錄已有檔案，結束時取差集即本輪產物
-	before := snapshotDirFiles(req.OutputDir)
 	var lastErr error
 
 	for _, proxy := range attempts {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// 每次執行使用獨立暫存子目錄，避免與既有檔案或其他併發任務互相干擾
+		workDir, err := os.MkdirTemp(req.OutputDir, ".ytdlp-*")
+		if err != nil {
+			return nil, fmt.Errorf("external: 建立 yt-dlp 暫存目錄失敗: %w", err)
+		}
 		args := []string{
 			"--no-playlist",
 			"--newline",
 			"--no-exec",
 			"--restrict-filenames",
-			"-o", filepath.Join(req.OutputDir, "%(title).180B [%(id)s].%(ext)s"),
+			"-o", filepath.Join(workDir, "%(title).180B [%(id)s].%(ext)s"),
 		}
 		if f := strings.TrimSpace(req.Format); f != "" {
 			args = append(args, "-f", f)
@@ -159,14 +163,17 @@ func RunYtdlp(ctx context.Context, req YtdlpRequest) ([]string, error) {
 		cmd := exec.CommandContext(ctx, bin, args...)
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
+			_ = os.RemoveAll(workDir)
 			return nil, err
 		}
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
 		if err := cmd.Start(); err != nil {
+			_ = os.RemoveAll(workDir)
 			return nil, fmt.Errorf("external: 無法啟動 yt-dlp（%s）: %w", bin, err)
 		}
 		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 		for scanner.Scan() {
 			line := scanner.Text()
 			if req.OnProgress != nil {
@@ -177,7 +184,10 @@ func RunYtdlp(ctx context.Context, req YtdlpRequest) ([]string, error) {
 				}
 			}
 		}
+		// 即使單行超過緩衝上限也排空剩餘 stdout，避免子進程卡死在寫管
+		_, _ = io.Copy(io.Discard, stdout)
 		if err := cmd.Wait(); err != nil {
+			_ = os.RemoveAll(workDir)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -192,9 +202,9 @@ func RunYtdlp(ctx context.Context, req YtdlpRequest) ([]string, error) {
 			continue
 		}
 
-		// 收集新產出的檔案（排除 .part / .ytdl 暫存）
+		// 將獨立暫存目錄內的產出檔案安全搬移至 OutputDir（排除 .part / .ytdl）
 		var produced []string
-		entries, _ := os.ReadDir(req.OutputDir)
+		entries, _ := os.ReadDir(workDir)
 		for _, e := range entries {
 			if e.IsDir() {
 				continue
@@ -203,11 +213,15 @@ func RunYtdlp(ctx context.Context, req YtdlpRequest) ([]string, error) {
 			if strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".ytdl") {
 				continue
 			}
-			full := filepath.Join(req.OutputDir, name)
-			if !before[full] {
-				produced = append(produced, full)
+			src := filepath.Join(workDir, name)
+			dst := uniqueTargetPath(req.OutputDir, name)
+			if err := os.Rename(src, dst); err != nil {
+				_ = os.RemoveAll(workDir)
+				return nil, fmt.Errorf("external: 搬移 yt-dlp 產物失敗: %w", err)
 			}
+			produced = append(produced, dst)
 		}
+		_ = os.RemoveAll(workDir)
 		if len(produced) == 0 {
 			lastErr = errors.New("external: yt-dlp 執行成功但未找到輸出檔案")
 			continue
@@ -217,16 +231,17 @@ func RunYtdlp(ctx context.Context, req YtdlpRequest) ([]string, error) {
 	return nil, lastErr
 }
 
-func snapshotDirFiles(dir string) map[string]bool {
-	out := make(map[string]bool)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return out
+func uniqueTargetPath(dir, name string) string {
+	candidate := filepath.Join(dir, name)
+	if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
+		return candidate
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			out[filepath.Join(dir, e.Name())] = true
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 1; ; i++ {
+		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, i, ext))
+		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate
 		}
 	}
-	return out
 }

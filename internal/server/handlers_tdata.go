@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -41,6 +42,9 @@ func (s *Server) handleTelegramTDDataUpload(w http.ResponseWriter, r *http.Reque
 		}
 		writeError(w, http.StatusBadRequest, "INVALID", "上傳格式錯誤（需 multipart：file=zip）")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -157,11 +161,11 @@ func extractZipLimited(src io.ReaderAt, dest string) error {
 
 	var totalWritten int64
 	for _, zf := range zr.File {
-		// 路徑安全：正規化後必須落在 dest 內
+		// 路徑安全：以 POSIX path.Clean 配合 fs.ValidPath，避免 Windows filepath.Clean 產生反斜線誤判
 		name := strings.ReplaceAll(zf.Name, "\\", "/")
-		clean := filepath.Clean(name)
+		clean := path.Clean(name)
 		if !fs.ValidPath(clean) || strings.HasPrefix(clean, "../") ||
-			filepath.IsAbs(clean) {
+			strings.HasPrefix(clean, "/") || filepath.IsAbs(clean) {
 			return fmt.Errorf("zip 含不安全路徑 %q（Zip Slip 防護）", zf.Name)
 		}
 		target := filepath.Join(dest, filepath.FromSlash(clean))

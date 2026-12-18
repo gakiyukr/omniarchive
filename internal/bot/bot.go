@@ -230,7 +230,16 @@ func (c *Controller) Run(ctx context.Context) {
 				continue
 			}
 		}
-		updates, err := c.getUpdates(ctx, token, c.offset)
+		// 熱換 Token 時重置輪詢 offset，避免舊 Bot 的 update_id 讓新 Bot 漏接早期訊息
+		c.mu.Lock()
+		if token != c.botToken {
+			c.botToken = token
+			c.offset = 0
+		}
+		curOffset := c.offset
+		c.mu.Unlock()
+
+		updates, err := c.getUpdates(ctx, token, curOffset)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -244,9 +253,11 @@ func (c *Controller) Run(ctx context.Context) {
 			}
 		}
 		for _, upd := range updates {
+			c.mu.Lock()
 			if upd.UpdateID >= c.offset {
 				c.offset = upd.UpdateID + 1
 			}
+			c.mu.Unlock()
 			c.handleUpdate(ctx, token, cfg.AllowedUsers, upd)
 		}
 	}
@@ -474,9 +485,13 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 
 	switch act.Kind {
 	case "tme":
+		if mode == "stream" && defRemote == "" {
+			_ = c.sendMessage(ctx, token, chatID, "❌ 尚未設定預設 Rclone 上傳遠端，無法使用流式直傳；請先在 Web「上傳」頁設定預設遠端。", nil)
+			return
+		}
 		autoUp := mode != "local" && defRemote != ""
 		extract := mode == "ext"
-		stream := mode == "stream" && defRemote != ""
+		stream := mode == "stream"
 		keepLocal := !stream
 		taskType := tasks.TypeMediaDownload
 		if extract {
@@ -592,8 +607,12 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 				return
 			}
 			items := make([]tasks.ExternalItem, 0, len(res.Resources))
+			var hdrs map[string]string
 			for _, r := range res.Resources {
 				items = append(items, tasks.ExternalItem{URL: r.URL, FileName: r.FileName})
+				if hdrs == nil && len(r.Headers) > 0 {
+					hdrs = r.Headers
+				}
 			}
 			folder := rules.SanitizeSegment(res.Title)
 			if folder == "" {
@@ -608,6 +627,7 @@ func (c *Controller) handleCallback(ctx context.Context, token string, cq *tgCal
 					AutoUpload:   autoUp,
 					KeepLocal:    true,
 					DestName:     folder,
+					Headers:      hdrs,
 				},
 			})
 			if err != nil {

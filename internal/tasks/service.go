@@ -1069,6 +1069,13 @@ func (s *Service) RecoverForRestart(ctx context.Context) (int, error) {
 			WHERE status IN ('downloading','extracting','uploading')`, now); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE uploads SET
+			status = 'failed',
+			error = 'recovered after restart',
+			updated_at = ?
+			WHERE status = 'uploading'`, now); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE tasks SET
 			status = 'pending', phase = '',
 			error = CASE WHEN status IN ('scanning','downloading','extracting','uploading')

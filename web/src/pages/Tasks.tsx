@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { Plus, RefreshCw } from "lucide-react";
@@ -32,22 +32,22 @@ export default function TasksPage() {
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
   const pageSize = 50;
+  const reqIdRef = useRef(0);
 
   const loadTasks = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     try {
       const data = await api.get<{ items: Task[]; total: number }>(
         `/api/tasks?status=${statusFilter}&page=${page}&page_size=${pageSize}`,
       );
+      if (reqId !== reqIdRef.current) return;
       setTasks(data.items ?? []);
       setTotal(data.total ?? 0);
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return;
       notify.error(e.message);
     }
   }, [statusFilter, page]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [statusFilter]);
 
   const pages = Math.max(1, Math.ceil(total / pageSize));
 
@@ -127,7 +127,10 @@ export default function TasksPage() {
               key={s || "all"}
               size="sm"
               variant={statusFilter === s ? "primary" : "secondary"}
-              onPress={() => setStatusFilter(s)}
+              onPress={() => {
+                setStatusFilter(s);
+                setPage(1);
+              }}
             >
               {s ? statusLabel(s) : "全部"}
             </Button>

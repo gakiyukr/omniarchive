@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Button } from "../components/ui/button";
 import {
   api,
@@ -21,7 +21,14 @@ const ACTIVE_STATUSES = ["scanning", "downloading", "extracting", "uploading"];
 function fmtValue(v: unknown): string {
   if (v === null || v === undefined || v === "") return "-";
   if (typeof v === "boolean") return v ? "是" : "否";
-  if (Array.isArray(v)) return v.length ? v.join(", ") : "-";
+  if (Array.isArray(v)) return v.length ? v.map((x) => (typeof x === "object" && x !== null ? JSON.stringify(x) : String(x))).join(", ") : "-";
+  if (typeof v === "object") {
+    try {
+      return JSON.stringify(v);
+    } catch {
+      return "[Object]";
+    }
+  }
   return String(v);
 }
 
@@ -57,10 +64,20 @@ export default function TaskDetailModal({
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   const [metaPreview, setMetaPreview] = useState<{ name: string; raw: string } | null>(null);
 
+  const fetchDetail = useCallback(async (id: number) => {
+    const [d, i] = await Promise.all([
+      api.get<TaskDetail>(`/api/tasks/${id}`),
+      api.get<{ items: TaskItem[] }>(`/api/tasks/${id}/items`),
+    ]);
+    return { d, items: i.items ?? [] };
+  }, []);
+
   useEffect(() => {
     if (!taskId) {
       setDetail(null);
       setItems([]);
+      setMetaPreview(null);
+      setConfirmCancelOpen(false);
       return;
     }
     let alive = true;
@@ -68,13 +85,10 @@ export default function TaskDetailModal({
     setNotice("");
     const load = async () => {
       try {
-        const [d, i] = await Promise.all([
-          api.get<TaskDetail>(`/api/tasks/${taskId}`),
-          api.get<{ items: TaskItem[] }>(`/api/tasks/${taskId}/items`),
-        ]);
+        const res = await fetchDetail(taskId);
         if (alive) {
-          setDetail(d);
-          setItems(i.items ?? []);
+          setDetail(res.d);
+          setItems(res.items);
         }
       } catch (e: any) {
         if (alive) setError(e.message);
@@ -86,7 +100,7 @@ export default function TaskDetailModal({
       alive = false;
       clearInterval(timer);
     };
-  }, [taskId]);
+  }, [taskId, fetchDetail]);
 
   const run = async (fn: () => Promise<void>, ok: string) => {
     if (!taskId) return;
@@ -97,6 +111,14 @@ export default function TaskDetailModal({
       await fn();
       setNotice(ok);
       onChanged();
+      // 操作後立即重拉詳情與項目，無需等待 3 秒輪詢
+      try {
+        const res = await fetchDetail(taskId);
+        setDetail(res.d);
+        setItems(res.items);
+      } catch {
+        // 下一次輪詢會再補齊
+      }
     } catch (e: any) {
       setError(e.message);
     } finally {

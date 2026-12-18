@@ -34,19 +34,25 @@ export default function RcloneBrowserModal({
   const [loading, setLoading] = useState(false);
   const [errMsg, setErrMsg] = useState("");
   const prevOpenRef = useRef(false);
+  const reqIdRef = useRef(0);
 
-  // 僅在彈窗從關閉變開啟的瞬間初始化目標，避免父元件定時輪詢導致使用者瀏覽到一半跳回根目錄
+  // 僅在彈窗從關閉變開啟的瞬間初始化目標，避免父元件定時輪詢導致使用者瀏覽到一半跳回根目錄；
+  // 若開啟時 remotes 尚未載入完成，待 remotes 到達且尚未選定時自動補選首個。
   useEffect(() => {
     if (open && !prevOpenRef.current) {
       setRemote(initialRemote || remotes[0] || "");
       setPath(initialPath.replace(/^\/+|\/+$/g, ""));
+    } else if (open && !remote && remotes.length > 0) {
+      setRemote(initialRemote || remotes[0]);
     }
     prevOpenRef.current = open;
-  }, [open, initialRemote, initialPath, remotes]);
+  }, [open, initialRemote, initialPath, remotes, remote]);
 
   const load = useCallback(async (r: string, p: string, onlyDirs: boolean) => {
+    const reqId = ++reqIdRef.current;
     if (!r) {
       setEntries([]);
+      setLoading(false);
       return;
     }
     setLoading(true);
@@ -60,12 +66,16 @@ export default function RcloneBrowserModal({
       const res = await api.get<{ entries: RemoteEntry[] }>(
         `/api/rclone/browse?${qs.toString()}`,
       );
+      if (reqId !== reqIdRef.current) return;
       setEntries(res.entries ?? []);
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return;
       setErrMsg(e.message || "讀取遠端目錄失敗");
       setEntries([]);
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 

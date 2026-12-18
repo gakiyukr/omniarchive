@@ -13,9 +13,13 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
 
 export const PHASE_LABELS: Record<string, string> = {
   scan: "掃描",
+  scanning: "掃描",
   download: "下載",
+  downloading: "下載",
   extract: "解壓",
+  extracting: "解壓",
   upload: "上傳",
+  uploading: "上傳",
 };
 
 export const STATUS_LABELS: Record<string, string> = {

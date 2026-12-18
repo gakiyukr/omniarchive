@@ -94,11 +94,13 @@ export function CustomSelect({
     if (!open) return;
 
     const onScrollOrResize = () => computePos();
-    const onPointerDown = (e: MouseEvent | TouchEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
       if (triggerRef.current?.contains(target)) return;
       if (menuRef.current?.contains(target)) return;
+      // 阻止事件繼續傳遞至外層 Modal 遮罩，避免「點一下收下拉選單」連帶關掉整個對話框
+      e.stopPropagation();
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -135,13 +137,13 @@ export function CustomSelect({
 
     window.addEventListener("resize", onScrollOrResize);
     window.addEventListener("scroll", onScrollOrResize, true);
-    document.addEventListener("mousedown", onPointerDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
 
     return () => {
       window.removeEventListener("resize", onScrollOrResize);
       window.removeEventListener("scroll", onScrollOrResize, true);
-      document.removeEventListener("mousedown", onPointerDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open, computePos, options, activeIdx, onValueChange]);

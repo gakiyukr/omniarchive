@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Account, api, ChatRow, fmtTime } from "../api";
 import { StatusChip } from "../components/chip";
@@ -353,20 +353,20 @@ function AccountCredentialsForm({
   };
 
   return (
-    <div className="space-y-2 rounded-lg border border-input bg-panel2/60 p-3">
+    <div className="space-y-2 rounded-lg border border-line bg-panel2/60 p-3">
       <p className="text-xs text-dim">
         為此賬號單獨填 API ID / Hash（my.telegram.org/apps 申請），可降低多賬號
         共用憑證的連坐封禁風險；留空清除 = 共用全局憑證。
       </p>
       <div className="flex flex-wrap gap-2 text-sm">
         <input
-          className="w-36 rounded-md border border-input bg-panel2 px-2 py-1.5"
+          className="w-36 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
           placeholder="API ID"
           value={apiId}
           onChange={(e) => setApiId(e.target.value)}
         />
         <input
-          className="w-64 rounded-md border border-input bg-panel2 px-2 py-1.5"
+          className="w-64 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
           type="password"
           placeholder="API Hash"
           value={apiHash}
@@ -375,7 +375,7 @@ function AccountCredentialsForm({
         <button
           onClick={() => save(false)}
           disabled={busy || !apiId || !apiHash}
-          className="rounded-md bg-sky-600 px-3 py-1.5 hover:bg-sky-500 disabled:opacity-50"
+          className="rounded-md bg-sky-600 px-3 py-1.5 text-white hover:bg-sky-500 disabled:opacity-50"
         >
           保存
         </button>
@@ -442,13 +442,13 @@ function CredentialsForm({ onSaved }: { onSaved: () => void }) {
       </p>
       <div className="flex flex-wrap gap-2 text-sm">
         <input
-          className="w-40 rounded-md border border-input bg-panel2 px-2 py-1.5"
+          className="w-40 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
           placeholder="API ID"
           value={apiId}
           onChange={(e) => setApiId(e.target.value)}
         />
         <input
-          className="w-72 rounded-md border border-input bg-panel2 px-2 py-1.5"
+          className="w-72 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
           type="password"
           placeholder="API Hash"
           value={apiHash}
@@ -457,7 +457,7 @@ function CredentialsForm({ onSaved }: { onSaved: () => void }) {
         <button
           type="submit"
           disabled={busy || !apiId || !apiHash}
-          className="rounded-md bg-sky-600 px-3 hover:bg-sky-500 disabled:opacity-50"
+          className="rounded-md bg-sky-600 px-3 py-1.5 text-white hover:bg-sky-500 disabled:opacity-50"
         >
           保存
         </button>
@@ -562,17 +562,23 @@ function LoginWizard({
   };
 
   const submitCode = async () => {
+    if (busy || !code.trim()) return;
+    setBusy(true);
     setError("");
     try {
-      await api.post("/api/telegram/login/code", { code });
+      await api.post("/api/telegram/login/code", { code: code.trim() });
       setCode("");
       await refreshFlow();
     } catch (e: any) {
       setError(e.message);
+    } finally {
+      setBusy(false);
     }
   };
 
   const submitPassword = async () => {
+    if (busy || !password) return;
+    setBusy(true);
     setError("");
     try {
       await api.post("/api/telegram/login/password", { password });
@@ -580,6 +586,8 @@ function LoginWizard({
       await refreshFlow();
     } catch (e: any) {
       setError(e.message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -604,7 +612,7 @@ function LoginWizard({
 
       {/* 進行中的流程顯示 */}
       {flow && (
-        <div className="space-y-3 rounded-md border border-input p-3">
+        <div className="space-y-3 rounded-md border border-line p-3">
           <p className={`text-sm font-medium ${STATE_TONES[flow.state] ?? ""}`}>
             {flow.kind === "phone" ? "手機號登入" : "掃碼登入"} — {flow.state}
           </p>
@@ -615,16 +623,17 @@ function LoginWizard({
           {flow.state === "awaiting_code" && (
             <div className="flex gap-2 text-sm">
               <input
-                className="w-40 rounded-md border border-input bg-panel2 px-2 py-1.5"
+                className="w-40 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
                 placeholder="驗證碼"
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
               />
               <button
                 onClick={submitCode}
-                className="rounded-md bg-sky-600 px-3 hover:bg-sky-500"
+                disabled={busy || !code.trim()}
+                className="rounded-md bg-sky-600 px-3 py-1.5 text-white hover:bg-sky-500 disabled:opacity-50"
               >
-                提交驗證碼
+                {busy ? "提交中…" : "提交驗證碼"}
               </button>
             </div>
           )}
@@ -632,7 +641,7 @@ function LoginWizard({
           {flow.state === "awaiting_password" && (
             <div className="flex gap-2 text-sm">
               <input
-                className="w-56 rounded-md border border-input bg-panel2 px-2 py-1.5"
+                className="w-56 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
                 type="password"
                 placeholder="兩步驟驗證密碼"
                 value={password}
@@ -640,9 +649,10 @@ function LoginWizard({
               />
               <button
                 onClick={submitPassword}
-                className="rounded-md bg-amber-600 px-3 hover:bg-amber-500"
+                disabled={busy || !password}
+                className="rounded-md bg-amber-600 px-3 py-1.5 text-white hover:bg-amber-500 disabled:opacity-50"
               >
-                提交 2FA 密碼
+                {busy ? "提交中…" : "提交 2FA 密碼"}
               </button>
             </div>
           )}
@@ -717,7 +727,7 @@ function LoginWizard({
           {mode === "phone" ? (
             <div className="flex flex-wrap gap-2 text-sm">
               <input
-                className="w-64 rounded-md border border-input bg-panel2 px-2 py-1.5"
+                className="w-64 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
                 placeholder="+886912345678"
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
@@ -725,7 +735,7 @@ function LoginWizard({
               <button
                 onClick={startPhone}
                 disabled={busy || !phone}
-                className="rounded-md bg-sky-600 px-3 hover:bg-sky-500 disabled:opacity-50"
+                className="rounded-md bg-sky-600 px-3 py-1.5 text-white hover:bg-sky-500 disabled:opacity-50"
               >
                 發送驗證碼
               </button>
@@ -734,7 +744,7 @@ function LoginWizard({
             <button
               onClick={startQR}
               disabled={busy}
-              className="rounded-md bg-violet-600 px-3 py-1.5 hover:bg-violet-500 disabled:opacity-50"
+              className="rounded-md bg-violet-600 px-3 py-1.5 text-white hover:bg-violet-500 disabled:opacity-50"
             >
               產生 QR 並等待掃碼
             </button>
@@ -754,23 +764,42 @@ function LoginWizard({
 function ChatList({ onLoggedOut }: { onLoggedOut: () => void }) {
   const [chats, setChats] = useState<ChatRow[]>([]);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const pageSize = 50;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const reqIdRef = useRef(0);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     try {
-      const data = await api.get<{ items: ChatRow[] }>(
-        `/api/chats?search=${encodeURIComponent(search)}`,
+      const data = await api.get<{ items: ChatRow[]; total?: number }>(
+        `/api/chats?search=${encodeURIComponent(debouncedSearch)}&page=${page}&page_size=${pageSize}`,
       );
-      setChats(data.items);
+      if (reqId !== reqIdRef.current) return;
+      setChats(data.items ?? []);
+      setTotal(data.total ?? (data.items ?? []).length);
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return;
       setError(e.message);
     }
-  }, [search]);
+  }, [debouncedSearch, page]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  const pages = Math.max(1, Math.ceil(total / pageSize));
 
   const sync = async () => {
     setBusy(true);
@@ -809,7 +838,7 @@ function ChatList({ onLoggedOut }: { onLoggedOut: () => void }) {
           <button
             onClick={sync}
             disabled={busy}
-            className="rounded-md bg-sky-600 px-3 py-1.5 text-sm hover:bg-sky-500 disabled:opacity-50"
+            className="rounded-md bg-sky-600 px-3 py-1.5 text-sm text-white hover:bg-sky-500 disabled:opacity-50"
           >
             {busy ? "同步中…" : "同步聊天列表"}
           </button>
@@ -823,7 +852,7 @@ function ChatList({ onLoggedOut }: { onLoggedOut: () => void }) {
       </div>
       {error && <p className="text-sm text-red-400">{error}</p>}
       <input
-        className="w-64 rounded-md border border-input bg-panel2 px-3 py-1.5 text-sm"
+        className="w-64 rounded-md border border-line bg-panel2 px-3 py-1.5 text-sm text-main"
         placeholder="搜尋標題 / 用戶名"
         value={search}
         onChange={(e) => setSearch(e.target.value)}
@@ -853,6 +882,31 @@ function ChatList({ onLoggedOut }: { onLoggedOut: () => void }) {
       {chats.length === 0 && (
         <p className="text-sm text-dim">無聊天記錄——點擊「同步聊天列表」。</p>
       )}
+      {pages > 1 && (
+        <div className="flex items-center justify-between text-xs text-dim">
+          <span>
+            共 {total} 個聊天 · 第 {page}/{pages} 頁
+          </span>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={page <= 1}
+              onPress={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              上一頁
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={page >= pages}
+              onPress={() => setPage((p) => Math.min(pages, p + 1))}
+            >
+              下一頁
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -866,6 +920,7 @@ function TDDataUpload({ onChanged }: { onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [ok, setOk] = useState("");
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [progress, setProgress] = useState(0);
 
@@ -883,8 +938,6 @@ function TDDataUpload({ onChanged }: { onChanged: () => void }) {
       fd.append("file", file);
       if (passcode) fd.append("passcode", passcode);
       const csrf = document.cookie.match(/(?:^|; )tgarch_csrf=([^;]*)/);
-      const headers: Record<string, string> = {};
-      if (csrf) headers["X-CSRF-Token"] = decodeURIComponent(csrf[1]);
 
       // XMLHttpRequest：唯一支援上傳進度事件的瀏覽器 API
       const result = await new Promise<any>((resolve, reject) => {
@@ -898,6 +951,11 @@ function TDDataUpload({ onChanged }: { onChanged: () => void }) {
           }
         };
         xhr.onload = () => {
+          if (xhr.status === 401) {
+            window.dispatchEvent(new CustomEvent("tgarch:unauthorized"));
+            reject(new Error("登入會話已失效，請重新登入"));
+            return;
+          }
           try {
             const data = JSON.parse(xhr.responseText);
             if (xhr.status >= 200 && xhr.status < 300) resolve(data);
@@ -925,6 +983,11 @@ function TDDataUpload({ onChanged }: { onChanged: () => void }) {
           ? `匯入成功（${result.verified ?? verifiedList.length} 個帳號）：${summary}`
           : `匯入成功（已驗證 ${result.verified ?? 0} 個帳號）`,
       );
+      setFile(null);
+      setPasscode("");
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
       onChanged();
     } catch (e: any) {
       setError(e.message ?? "上傳失敗");
@@ -935,7 +998,7 @@ function TDDataUpload({ onChanged }: { onChanged: () => void }) {
 
   return (
     <div className="space-y-2 text-sm">
-      <div className="rounded-md border border-input bg-panel p-3 text-xs text-soft">
+      <div className="rounded-md border border-line bg-panel p-3 text-xs text-soft">
         <p className="font-medium text-main">僅需兩個檔案（共數 KB，幾秒內傳完）：</p>
         <ol className="mt-1 list-decimal space-y-0.5 pl-4">
           <li>完全關閉 Telegram Desktop</li>
@@ -948,13 +1011,14 @@ function TDDataUpload({ onChanged }: { onChanged: () => void }) {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <input
+          ref={fileInputRef}
           type="file"
           accept=".zip"
-          className="rounded-md border border-input bg-panel2 px-2 py-1.5"
+          className="rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
           onChange={(e) => setFile(e.target.files?.[0] ?? null)}
         />
         <input
-          className="w-48 rounded-md border border-input bg-panel2 px-2 py-1.5"
+          className="w-48 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
           type="password"
           placeholder="本地密碼（可選）"
           value={passcode}
@@ -963,7 +1027,7 @@ function TDDataUpload({ onChanged }: { onChanged: () => void }) {
         <button
           onClick={upload}
           disabled={busy || !file}
-          className="rounded-md bg-emerald-600 px-3 py-1.5 hover:bg-emerald-500 disabled:opacity-50"
+          className="rounded-md bg-emerald-600 px-3 py-1.5 text-white hover:bg-emerald-500 disabled:opacity-50"
         >
           {busy ? "匯入中…" : "匯入 tdata"}
         </button>

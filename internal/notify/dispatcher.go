@@ -241,7 +241,8 @@ func (s *Service) Update(ctx context.Context, id int64, in HookInput) (HookRow, 
 		return HookRow{}, err
 	}
 	var existingSec []byte
-	if err := s.db.QueryRowContext(ctx, `SELECT secret_enc FROM webhooks WHERE id=?`, id).Scan(&existingSec); err != nil {
+	var createdAt int64
+	if err := s.db.QueryRowContext(ctx, `SELECT secret_enc, created_at FROM webhooks WHERE id=?`, id).Scan(&existingSec, &createdAt); err != nil {
 		return HookRow{}, err
 	}
 	var secEnc []byte
@@ -272,7 +273,7 @@ func (s *Service) Update(ctx context.Context, id int64, in HookInput) (HookRow, 
 	}
 	return HookRow{
 		ID: id, Name: strings.TrimSpace(in.Name), Kind: in.Kind, Target: strings.TrimSpace(in.Target),
-		HasSecret: len(secEnc) > 0, Events: events, Enabled: in.Enabled, UpdatedAt: now,
+		HasSecret: len(secEnc) > 0, Events: events, Enabled: in.Enabled, CreatedAt: createdAt, UpdatedAt: now,
 	}, nil
 }
 
@@ -297,9 +298,11 @@ func (s *Service) Test(ctx context.Context, id int64) error {
 	}
 	var secret string
 	if len(secEnc) > 0 {
-		if plain, err := crypt.Decrypt(s.key, secEnc); err == nil {
-			secret = string(plain)
+		plain, err := crypt.Decrypt(s.key, secEnc)
+		if err != nil {
+			return fmt.Errorf("notify: 解密簽章密鑰失敗（拒絕發送未簽章請求）: %w", err)
 		}
+		secret = string(plain)
 	}
 	ev := Event{
 		Type:      EventTest,
@@ -317,31 +320,40 @@ func (s *Service) Dispatch(ev Event) {
 		ev.Timestamp = time.Now().UnixMilli()
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
+		var wg sync.WaitGroup
 
-		// 進程內訂閱者（例如 Telegram Bot）
+		// 進程內訂閱者（例如 Telegram Bot）：各自獨立 10s 逾時併發派發，不互相拖垮
 		s.mu.RLock()
 		listeners := append([]Listener(nil), s.listeners...)
 		s.mu.RUnlock()
 		for _, fn := range listeners {
-			fn(ctx, ev)
+			wg.Add(1)
+			go func(listener Listener) {
+				defer wg.Done()
+				lctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				listener(lctx, ev)
+			}(fn)
 		}
 
 		if s.db == nil {
+			wg.Wait()
 			return
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT id, name, kind, target, secret_enc, events FROM webhooks WHERE enabled=1`)
+		qctx, qcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rows, err := s.db.QueryContext(qctx, `SELECT id, name, kind, target, secret_enc, events FROM webhooks WHERE enabled=1`)
+		qcancel()
 		if err != nil {
+			wg.Wait()
 			return
 		}
 		type item struct {
-			id      int64
-			name    string
-			kind    string
-			target  string
-			secEnc  []byte
-			events  []string
+			id     int64
+			name   string
+			kind   string
+			target string
+			secEnc []byte
+			events []string
 		}
 		var targets []item
 		for rows.Next() {
@@ -358,16 +370,26 @@ func (s *Service) Dispatch(ev Event) {
 			if !subscribes(t.events, ev.Type) {
 				continue
 			}
-			var secret string
-			if len(t.secEnc) > 0 {
-				if plain, err := crypt.Decrypt(s.key, t.secEnc); err == nil {
+			wg.Add(1)
+			go func(target item) {
+				defer wg.Done()
+				var secret string
+				if len(target.secEnc) > 0 {
+					plain, derr := crypt.Decrypt(s.key, target.secEnc)
+					if derr != nil {
+						s.log.Error("解密 Webhook 密鑰失敗，拒絕發送未簽章通知", "hook", target.name, "error", derr)
+						return
+					}
 					secret = string(plain)
 				}
-			}
-			if err := s.deliverOne(ctx, t.kind, t.target, secret, ev); err != nil {
-				s.log.Warn("派發通知失敗", "hook", t.name, "kind", t.kind, "event", ev.Type, "error", err)
-			}
+				hctx, hcancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer hcancel()
+				if err := s.deliverOne(hctx, target.kind, target.target, secret, ev); err != nil {
+					s.log.Warn("派發通知失敗", "hook", target.name, "kind", target.kind, "event", ev.Type, "error", err)
+				}
+			}(t)
 		}
+		wg.Wait()
 	}()
 }
 

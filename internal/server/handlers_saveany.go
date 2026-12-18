@@ -16,6 +16,7 @@ import (
 	"github.com/gakiyukr/tg-archive/internal/rules"
 	"github.com/gakiyukr/tg-archive/internal/selfupdate"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
+	"github.com/gakiyukr/tg-archive/internal/upload"
 	"github.com/gakiyukr/tg-archive/internal/version"
 )
 
@@ -107,12 +108,28 @@ func (s *Server) handleRcloneBrowse(w http.ResponseWriter, r *http.Request) {
 	remote := strings.TrimSpace(r.URL.Query().Get("remote"))
 	dirPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	dirsOnly := r.URL.Query().Get("dirs_only") != "false"
+	if err := upload.ValidateRemoteName(remote); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if strings.ContainsAny(dirPath, "\r\n\x00") {
+		writeError(w, http.StatusBadRequest, "INVALID", "遠端路徑不可包含控制字元")
+		return
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(dirPath, "\\", "/"), "/") {
+		if seg == ".." {
+			writeError(w, http.StatusBadRequest, "INVALID", "遠端路徑不可包含 '..'")
+			return
+		}
+	}
 	client, _, err := s.rcloneClientForCurrentMode(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	entries, err := client.ListDir(r.Context(), remote, dirPath, dirsOnly)
+	browseCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	entries, err := client.ListDir(browseCtx, remote, dirPath, dirsOnly)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "RCLONE_FAILED", err.Error())
 		return
@@ -146,19 +163,24 @@ func (s *Server) handleRcloneTransferCreate(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Type         string               `json:"type"` // ytdlp | direct_link | aria2
-		Title        string               `json:"title"`
-		URLs         []tasks.ExternalItem `json:"urls"`
-		DestName     string               `json:"dest_name"`
-		TargetRemote string               `json:"target_remote"`
-		AutoUpload   *bool                `json:"auto_upload"`
-		KeepLocal    *bool                `json:"keep_local"`
-		Extract      bool                 `json:"extract"`
-		YtdlpFormat  string               `json:"ytdlp_format"`
-		ExtractAudio bool                 `json:"extract_audio"`
-		AudioFormat  string               `json:"audio_format"`
-		YtdlpArgs    []string             `json:"ytdlp_args"`
-		Headers      map[string]string    `json:"headers"`
+		Type             string               `json:"type"` // ytdlp | direct_link | aria2
+		Title            string               `json:"title"`
+		URLs             []tasks.ExternalItem `json:"urls"`
+		DestName         string               `json:"dest_name"`
+		TargetRemote     string               `json:"target_remote"`
+		AutoUpload       *bool                `json:"auto_upload"`
+		KeepLocal        *bool                `json:"keep_local"`
+		Extract          bool                 `json:"extract"`
+		PasswordMode     string               `json:"password_mode"`
+		PasswordIDs      []int64              `json:"password_ids"`
+		SaveMetadata     bool                 `json:"save_metadata"`
+		ConflictPolicy   string               `json:"conflict_policy"`
+		FilenameTemplate string               `json:"filename_template"`
+		YtdlpFormat      string               `json:"ytdlp_format"`
+		ExtractAudio     bool                 `json:"extract_audio"`
+		AudioFormat      string               `json:"audio_format"`
+		YtdlpArgs        []string             `json:"ytdlp_args"`
+		Headers          map[string]string    `json:"headers"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
@@ -170,7 +192,17 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	if !rules.ValidConflictPolicy(req.ConflictPolicy) {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的衝突策略（支援 rename / overwrite / skip）")
+		return
+	}
 	targetRemote, autoUpload := s.resolveUploadTarget(r.Context(), req.TargetRemote, req.AutoUpload)
+	if autoUpload && targetRemote != "" {
+		if _, _, err := upload.SplitRemotePath(targetRemote); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID", "無效的上傳遠端目標："+err.Error())
+			return
+		}
+	}
 	keepLocal := true
 	if req.KeepLocal != nil {
 		keepLocal = *req.KeepLocal
@@ -180,16 +212,21 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 		Title: req.Title,
 		URLs:  req.URLs,
 		Config: tasks.Config{
-			DestName:     req.DestName,
-			TargetRemote: targetRemote,
-			AutoUpload:   autoUpload,
-			KeepLocal:    keepLocal,
-			Extract:      req.Extract,
-			YtdlpFormat:  req.YtdlpFormat,
-			ExtractAudio: req.ExtractAudio,
-			AudioFormat:  req.AudioFormat,
-			YtdlpArgs:    req.YtdlpArgs,
-			Headers:      req.Headers,
+			DestName:         req.DestName,
+			TargetRemote:     targetRemote,
+			AutoUpload:       autoUpload,
+			KeepLocal:        keepLocal,
+			Extract:          req.Extract,
+			PasswordMode:     req.PasswordMode,
+			PasswordIDs:      req.PasswordIDs,
+			SaveMetadata:     req.SaveMetadata,
+			ConflictPolicy:   req.ConflictPolicy,
+			FilenameTemplate: req.FilenameTemplate,
+			YtdlpFormat:      req.YtdlpFormat,
+			ExtractAudio:     req.ExtractAudio,
+			AudioFormat:      req.AudioFormat,
+			YtdlpArgs:        req.YtdlpArgs,
+			Headers:          req.Headers,
 		},
 	})
 	if err != nil {

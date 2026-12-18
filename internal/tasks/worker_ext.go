@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -41,7 +42,18 @@ func (s *Service) CreateExternal(ctx context.Context, p CreateExternalParams) (*
 	default:
 		return nil, fmt.Errorf("無效外部任務類型：%s", p.Type)
 	}
-	if len(p.URLs) == 0 {
+	validURLs := make([]ExternalItem, 0, len(p.URLs))
+	for _, u := range p.URLs {
+		rawURL := strings.TrimSpace(u.URL)
+		if rawURL == "" {
+			continue
+		}
+		validURLs = append(validURLs, ExternalItem{
+			URL:      rawURL,
+			FileName: strings.TrimSpace(u.FileName),
+		})
+	}
+	if len(validURLs) == 0 {
 		return nil, ErrNoItems
 	}
 	dest := strings.TrimSpace(p.Config.DestName)
@@ -50,7 +62,7 @@ func (s *Service) CreateExternal(ctx context.Context, p CreateExternalParams) (*
 	}
 	p.Config.DestName = dest
 	if p.Title == "" {
-		p.Title = fmt.Sprintf("%s: %s (%d)", p.Type, dest, len(p.URLs))
+		p.Title = fmt.Sprintf("%s: %s (%d)", p.Type, dest, len(validURLs))
 	}
 	cfgJSON, err := json.Marshal(p.Config)
 	if err != nil {
@@ -62,24 +74,20 @@ func (s *Service) CreateExternal(ctx context.Context, p CreateExternalParams) (*
 		res, err := tx.ExecContext(ctx, `INSERT INTO tasks
 			(type, title, status, config, total_items, created_at, updated_at)
 			VALUES (?, ?, 'pending', ?, ?, ?, ?)`,
-			string(p.Type), p.Title, string(cfgJSON), len(p.URLs), now, now)
+			string(p.Type), p.Title, string(cfgJSON), len(validURLs), now, now)
 		if err != nil {
 			return err
 		}
 		taskID, _ = res.LastInsertId()
-		for i, u := range p.URLs {
-			rawURL := strings.TrimSpace(u.URL)
-			if rawURL == "" {
-				continue
-			}
-			fn := strings.TrimSpace(u.FileName)
+		for i, u := range validURLs {
+			fn := u.FileName
 			if fn == "" {
 				fn = fmt.Sprintf("item_%03d", i+1)
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO task_items
 				(task_id, peer_type, peer_id, message_id, media_type, file_name, media_key, source_url, status, created_at, updated_at)
 				VALUES (?, 'external', 0, ?, 'document', ?, ?, ?, 'pending', ?, ?)`,
-				taskID, int64(i+1), fn, fmt.Sprintf("ext:%d:%d", taskID, i+1), rawURL, now, now); err != nil {
+				taskID, int64(i+1), fn, fmt.Sprintf("ext:%d:%d", taskID, i+1), u.URL, now, now); err != nil {
 				return err
 			}
 		}
@@ -134,8 +142,8 @@ func (s *Service) CreateTransfer(ctx context.Context, srcRemotePath, dstRemotePa
 	return s.Get(ctx, taskID)
 }
 
-// isNonMTProtoTask 回報任務類型是否不需要 Telegram MTProto 連線。
-func isNonMTProtoTask(t TaskType) bool {
+// IsNonMTProtoTask 回報任務類型是否不需要 Telegram MTProto 連線。
+func IsNonMTProtoTask(t TaskType) bool {
 	switch t {
 	case TypeTelegraph, TypeUpload, TypeTransfer, TypeYtdlp, TypeDirectLink, TypeAria2:
 		return true
@@ -173,6 +181,7 @@ func (w *Worker) runTransferPhase(ctx context.Context, t *Task) error {
 		})
 	if err != nil {
 		if ctx.Err() != nil {
+			_ = w.finishUpload(context.WithoutCancel(ctx), upID, "failed", 0, 0, ctx.Err().Error())
 			return nil
 		}
 		_ = w.finishUpload(ctx, upID, "failed", 0, 0, err.Error())
@@ -221,10 +230,7 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 	}
 	_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading})
 
-	destDir := filepath.Join(w.filesDir, rules.SanitizeSegment(t.Config.DestName))
-	if t.Config.DestName == "" {
-		destDir = filepath.Join(w.downloadsDir, fmt.Sprintf("%d", t.ID))
-	}
+	destDir := w.finalDir(t.ID, t.Config.DestName)
 	if err := os.MkdirAll(destDir, 0o750); err != nil {
 		return err
 	}
@@ -357,7 +363,11 @@ func (w *Worker) tryStreamDownloadUpload(ctx context.Context, fetcher telegram.F
 	fileName := w.resolveEffectiveFileName(ctx, t, item, info.FileName)
 	dst := remoteDestination(remoteName, remotePath, folder, fileName, false)
 
-	client, err := upload.NewClient(w.effectiveUploadConfig(ctx))
+	upCfg := w.effectiveUploadConfig(ctx)
+	if p := w.effectiveConflictPolicy(ctx, t.Config); p != "" {
+		upCfg.ConflictPolicy = p
+	}
+	client, err := upload.NewClient(upCfg)
 	if err != nil {
 		return true, err
 	}
@@ -393,15 +403,24 @@ func (w *Worker) tryStreamDownloadUpload(ctx context.Context, fetcher telegram.F
 		return true, errCombined
 	}
 	_ = w.finishUpload(ctx, upID, "success", res.Bytes, int64(res.SpeedBps), "")
-	_ = w.markFileUploaded(ctx, info.Key, remoteName, dst)
+	// 流式直傳無本地落盤，仍登記 files 記錄使 markFileUploaded 生效並供後續身份追蹤
+	if info.Key != "" {
+		_ = w.registerFile(ctx, info, "", "")
+		_ = w.markFileUploaded(ctx, info.Key, remoteName, dst)
+	}
+	// 若啟用元資料歸檔，流式直傳同步寫入 DB 並以 rcat 上傳伴隨 .meta.json
+	if rawJSON := w.buildMetadataJSON(ctx, t, item, fileName, res.Bytes, ""); len(rawJSON) > 0 {
+		_, _ = w.svc.db.ExecContext(ctx, "UPDATE task_items SET metadata_json=? WHERE id=?", string(rawJSON), item.ID)
+		_, _ = client.RCat(ctx, bytes.NewReader(rawJSON), dst+metadata.SidecarSuffix, int64(len(rawJSON)), nil)
+	}
 	return true, w.settleItem(ctx, item, ItemUpdate{Status: ItemDone})
 }
 
-// maybeWriteMetadataSidecar 在啟用元資料歸檔時寫入 `<finalPath>.meta.json` 並持久化至 task_items.metadata_json。
-func (w *Worker) maybeWriteMetadataSidecar(ctx context.Context, t *Task, item Item, finalPath, fileName string, size int64, hash string) {
+// buildMetadataJSON 在啟用元資料歸檔時組裝結構化 JSON（未啟用時回傳 nil）。
+func (w *Worker) buildMetadataJSON(ctx context.Context, t *Task, item Item, fileName string, size int64, hash string) []byte {
 	enabled := t.Config.SaveMetadata || strings.EqualFold(w.readSettingString(ctx, "archive.save_metadata"), "true")
-	if !enabled || finalPath == "" {
-		return
+	if !enabled {
+		return nil
 	}
 	var msgText, mediaGroupID, chatTitle, chatUser string
 	var msgDate int64
@@ -440,11 +459,28 @@ func (w *Worker) maybeWriteMetadataSidecar(ctx context.Context, t *Task, item It
 			MediaKey:     item.MediaKey,
 		},
 	}
-	if rawJSON, err := meta.Marshal(); err == nil {
-		_, _ = w.svc.db.ExecContext(ctx, "UPDATE task_items SET metadata_json=? WHERE id=?", string(rawJSON), item.ID)
+	rawJSON, err := meta.Marshal()
+	if err != nil {
+		return nil
 	}
-	if _, err := metadata.WriteSidecar(finalPath, meta); err != nil {
-		w.log.Warn("寫入 .meta.json 失敗（不影響主檔）", "path", finalPath, "error", err)
+	return rawJSON
+}
+
+// maybeWriteMetadataSidecar 在啟用元資料歸檔時寫入 `<finalPath>.meta.json` 並持久化至 task_items.metadata_json。
+func (w *Worker) maybeWriteMetadataSidecar(ctx context.Context, t *Task, item Item, finalPath, fileName string, size int64, hash string) {
+	if finalPath == "" {
+		return
+	}
+	rawJSON := w.buildMetadataJSON(ctx, t, item, fileName, size, hash)
+	if len(rawJSON) == 0 {
+		return
+	}
+	_, _ = w.svc.db.ExecContext(ctx, "UPDATE task_items SET metadata_json=? WHERE id=?", string(rawJSON), item.ID)
+	var meta metadata.FileMetadata
+	if json.Unmarshal(rawJSON, &meta) == nil {
+		if _, err := metadata.WriteSidecar(finalPath, meta); err != nil {
+			w.log.Warn("寫入 .meta.json 失敗（不影響主檔）", "path", finalPath, "error", err)
+		}
 	}
 }
 
