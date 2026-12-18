@@ -2,10 +2,41 @@ import { useCallback, useEffect, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { RefreshCw } from "lucide-react";
-import { api, fmtTime, LogRow } from "../api";
+import { api, fmtTime, humanBytes, LogRow } from "../api";
 import { StatusChip } from "../components/chip";
 import { notify } from "../components/toast-provider";
-import { logLevelLabel } from "../lib/labels";
+import { eventTypeLabel, logLevelLabel, statusLabel } from "../lib/labels";
+
+function formatEventPayload(type: string, payload: unknown): string {
+  if (!payload || typeof payload !== "object") {
+    return payload ? String(payload) : "-";
+  }
+  const obj = payload as Record<string, unknown>;
+  if (type === "task_status") {
+    const parts: string[] = [];
+    if (typeof obj.status === "string" && obj.status) {
+      parts.push(`狀態：${statusLabel(obj.status)}`);
+    }
+    if (typeof obj.error === "string" && obj.error) {
+      parts.push(`原因：${obj.error}`);
+    }
+    if (parts.length > 0) return parts.join(" · ");
+  }
+  if (type === "local_cleanup") {
+    const parts: string[] = [];
+    if (typeof obj.deleted === "number") parts.push(`刪除 ${obj.deleted} 個檔案`);
+    if (typeof obj.freed_bytes === "number") parts.push(`釋放 ${humanBytes(obj.freed_bytes)}`);
+    if (typeof obj.folder === "string" && obj.folder) parts.push(`資料夾：${obj.folder}`);
+    if (parts.length > 0) return parts.join(" · ");
+  }
+  if (type === "rclone_config") {
+    const parts: string[] = [];
+    if (typeof obj.action === "string" && obj.action) parts.push(`操作：${obj.action}`);
+    if (typeof obj.remote === "string" && obj.remote) parts.push(`遠端：${obj.remote}`);
+    if (parts.length > 0) return parts.join(" · ");
+  }
+  return JSON.stringify(payload);
+}
 
 // Logs 頁：事件流（任務狀態變化、錯誤）過濾查詢（架構 §9.1 日誌過濾）。
 export default function Logs() {
@@ -72,9 +103,12 @@ export default function Logs() {
               {r.task_id > 0 && (
                 <span className="text-soft">任務 #{r.task_id}</span>
               )}
-              <span className="font-medium text-main">{r.type}</span>
-              <span className="break-all text-soft">
-                {JSON.stringify(r.payload)}
+              <span className="font-medium text-main">{eventTypeLabel(r.type)}</span>
+              <span
+                className="break-all text-soft"
+                title={typeof r.payload === "string" ? r.payload : JSON.stringify(r.payload)}
+              >
+                {formatEventPayload(r.type, r.payload)}
               </span>
             </div>
           ))}

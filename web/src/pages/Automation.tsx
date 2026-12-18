@@ -31,6 +31,11 @@ import { Checkbox } from "../components/ui/checkbox";
 import { CustomSelect } from "../components/ui/select";
 import { Textarea } from "../components/ui/textarea";
 import { navigatePath, parseRoute, subscribeRoute } from "../lib/router";
+import {
+  ruleTypeLabel,
+  webhookEventLabel,
+  webhookKindLabel,
+} from "../lib/labels";
 
 type Tab = "rules" | "parsers" | "webhooks" | "bot";
 
@@ -311,7 +316,7 @@ function RulesTab() {
                     )}
                   </div>
                   <div className="text-xs text-dim">
-                    條件：<code className="text-soft">{r.rule_type}</code> ={" "}
+                    條件：<span className="font-medium text-soft">{ruleTypeLabel(r.rule_type)}</span> ={" "}
                     <code className="text-soft">{r.pattern}</code> → 目標：
                     <code className="text-main">
                       {r.target_remote || "(預設)"}:{r.target_path || "/"}
@@ -391,9 +396,9 @@ function RulesTab() {
               value={form.rule_type}
               onValueChange={(v) => setForm({ ...form, rule_type: v })}
               options={[
-                { value: "filename_regex", label: "檔名正則（filename_regex）" },
-                { value: "message_regex", label: "訊息正文正則（message_regex）" },
-                { value: "is_album", label: "是否相冊組（is_album）" },
+                { value: "filename_regex", label: "檔名正則" },
+                { value: "message_regex", label: "訊息正文正則" },
+                { value: "is_album", label: "是否相冊組" },
               ]}
             />
           </Field>
@@ -957,8 +962,8 @@ function WebhooksTab() {
               <Card.Content className="flex flex-wrap items-center justify-between gap-3 py-3">
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded bg-panel2 px-1.5 py-0.5 text-xs uppercase text-dim">
-                      {h.kind}
+                    <span className="rounded bg-panel2 px-1.5 py-0.5 text-xs text-dim">
+                      {webhookKindLabel(h.kind)}
                     </span>
                     <span className="text-sm font-medium text-main">
                       {h.name}
@@ -975,7 +980,7 @@ function WebhooksTab() {
                   </div>
                   <div className="truncate text-xs text-dim">
                     目標：<code className="text-soft">{h.target}</code> · 訂閱：
-                    {(h.events ?? []).join(", ") || "全部"}
+                    {(h.events ?? []).map((ev) => webhookEventLabel(ev)).join("、") || "全部"}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">

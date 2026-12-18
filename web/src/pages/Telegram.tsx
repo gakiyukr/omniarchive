@@ -4,6 +4,7 @@ import { Account, api, ChatRow, fmtTime } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import { notify } from "../components/toast-provider";
+import { peerTypeLabel } from "../lib/labels";
 import HelperBotsSection from "./HelperBotsSection";
 
 // Telegram 頁：賬號卡片（多賬號管理）→「+ 新增賬號」登入（手機號+SMS+2FA
@@ -860,7 +861,7 @@ function ChatList({ onLoggedOut }: { onLoggedOut: () => void }) {
       <table className="w-full text-sm">
         <thead className="text-left text-dim">
           <tr>
-            <th className="py-2">PeerRef</th>
+            <th className="py-2">對話編號</th>
             <th>類型</th>
             <th>標題</th>
             <th>用戶名</th>
@@ -871,7 +872,7 @@ function ChatList({ onLoggedOut }: { onLoggedOut: () => void }) {
           {chats.map((c) => (
             <tr key={c.peer_ref} className="border-t border-line">
               <td className="py-2 font-mono text-xs">{c.peer_ref}</td>
-              <td>{c.type}</td>
+              <td>{peerTypeLabel(c.type)}</td>
               <td>{c.title}</td>
               <td className="text-soft">{c.username || "-"}</td>
               <td className="text-dim">{fmtTime(c.last_synced_at)}</td>

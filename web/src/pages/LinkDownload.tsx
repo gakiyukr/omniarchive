@@ -9,6 +9,7 @@ import {
 } from "../components/ProxyModeField";
 import { Checkbox } from "../components/ui/checkbox";
 import { CustomSelect } from "../components/ui/select";
+import { mediaTypeLabel } from "../lib/labels";
 
 // 連結下載表單（由「新增任務」彈窗承載）：貼 t.me 連結 → 解析 → 由使用者
 // 手動勾選要下載的內容（訊息媒體 / 評論區 / 兩者 / 壓縮文件），程式不自行
@@ -601,7 +602,7 @@ export default function LinkDownload({
             key: "message",
             title: "訊息本身的媒體",
             hint: hasMedia
-              ? `${result.media_type}${albumCount > 1 ? ` · 相冊共 ${albumCount} 個` : ""} · ${result.file_name || "未命名"} · ${humanBytes(result.file_size ?? 0)}`
+              ? `${mediaTypeLabel(result.media_type ?? "")}${albumCount > 1 ? ` · 相冊共 ${albumCount} 個` : ""} · ${result.file_name || "未命名"} · ${humanBytes(result.file_size ?? 0)}`
               : "圖片 / 視頻 / GIF / 檔案",
             enabled: hasMedia,
             reason: "此訊息不含媒體",
@@ -632,7 +633,7 @@ export default function LinkDownload({
               ? albumCount > 1
                 ? `已識別為壓縮包（相冊共 ${albumCount} 個），下載後自動解壓（支援密碼庫）`
                 : "已識別為壓縮包，下載後自動解壓（支援密碼庫）"
-              : `下載後按壓縮包處理並解壓（目前解析為 ${result.media_type || "無媒體"}${albumCount > 1 ? ` · 相冊共 ${albumCount} 個` : ""}）`,
+              : `下載後按壓縮包處理並解壓（目前解析為 ${result.media_type ? mediaTypeLabel(result.media_type) : "無媒體"}${albumCount > 1 ? ` · 相冊共 ${albumCount} 個` : ""}）`,
             enabled: hasMedia,
             reason: "此訊息不含檔案",
           },
@@ -765,8 +766,10 @@ export default function LinkDownload({
                   <p className="text-soft">
                     原消息（<span className="font-mono">{fwdResult.original.peer_ref}</span> #
                     {fwdResult.original.message_id}）：
-                    <span className="font-mono">
-                      {fwdResult.original.media_type || "無媒體（純文字）"}
+                    <span>
+                      {fwdResult.original.media_type
+                        ? mediaTypeLabel(fwdResult.original.media_type)
+                        : "無媒體（純文字）"}
                     </span>
                     {fwdResult.original.file_name ? ` · ${fwdResult.original.file_name}` : ""}
                     {fwdResult.original.file_size
@@ -832,7 +835,7 @@ export default function LinkDownload({
                   <p className="text-soft">
                     原帖評論區：媒體 {fwdResult.comments?.with_media ?? origCommentIDs.length} 個
                     （{Object.entries(fwdResult.comments?.by_kind ?? {})
-                      .map(([k, v]) => `${k}×${v}`)
+                      .map(([k, v]) => `${mediaTypeLabel(k)}×${v}`)
                       .join("、") || "無"}）
                   </p>
                   <button
@@ -1028,9 +1031,9 @@ export default function LinkDownload({
                   onValueChange={setConflictPolicy}
                   options={[
                     { value: "", label: "衝突策略：沿用全域預設" },
-                    { value: "rename", label: "自動重命名（rename）" },
-                    { value: "overwrite", label: "覆蓋既有檔案（overwrite）" },
-                    { value: "skip", label: "跳過已存在檔案（skip）" },
+                    { value: "rename", label: "自動重命名" },
+                    { value: "overwrite", label: "覆蓋既有檔案" },
+                    { value: "skip", label: "跳過已存在檔案" },
                   ]}
                 />
               </div>

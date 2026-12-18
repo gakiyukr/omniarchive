@@ -1,4 +1,4 @@
-// 統一介面顯示標籤：將後端英文枚舉值轉為繁體中文，避免畫面殘留英文狀態碼。
+// 統一介面顯示標籤：將後端英文枚舉值、設定鍵名與事件代碼轉為繁體中文，避免畫面殘留英文。
 
 export const TASK_TYPE_LABELS: Record<string, string> = {
   media_download: "媒體下載",
@@ -54,6 +54,105 @@ export const LOG_LEVEL_LABELS: Record<string, string> = {
   error: "錯誤",
 };
 
+export const TASK_CONFIG_LABELS: Record<string, string> = {
+  target_remote: "上傳目標",
+  auto_upload: "自動上傳",
+  keep_local: "保留本機檔案",
+  dest_name: "保存資料夾",
+  remote_folder: "雲端資料夾",
+  extract: "自動解壓",
+  password_mode: "密碼模式",
+  password_ids: "選用密碼編號",
+  delete_archive_after_extract: "解壓後刪除壓縮包",
+  max_extract_size: "解壓大小上限",
+  max_file_count: "解壓檔案數上限",
+  retry_item_id: "單筆重試項目",
+  stream: "流式直傳",
+  save_metadata: "儲存元資料",
+  conflict_policy: "同名衝突策略",
+  filename_template: "檔名模板",
+  source_remote: "來源遠端",
+  transfer_filter: "互傳過濾規則",
+  proxy_mode: "代理模式",
+  proxy_id: "選用代理",
+  ytdlp_format: "下載格式",
+  extract_audio: "僅抽取音訊",
+  audio_format: "音訊格式",
+  ytdlp_args: "額外參數",
+  headers: "自訂請求標頭",
+};
+
+export const MEDIA_TYPE_LABELS: Record<string, string> = {
+  photo: "圖片",
+  video: "影片",
+  animation: "動圖",
+  audio: "音訊",
+  voice: "語音",
+  document: "文件",
+  archive: "壓縮包",
+  sticker: "貼圖",
+};
+
+export const PEER_TYPE_LABELS: Record<string, string> = {
+  channel: "頻道",
+  chat: "群組",
+  supergroup: "超級群組",
+  user: "私聊",
+  telegraph: "Telegraph 頁面",
+  external: "外部連結",
+  transfer: "跨雲互傳",
+};
+
+export const SKIP_REASON_LABELS: Record<string, string> = {
+  duplicate: "重複檔案（已略過）",
+  duplicate_content: "內容相同（去重沿用）",
+  conflict_skip: "同名檔案已存在（略過）",
+  not_an_archive: "非壓縮檔格式",
+  media_removed: "原訊息媒體已刪除",
+  password_candidates_exhausted: "密碼候選已全部嘗試失敗",
+};
+
+export const RULE_TYPE_LABELS: Record<string, string> = {
+  filename_regex: "檔名正則",
+  message_regex: "訊息正文正則",
+  is_album: "是否相冊組",
+};
+
+export const WEBHOOK_KIND_LABELS: Record<string, string> = {
+  webhook: "HTTP 通知",
+  exec: "本機腳本",
+};
+
+export const WEBHOOK_EVENT_LABELS: Record<string, string> = {
+  task_completed: "任務完成",
+  task_failed: "任務失敗",
+  task_paused: "任務暫停",
+  monitor_triggered: "頻道監聽觸發",
+};
+
+export const EVENT_TYPE_LABELS: Record<string, string> = {
+  task_status: "任務狀態變更",
+  local_cleanup: "本地檔案清理",
+  rclone_config: "遠端儲存設定",
+};
+
+export const PROXY_MODE_SHORT_LABELS: Record<string, string> = {
+  direct: "直連（不走代理）",
+  resolve_only: "僅解析走代理，下載轉直連",
+  all: "解析與下載全程走代理",
+};
+
+export const CONFLICT_POLICY_LABELS: Record<string, string> = {
+  rename: "自動重命名",
+  overwrite: "覆蓋既有檔案",
+  skip: "跳過已存在檔案",
+};
+
+export const PASSWORD_MODE_LABELS: Record<string, string> = {
+  none: "不使用密碼",
+  vault: "密碼庫",
+};
+
 export function taskTypeLabel(t: string): string {
   return TASK_TYPE_LABELS[t] ?? (t || "-");
 }
@@ -68,4 +167,46 @@ export function statusLabel(s: string): string {
 
 export function logLevelLabel(l: string): string {
   return LOG_LEVEL_LABELS[l] ?? l.toUpperCase();
+}
+
+export function taskConfigLabel(key: string): string {
+  return TASK_CONFIG_LABELS[key] ?? key;
+}
+
+export function mediaTypeLabel(t: string): string {
+  return MEDIA_TYPE_LABELS[t] ?? (t || "-");
+}
+
+export function peerTypeLabel(t: string): string {
+  return PEER_TYPE_LABELS[t] ?? (t || "-");
+}
+
+export function formatPeerSource(peerType?: string, peerID?: number): string {
+  const pt = (peerType || "").trim();
+  if (!pt) return "-";
+  if (pt === "telegraph" || pt === "external" || pt === "transfer") {
+    return peerTypeLabel(pt);
+  }
+  const label = peerTypeLabel(pt);
+  return peerID ? `${label} #${peerID}` : label;
+}
+
+export function skipReasonLabel(reason: string): string {
+  return SKIP_REASON_LABELS[reason] ?? reason;
+}
+
+export function ruleTypeLabel(t: string): string {
+  return RULE_TYPE_LABELS[t] ?? t;
+}
+
+export function webhookKindLabel(k: string): string {
+  return WEBHOOK_KIND_LABELS[k] ?? k;
+}
+
+export function webhookEventLabel(ev: string): string {
+  return WEBHOOK_EVENT_LABELS[ev] ?? ev;
+}
+
+export function eventTypeLabel(t: string): string {
+  return EVENT_TYPE_LABELS[t] ?? t;
 }

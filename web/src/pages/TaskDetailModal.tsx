@@ -10,7 +10,21 @@ import {
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import Modal from "../components/Modal";
-import { phaseLabel, taskTypeLabel } from "../lib/labels";
+import {
+  ExternalProxyEntry,
+  parseProxiesFromSettings,
+} from "../components/ProxyModeField";
+import {
+  CONFLICT_POLICY_LABELS,
+  formatPeerSource,
+  mediaTypeLabel,
+  PASSWORD_MODE_LABELS,
+  phaseLabel,
+  PROXY_MODE_SHORT_LABELS,
+  skipReasonLabel,
+  taskConfigLabel,
+  taskTypeLabel,
+} from "../lib/labels";
 
 // 任務詳情彈窗：點列表任一列開啟，顯示進度 / 設定 / 項目明細 / 操作。
 // 開啟期間每 3 秒刷新，與任務頁輪詢節奏一致。
@@ -18,15 +32,42 @@ import { phaseLabel, taskTypeLabel } from "../lib/labels";
 // 狀態機允許暫停任何活動中任務，不限 downloading。
 const ACTIVE_STATUSES = ["scanning", "downloading", "extracting", "uploading"];
 
-function fmtValue(v: unknown): string {
+function fmtConfigValue(
+  key: string,
+  v: unknown,
+  proxyNames: Record<string, string>,
+): string {
   if (v === null || v === undefined || v === "") return "-";
   if (typeof v === "boolean") return v ? "是" : "否";
-  if (Array.isArray(v)) return v.length ? v.map((x) => (typeof x === "object" && x !== null ? JSON.stringify(x) : String(x))).join(", ") : "-";
+  if (key === "proxy_mode" && typeof v === "string") {
+    return PROXY_MODE_SHORT_LABELS[v] ?? v;
+  }
+  if (key === "proxy_id" && typeof v === "string") {
+    return proxyNames[v] ?? v;
+  }
+  if (key === "conflict_policy" && typeof v === "string") {
+    return CONFLICT_POLICY_LABELS[v] ?? v;
+  }
+  if (key === "password_mode" && typeof v === "string") {
+    return PASSWORD_MODE_LABELS[v] ?? v;
+  }
+  if (key === "max_extract_size" && typeof v === "number") {
+    return humanBytes(v);
+  }
+  if (Array.isArray(v)) {
+    return v.length
+      ? v
+          .map((x) => (typeof x === "object" && x !== null ? JSON.stringify(x) : String(x)))
+          .join("、")
+      : "-";
+  }
   if (typeof v === "object") {
     try {
-      return JSON.stringify(v);
+      return Object.entries(v as Record<string, unknown>)
+        .map(([ek, ev]) => `${ek}: ${String(ev)}`)
+        .join("；");
     } catch {
-      return "[Object]";
+      return "（物件）";
     }
   }
   return String(v);
@@ -63,6 +104,27 @@ export default function TaskDetailModal({
   const [busy, setBusy] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   const [metaPreview, setMetaPreview] = useState<{ name: string; raw: string } | null>(null);
+  const [proxyNames, setProxyNames] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!taskId) return;
+    api
+      .get<{
+        external?: {
+          proxies?: ExternalProxyEntry[];
+          proxy?: string;
+          mediafire_proxy?: string;
+        };
+      }>("/api/settings")
+      .then((s) => {
+        const map: Record<string, string> = {};
+        for (const p of parseProxiesFromSettings(s)) {
+          map[p.id] = p.name;
+        }
+        setProxyNames(map);
+      })
+      .catch(() => {});
+  }, [taskId]);
 
   const fetchDetail = useCallback(async (id: number) => {
     const [d, i] = await Promise.all([
@@ -238,7 +300,7 @@ export default function TaskDetailModal({
             <Info label="類型" value={taskTypeLabel(d.type)} />
             <Info
               label="來源"
-              value={d.peer_type === "telegraph" ? "Telegraph 頁面" : `${d.peer_type}:${d.peer_id}`}
+              value={formatPeerSource(d.peer_type, d.peer_id)}
             />
             <Info label="已完成位元組" value={humanBytes(d.done_bytes)} />
             <Info label="失敗項目" value={String(d.failed_items)} />
@@ -251,8 +313,8 @@ export default function TaskDetailModal({
               }
             />
             <Info
-              label="下載賬號"
-              value={d.account_id ? `#${d.account_id}` : "默認"}
+              label="下載帳號"
+              value={d.account_id ? `#${d.account_id}` : "預設"}
             />
             <Info label="重試次數" value={String(d.attempts)} />
             <Info label="建立時間" value={fmtTime(d.created_at)} />
@@ -273,7 +335,11 @@ export default function TaskDetailModal({
               <h3 className="text-sm font-medium text-main">任務設定</h3>
               <div className="grid grid-cols-2 gap-3 rounded-xl border border-line bg-panel2/40 p-4 sm:grid-cols-3">
                 {configEntries.map(([k, v]) => (
-                  <Info key={k} label={k} value={fmtValue(v)} />
+                  <Info
+                    key={k}
+                    label={taskConfigLabel(k)}
+                    value={fmtConfigValue(k, v, proxyNames)}
+                  />
                 ))}
               </div>
             </section>
@@ -302,15 +368,22 @@ export default function TaskDetailModal({
                       <td className="px-3 py-2 font-mono text-dim">{it.id}</td>
                       <td className="font-mono">{it.message_id || "-"}</td>
                       <td className="max-w-48 truncate" title={it.file_name}>
-                        {it.file_name || it.media_type || "-"}
+                        {it.file_name || (it.media_type ? mediaTypeLabel(it.media_type) : "-")}
                       </td>
                       <td>
                         <StatusChip status={it.status} />
                       </td>
                       <td>{humanBytes(it.file_size)}</td>
-                      <td className="max-w-56 text-dim" title={it.skip_reason || it.error}>
+                      <td
+                        className="max-w-56 text-dim"
+                        title={it.skip_reason ? skipReasonLabel(it.skip_reason) : it.error}
+                      >
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate">{it.skip_reason || it.error || "-"}</span>
+                          <span className="truncate">
+                            {it.skip_reason
+                              ? skipReasonLabel(it.skip_reason)
+                              : it.error || "-"}
+                          </span>
                           {it.metadata_json && (
                             <button
                               type="button"
@@ -358,7 +431,7 @@ export default function TaskDetailModal({
     <Modal
       open={metaPreview !== null}
       onClose={() => setMetaPreview(null)}
-      title={`元資料 Sidecar：${metaPreview?.name ?? ""}`}
+      title={`元資料詳情：${metaPreview?.name ?? ""}`}
       size="lg"
       zIndex={70}
       footer={

@@ -607,8 +607,8 @@ export default function SettingsPage() {
                       onValueChange={(v) => setDraft({ ...draft, conflict_policy: v })}
                       options={[
                         { value: "rename", label: "自動重命名（_1 / _2 保留雙方）" },
-                        { value: "overwrite", label: "覆蓋既有檔案（overwrite）" },
-                        { value: "skip", label: "跳過已存在檔案（skip）" },
+                        { value: "overwrite", label: "覆蓋既有檔案" },
+                        { value: "skip", label: "跳過已存在檔案" },
                       ]}
                     />
                   </SettingField>
@@ -648,8 +648,8 @@ export default function SettingsPage() {
                       value={draft.config_mode}
                       onValueChange={(v) => setDraft({ ...draft, config_mode: v })}
                       options={[
-                        { value: "user_config", label: "user_config（系統使用者配置）" },
-                        { value: "isolated", label: "isolated（獨立隔離配置）" },
+                        { value: "user_config", label: "系統使用者配置" },
+                        { value: "isolated", label: "獨立隔離配置" },
                       ]}
                     />
                   </SettingField>

@@ -115,11 +115,11 @@ export default function SystemPage() {
   const rows: { label: string; value: string; mono?: boolean }[] = info
     ? [
         { label: "版本", value: info.version, mono: true },
-        { label: "Commit", value: info.commit, mono: true },
-        { label: "Go 環境", value: `${info.go_version} (${info.goos}/${info.goarch})`, mono: true },
+        { label: "提交版本", value: info.commit, mono: true },
+        { label: "執行環境", value: `${info.go_version} (${info.goos}/${info.goarch})`, mono: true },
         { label: "資料目錄", value: info.data_dir, mono: true },
         { label: "資料庫", value: info.db_path, mono: true },
-        { label: "Web 位址", value: window.location.host || info.listen, mono: true },
+        { label: "管理介面位址", value: window.location.host || info.listen, mono: true },
       ]
     : [];
 
