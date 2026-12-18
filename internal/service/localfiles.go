@@ -119,8 +119,11 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 		if f.Folder != "" {
 			folderSet[f.Folder] = true
 		}
-		// 以結構化條件取代比對中文 Reason 字串
-		f.Unuploaded = f.Exists && safeErr == nil && !inUse &&
+		// 以結構化條件取代比對中文 Reason 字串：
+		// 若實體檔仍存在，必須通過路徑安全檢查且未被進行中任務引用；
+		// 若實體檔已不存在（或先前僅清空過路徑），僅清除資料庫幽靈記錄（不碰磁碟），同樣須未被進行中任務引用。
+		canCleanRecord := !inUse && (!f.Exists || safeErr == nil)
+		f.Unuploaded = canCleanRecord &&
 			f.UploadStatus != "uploaded" && f.UploadStatus != "uploading"
 		if folder != "" && f.Folder != folder {
 			return
@@ -187,18 +190,30 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 		_, _, safeErr := s.safeLocalPath(f.EffectivePath)
 		inUse := f.EffectivePath != "" && inUsePaths[filepath.Clean(f.EffectivePath)]
 		switch {
-		case f.LocalPath == "" && f.EffectivePath == "":
-			f.Reason = "無本地路徑（先前已清理）"
-		case !f.Exists:
-			f.Reason = "本地檔案不存在"
-		case safeErr != nil:
-			f.Reason = "路徑不安全，拒絕刪除：" + safeErr.Error()
 		case inUse:
 			f.Reason = "進行中任務正在使用該檔案"
+		case f.Exists && safeErr != nil:
+			f.Reason = "路徑不安全，拒絕刪除：" + safeErr.Error()
 		case f.UploadStatus != "uploaded":
-			f.Reason = "尚未確認上傳完成"
+			if f.LocalPath == "" && f.EffectivePath == "" {
+				f.Reason = "無本地路徑（僅殘留資料庫記錄，未上傳）"
+			} else if !f.Exists {
+				f.Reason = "本地檔案不存在（僅殘留資料庫記錄）"
+			} else {
+				f.Reason = "尚未確認上傳完成"
+			}
 		default:
 			f.Deletable = true
+			if f.LocalPath == "" && f.EffectivePath == "" {
+				f.FileSize = 0
+				f.Reason = "無本地路徑（可清除殘留資料庫記錄）"
+			} else if !f.Exists {
+				f.FileSize = 0
+				f.Reason = "本地檔案不存在（可清除殘留資料庫記錄）"
+			}
+		}
+		if !f.Exists {
+			f.FileSize = 0
 		}
 		record(f, inUse, safeErr)
 	}
@@ -246,7 +261,14 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 		f.FileName += "/"
 		inUse := inUsePaths[filepath.Clean(dirPath)]
 		if _, statErr := os.Lstat(dirPath); errors.Is(statErr, os.ErrNotExist) {
-			f.Reason = "本地檔案不存在"
+			if inUse {
+				f.Reason = "進行中任務正在使用該目錄"
+			} else if f.UploadStatus == "uploaded" {
+				f.Deletable = true
+				f.Reason = "本地目錄不存在（可清除殘留資料庫記錄）"
+			} else {
+				f.Reason = "本地目錄不存在（僅殘留資料庫記錄）"
+			}
 			record(f, inUse, nil)
 			continue
 		}
@@ -381,33 +403,35 @@ func (s *LocalFileService) Cleanup(ctx context.Context, p CleanupParams) (*Clean
 			res.FreedBytes += f.FileSize
 			continue
 		}
-		var (
-			abs     string
-			size    int64
-			safeErr error
-		)
-		if f.Kind == "dir" {
-			abs, size, safeErr = s.safeLocalDir(f.EffectivePath)
-		} else {
-			abs, size, safeErr = s.safeLocalPath(f.EffectivePath)
-		}
-		if safeErr != nil {
-			res.Skipped = append(res.Skipped, CleanupSkip{ID: f.ID, Path: shown, Reason: safeErr.Error()})
-			continue
-		}
-		if f.Kind == "dir" {
-			if err := os.RemoveAll(abs); err != nil {
-				res.Errors = append(res.Errors, fmt.Sprintf("目錄 %s 刪除失敗: %v", f.FileName, err))
+		var size int64
+		if f.Exists {
+			var (
+				abs     string
+				safeErr error
+			)
+			if f.Kind == "dir" {
+				abs, size, safeErr = s.safeLocalDir(f.EffectivePath)
+			} else {
+				abs, size, safeErr = s.safeLocalPath(f.EffectivePath)
+			}
+			if safeErr != nil {
+				res.Skipped = append(res.Skipped, CleanupSkip{ID: f.ID, Path: shown, Reason: safeErr.Error()})
 				continue
 			}
-		} else {
-			if err := os.Remove(abs); err != nil {
-				res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 刪除失敗: %v", f.FileName, err))
-				continue
+			if f.Kind == "dir" {
+				if err := os.RemoveAll(abs); err != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("目錄 %s 刪除失敗: %v", f.FileName, err))
+					continue
+				}
+			} else {
+				if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+					res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 刪除失敗: %v", f.FileName, err))
+					continue
+				}
 			}
-		}
-		if size == 0 {
-			size = f.FileSize
+			if size == 0 {
+				size = f.FileSize
+			}
 		}
 		now := time.Now().UnixMilli()
 		if f.Kind == "dir" {
@@ -419,20 +443,34 @@ func (s *LocalFileService) Cleanup(ctx context.Context, p CleanupParams) (*Clean
 					fmt.Sprintf("目錄 %s 已刪除但任務項目更新失敗: %v", f.FileName, err))
 				continue
 			}
-		} else {
-			// 同步清空所有指向同一實體路徑的 files 登記（內容去重 alias 可能
-			// 多列共用同一 local_path）與 task_items 路徑，避免幽靈引用。
 			if _, err := s.db.ExecContext(ctx,
-				"UPDATE files SET local_path = '', updated_at = ? WHERE id = ? OR local_path = ?",
-				now, f.ID, f.EffectivePath); err != nil {
-				res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 已刪除但登錄更新失敗: %v", f.FileName, err))
+				"DELETE FROM extractions WHERE task_item_id = ?", itemID); err != nil {
+				res.Errors = append(res.Errors,
+					fmt.Sprintf("目錄 %s 已刪除但解壓記錄刪除失敗: %v", f.FileName, err))
 				continue
 			}
-			if _, err := s.db.ExecContext(ctx,
-				"UPDATE task_items SET local_path = '', updated_at = ? WHERE local_path = ?",
-				now, f.EffectivePath); err != nil {
-				res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 已刪除但任務項目更新失敗: %v", f.FileName, err))
-				continue
+		} else {
+			// 同步從資料庫 files 表徹底刪除本記錄及共用同一實體路徑的記錄，
+			// 並清空對應 task_items.local_path，不留無本地路徑的幽靈記錄。
+			if f.EffectivePath != "" {
+				if _, err := s.db.ExecContext(ctx,
+					"DELETE FROM files WHERE id = ? OR local_path = ?",
+					f.ID, f.EffectivePath); err != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 已刪除但資料庫記錄刪除失敗: %v", f.FileName, err))
+					continue
+				}
+				if _, err := s.db.ExecContext(ctx,
+					"UPDATE task_items SET local_path = '', updated_at = ? WHERE local_path = ?",
+					now, f.EffectivePath); err != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 已刪除但任務項目更新失敗: %v", f.FileName, err))
+					continue
+				}
+			} else {
+				if _, err := s.db.ExecContext(ctx,
+					"DELETE FROM files WHERE id = ?", f.ID); err != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 資料庫記錄刪除失敗: %v", f.FileName, err))
+					continue
+				}
 			}
 		}
 		res.Candidates = append(res.Candidates, f)

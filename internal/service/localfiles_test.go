@@ -113,12 +113,18 @@ func TestLocalFileCleanupRequiresConfirmAndOnlyUploaded(t *testing.T) {
 			t.Errorf("不應刪除 %s：%v", p, err)
 		}
 	}
-	var path string
-	if err := db.QueryRow("SELECT COALESCE(local_path,'') FROM files WHERE id = 1").Scan(&path); err != nil {
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM files WHERE id = 1").Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if path != "" {
-		t.Errorf("刪除後應清空登錄路徑，得 %q", path)
+	if count != 0 {
+		t.Errorf("刪除後應同步從資料庫 files 表刪除 id=1，得 count=%d", count)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM files WHERE id IN (2, 3)").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Errorf("未上傳與外部路徑檔案的資料庫記錄應保留，得 count=%d", count)
 	}
 
 	// 重複清理不應再刪任何東西
@@ -257,6 +263,13 @@ func TestCleanupIncludeUnuploaded(t *testing.T) {
 	if _, err := os.Stat(p1); !os.IsNotExist(err) {
 		t.Error("未上傳檔案應已被刪除")
 	}
+	var remaining int
+	if err := db.QueryRow("SELECT COUNT(*) FROM files WHERE id = 1").Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Errorf("刪除未上傳檔案時應同步刪除資料庫 files 記錄，得 remaining=%d", remaining)
+	}
 }
 
 func TestLocalFileCleanupProtectsInUseTasksAndMultiCopyStatus(t *testing.T) {
@@ -355,6 +368,11 @@ func TestLocalFilesListsAndCleansExtractedDirectories(t *testing.T) {
 			itemID, taskID, dir); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO extractions
+			(task_item_id, archive_format, status, extracted_dir, file_count, total_size, created_at, updated_at)
+			VALUES (?, 'zip', 'success', ?, 2, 7, 1, 1)`, itemID, dir); err != nil {
+			t.Fatal(err)
+		}
 		if uploaded {
 			if _, err := db.ExecContext(ctx, `INSERT INTO uploads
 				(task_id, task_item_id, remote_name, remote_path, status, created_at, updated_at)
@@ -420,6 +438,13 @@ func TestLocalFilesListsAndCleansExtractedDirectories(t *testing.T) {
 	if extracted != "" {
 		t.Errorf("刪除後應清空 task_items.extracted_dir，得 %q", extracted)
 	}
+	var exCnt int
+	if err := db.QueryRow("SELECT COUNT(*) FROM extractions WHERE task_item_id = 1").Scan(&exCnt); err != nil {
+		t.Fatal(err)
+	}
+	if exCnt != 0 {
+		t.Errorf("刪除已上傳解壓目錄後應同步刪除 extractions 記錄，得 %d", exCnt)
+	}
 
 	// IncludeUnuploaded=true 可刪未上傳目錄，但使用中任務目錄仍受保護
 	res2, err := svc.Cleanup(ctx, CleanupParams{Confirm: true, IncludeUnuploaded: true, ConfirmUnuploaded: true})
@@ -440,6 +465,12 @@ func TestLocalFilesListsAndCleansExtractedDirectories(t *testing.T) {
 	}
 	if extracted != dirBusy {
 		t.Errorf("使用中目錄的 extracted_dir 應保留，得 %q", extracted)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM extractions WHERE task_item_id = 2").Scan(&exCnt); err != nil || exCnt != 0 {
+		t.Errorf("刪除未上傳解壓目錄後應同步刪除 extractions 記錄，得 %d (%v)", exCnt, err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM extractions WHERE task_item_id = 3").Scan(&exCnt); err != nil || exCnt != 1 {
+		t.Errorf("使用中目錄的 extractions 記錄應保留，得 %d (%v)", exCnt, err)
 	}
 }
 
@@ -469,5 +500,37 @@ func TestCleanupUnuploadedRequiresSecondConfirm(t *testing.T) {
 	}
 	if res.Deleted != 1 {
 		t.Fatalf("帶二次確認應可刪除 1 個未上傳檔案，得 %d", res.Deleted)
+	}
+}
+
+// 殘留的無本地路徑或磁碟已不存在的資料庫幽靈記錄，也應隨對應刪除按鈕一併清出資料庫。
+func TestCleanupRemovesStaleDatabaseOnlyRows(t *testing.T) {
+	svc, db, root, _ := newLocalFileTestEnv(t)
+	ctx := context.Background()
+
+	insertLocalFile(t, db, 1, "doc:stale_up", "", "uploaded", 123)
+	insertLocalFile(t, db, 2, "doc:missing_unup", filepath.Join(root, "gone.bin"), "none", 456)
+
+	list, err := svc.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list.DeletableCount != 1 || list.UnuploadedCount != 1 {
+		t.Fatalf("應辨識 1 筆已上傳與 1 筆未上傳殘留資料庫記錄，得 deletable=%d unuploaded=%d",
+			list.DeletableCount, list.UnuploadedCount)
+	}
+
+	res1, err := svc.Cleanup(ctx, CleanupParams{Confirm: true})
+	if err != nil || res1.Deleted != 1 {
+		t.Fatalf("刪除已上傳應同步移除殘留資料庫記錄 1 筆，得 %+v (%v)", res1, err)
+	}
+	res2, err := svc.Cleanup(ctx, CleanupParams{Confirm: true, IncludeUnuploaded: true, ConfirmUnuploaded: true})
+	if err != nil || res2.Deleted != 1 {
+		t.Fatalf("刪除未上傳應同步移除殘留資料庫記錄 1 筆，得 %+v (%v)", res2, err)
+	}
+
+	var total int
+	if err := db.QueryRow("SELECT COUNT(*) FROM files").Scan(&total); err != nil || total != 0 {
+		t.Fatalf("files 表應全部清空，得 total=%d (%v)", total, err)
 	}
 }

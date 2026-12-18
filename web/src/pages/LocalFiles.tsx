@@ -107,7 +107,7 @@ export default function LocalFiles() {
       <div className="space-y-1">
         <h1 className="text-lg font-semibold">本地檔案</h1>
         <p className="text-xs text-dim">
-          預設僅清理「已上傳」的本地檔案以釋放空間；若需刪除尚未上傳的本地已下載檔案，需經過額外安全確認。
+          預設僅清理「已上傳」的本地檔案以釋放空間；刪除已上傳或未上傳檔案時，將同步刪除對應的資料庫記錄（含殘留的無本地路徑記錄）。
         </p>
       </div>
 
@@ -264,7 +264,7 @@ export default function LocalFiles() {
               {folder ? `（資料夾：${folder}）` : ""}。
             </p>
             <p className="text-xs text-red-500">
-              高風險操作：這些檔案沒有雲端備份，刪除後將永久遺失且無法復原！
+              高風險操作：將同步刪除本機檔案與資料庫記錄，這些檔案沒有雲端備份，刪除後將永久遺失且無法復原！
             </p>
             <label className="flex cursor-pointer items-center gap-2 text-sm text-main">
               <Checkbox
@@ -282,7 +282,7 @@ export default function LocalFiles() {
               {folder ? `（資料夾：${folder}）` : ""}。未上傳的檔案不會被刪除。
             </p>
             <p className="text-xs text-red-500">
-              刪除後本地檔案無法復原；請先確認雲端檔案完整可存取。
+              將同步刪除本機檔案與資料庫對應記錄，刪除後無法復原；請先確認雲端檔案完整可存取。
             </p>
             <label className="flex cursor-pointer items-center gap-2 text-sm text-main">
               <Checkbox
@@ -298,7 +298,7 @@ export default function LocalFiles() {
       <ConfirmDialog
         open={extraConfirmOpen}
         title="最終確認：刪除未上傳檔案"
-        description={`確定要永久刪除這 ${unuploadedCount} 個尚未上傳的本地檔案（${humanBytes(unuploadedBytes)}）嗎？此動作無法復原，雲端亦無備份。`}
+        description={`確定要永久刪除這 ${unuploadedCount} 個尚未上傳的本地檔案（${humanBytes(unuploadedBytes)}）並同步刪除資料庫記錄嗎？此動作無法復原，雲端亦無備份。`}
         confirmLabel="永久刪除"
         busy={busy}
         onConfirm={() => executeCleanup(true)}
