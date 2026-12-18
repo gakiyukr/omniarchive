@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Activity, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { StatusChip } from "../components/chip";
 import {
@@ -76,6 +76,64 @@ function sectionFromURL(): SectionKey {
   return seg && SECTIONS.some((s) => s.key === seg) ? (seg as SectionKey) : "core";
 }
 
+interface ProxyTestResult {
+  ok: boolean;
+  latency_ms: number;
+  ip?: string;
+  asn?: number;
+  asn_organization?: string;
+  isp?: string;
+  country?: string;
+  country_code?: string;
+  region?: string;
+  city?: string;
+  error?: string;
+}
+
+function ProxyTestSummary({
+  result,
+  label,
+}: {
+  result: ProxyTestResult;
+  label?: string;
+}) {
+  if (!result.ok) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-500">
+        {label && <span className="font-medium">{label}：</span>}
+        <span>測試失敗（{result.latency_ms} ms）— {result.error || "無法連線"}</span>
+      </div>
+    );
+  }
+  const locationParts = [result.country_code || result.country, result.city]
+    .filter(Boolean)
+    .join(" · ");
+  const asnText = result.asn
+    ? `AS${result.asn}${result.asn_organization ? ` · ${result.asn_organization}` : ""}`
+    : result.asn_organization || result.isp || "";
+
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs">
+      <span className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
+        <span className="h-2 w-2 rounded-full bg-emerald-500" />
+        {label ? `${label} · ` : ""}
+        {result.latency_ms} ms
+      </span>
+      {result.ip && (
+        <span className="text-soft">
+          IP：<code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-main">{result.ip}</code>
+        </span>
+      )}
+      {asnText && (
+        <span className="text-soft">
+          ASN：<code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-main">{asnText}</code>
+        </span>
+      )}
+      {locationParts && <span className="text-dim">{locationParts}</span>}
+    </div>
+  );
+}
+
 function SettingField({
   label,
   hint,
@@ -137,6 +195,9 @@ export default function SettingsPage() {
   const [editingProxyID, setEditingProxyID] = useState<string | null>(null);
   const [proxyFormName, setProxyFormName] = useState("");
   const [proxyFormURL, setProxyFormURL] = useState("");
+  // 代理 ip.sb 檢測狀態（key: "__direct__" | "__draft__" | entry.id）
+  const [testingProxyKey, setTestingProxyKey] = useState<string | null>(null);
+  const [proxyTestResults, setProxyTestResults] = useState<Record<string, ProxyTestResult>>({});
 
   useEffect(() => {
     return subscribeRoute(() => setSection(sectionFromURL()));
@@ -353,8 +414,43 @@ export default function SettingsPage() {
   const removeProxy = async (entry: ExternalProxyEntry) => {
     const nextList = externalProxies.filter((it) => it.id !== entry.id);
     const ok = await persistExternalProxies(nextList, `已刪除代理「${entry.name}」`);
-    if (ok && editingProxyID === entry.id) {
-      cancelEditProxy();
+    if (ok) {
+      setProxyTestResults((prev) => {
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
+      if (editingProxyID === entry.id) {
+        cancelEditProxy();
+      }
+    }
+  };
+
+  const runProxyTest = async (
+    key: string,
+    payload: { id?: string; url?: string },
+    label: string,
+  ) => {
+    setTestingProxyKey(key);
+    try {
+      const res = await api.post<ProxyTestResult>("/api/settings/proxy/test", payload);
+      setProxyTestResults((prev) => ({ ...prev, [key]: res }));
+      if (res.ok) {
+        notify.success(
+          `${label} 連通成功：${res.ip}${res.asn ? ` (AS${res.asn})` : ""} · ${res.latency_ms} ms`,
+        );
+      } else {
+        notify.error(`${label} 測試失敗：${res.error || "無法連線"}`);
+      }
+    } catch (e: any) {
+      const errMsg = e.message || "測試請求失敗";
+      setProxyTestResults((prev) => ({
+        ...prev,
+        [key]: { ok: false, latency_ms: 0, error: errMsg },
+      }));
+      notify.error(`${label} 測試失敗：${errMsg}`);
+    } finally {
+      setTestingProxyKey(null);
     }
   };
 
@@ -771,6 +867,29 @@ export default function SettingsPage() {
                           />
                           <Button
                             size="sm"
+                            variant="secondary"
+                            isDisabled={
+                              testingProxyKey !== null || !proxyFormURL.trim()
+                            }
+                            onPress={() =>
+                              runProxyTest(
+                                "__draft__",
+                                { url: proxyFormURL.trim() },
+                                proxyFormName.trim() || "待新增代理",
+                              )
+                            }
+                          >
+                            <Activity
+                              className={`h-3.5 w-3.5 ${
+                                testingProxyKey === "__draft__" ? "animate-pulse" : ""
+                              }`}
+                            />
+                            <span>
+                              {testingProxyKey === "__draft__" ? "測試中…" : "測試代理"}
+                            </span>
+                          </Button>
+                          <Button
+                            size="sm"
                             variant="primary"
                             isDisabled={saving}
                             onPress={submitProxyForm}
@@ -787,14 +906,41 @@ export default function SettingsPage() {
                         </div>
                       </SettingField>
                     </div>
+                    {proxyTestResults.__draft__ && (
+                      <ProxyTestSummary result={proxyTestResults.__draft__} />
+                    )}
                   </div>
 
                   {/* 已配置的代理清單 */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-xs text-dim">
-                      <span>已配置的外部代理（共 {externalProxies.length} 個）</span>
-                      <span>增刪改立即生效免重啟</span>
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-dim">
+                      <span>已配置的外部代理（共 {externalProxies.length} 個）· 透過 api.ip.sb 檢測出口 IP 與 ASN</span>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        isDisabled={testingProxyKey !== null}
+                        onPress={() =>
+                          runProxyTest("__direct__", { url: "" }, "伺服器本機直連")
+                        }
+                      >
+                        <Activity
+                          className={`h-3.5 w-3.5 ${
+                            testingProxyKey === "__direct__" ? "animate-pulse" : ""
+                          }`}
+                        />
+                        <span>
+                          {testingProxyKey === "__direct__"
+                            ? "檢測本機中…"
+                            : "測試本機直連 IP"}
+                        </span>
+                      </Button>
                     </div>
+                    {proxyTestResults.__direct__ && (
+                      <ProxyTestSummary
+                        label="伺服器本機直連"
+                        result={proxyTestResults.__direct__}
+                      />
+                    )}
                     {externalProxies.length === 0 ? (
                       <div className="rounded-xl border border-dashed border-line py-8 text-center text-xs text-dim">
                         尚未新增任何外部下載代理；目前所有外部任務將使用伺服器本機直連。
@@ -804,49 +950,69 @@ export default function SettingsPage() {
                         {externalProxies.map((entry) => {
                           const scheme = (entry.url.split("://")[0] || "proxy").toUpperCase();
                           const isEditing = editingProxyID === entry.id;
+                          const testRes = proxyTestResults[entry.id];
+                          const isTesting = testingProxyKey === entry.id;
                           return (
                             <div
                               key={entry.id}
                               className={cn(
-                                "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors",
+                                "space-y-2 rounded-xl border px-3.5 py-2.5 transition-colors",
                                 isEditing
                                   ? "border-main/50 bg-panel2/60"
                                   : "border-line bg-panel hover:bg-panel2/30",
                               )}
                             >
-                              <div className="min-w-0 flex-1 space-y-0.5">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-sm font-medium text-main">
-                                    {entry.name}
-                                  </span>
-                                  <span className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[10px] font-medium text-soft">
-                                    {scheme}
-                                  </span>
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-medium text-main">
+                                      {entry.name}
+                                    </span>
+                                    <span className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[10px] font-medium text-soft">
+                                      {scheme}
+                                    </span>
+                                  </div>
+                                  <p className="truncate font-mono text-xs text-dim">
+                                    {redactProxyURL(entry.url)}
+                                  </p>
                                 </div>
-                                <p className="truncate font-mono text-xs text-dim">
-                                  {redactProxyURL(entry.url)}
-                                </p>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    isDisabled={testingProxyKey !== null}
+                                    onPress={() =>
+                                      runProxyTest(entry.id, { id: entry.id }, entry.name)
+                                    }
+                                  >
+                                    <Activity
+                                      className={`h-3.5 w-3.5 ${
+                                        isTesting ? "animate-pulse" : ""
+                                      }`}
+                                    />
+                                    <span>{isTesting ? "測試中…" : "測試"}</span>
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    isDisabled={saving}
+                                    onPress={() => startEditProxy(entry)}
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                    <span>編輯</span>
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    isDisabled={saving}
+                                    onPress={() => removeProxy(entry)}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                                    <span className="text-red-500">刪除</span>
+                                  </Button>
+                                </div>
                               </div>
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  isDisabled={saving}
-                                  onPress={() => startEditProxy(entry)}
-                                >
-                                  <Pencil className="h-3.5 w-3.5" />
-                                  <span>編輯</span>
-                                </Button>
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  isDisabled={saving}
-                                  onPress={() => removeProxy(entry)}
-                                >
-                                  <Trash2 className="h-3.5 w-3.5 text-red-500" />
-                                  <span className="text-red-500">刪除</span>
-                                </Button>
-                              </div>
+                              {testRes && <ProxyTestSummary result={testRes} />}
                             </div>
                           );
                         })}

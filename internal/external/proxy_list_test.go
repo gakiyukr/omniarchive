@@ -1,6 +1,12 @@
 package external
 
-import "testing"
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
 
 func TestNormalizeAndResolveProxyEntries(t *testing.T) {
 	norm, err := NormalizeProxyEntries([]ProxyEntry{
@@ -47,5 +53,34 @@ func TestNormalizeAndResolveProxyEntries(t *testing.T) {
 	}
 	if _, ok := ResolveProxyEntry(norm, "not_exist"); ok {
 		t.Fatal("不存在的 ID 不可回退別台代理")
+	}
+}
+
+func TestTestProxyViaIPSB(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ip":"203.0.113.42","asn":2516,"asn_organization":"KDDI CORPORATION","isp":"KDDI","country":"Japan","country_code":"JP","region":"Tokyo","city":"Tokyo"}`))
+	}))
+	defer srv.Close()
+
+	res := TestProxyViaIPSB(context.Background(), "", srv.URL, true)
+	if !res.OK {
+		t.Fatalf("直連測試應成功，得錯誤：%s", res.Error)
+	}
+	if res.IP != "203.0.113.42" || res.ASN != 2516 || res.ASNOrganization != "KDDI CORPORATION" || res.CountryCode != "JP" || res.City != "Tokyo" {
+		t.Fatalf("解析欄位不符：%+v", res)
+	}
+
+	// 無效代理應回傳 ok=false 且不得洩漏帳密
+	bad := TestProxyViaIPSB(context.Background(), "http://alice:supersecret@127.0.0.1:1", srv.URL, true)
+	if bad.OK {
+		t.Fatal("無效埠號代理測試應失敗")
+	}
+	if strings.Contains(bad.Error, "supersecret") {
+		t.Fatalf("錯誤訊息洩漏代理密碼：%s", bad.Error)
 	}
 }

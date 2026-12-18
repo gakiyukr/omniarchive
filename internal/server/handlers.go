@@ -804,6 +804,35 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.settingsView(r))
 }
 
+// handleSettingsProxyTest 透過 api.ip.sb/geoip 測試單一外部下載代理（或空值測本機直連），回傳延遲、IP 與 ASN 資訊。
+func (s *Server) handleSettingsProxyTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID  string `json:"id"`
+		URL string `json:"url"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	targetURL := strings.TrimSpace(req.URL)
+	if id := strings.TrimSpace(req.ID); id != "" {
+		entries := s.externalProxyEntries(r.Context())
+		entry, ok := external.ResolveProxyEntry(entries, id)
+		if !ok {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "指定的外部代理不存在")
+			return
+		}
+		targetURL = entry.URL
+	}
+	if err := external.ValidateProxyURL(targetURL); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	tctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	writeJSON(w, external.TestProxyViaIPSB(tctx, targetURL, "", false))
+}
+
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// 運行時設置以 settings 表熱更新（YAML 僅啟動引導；架構 §2 決策 2）
 	var req map[string]json.RawMessage

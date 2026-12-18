@@ -269,6 +269,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/uploads/{id}/retry", s.requireAuthCSRF(s.handleUploadRetry))
 	mux.Handle("GET /api/settings", s.requireAuth(s.handleSettingsGet))
 	mux.Handle("PUT /api/settings", s.requireAuthCSRF(s.handleSettingsPut))
+	mux.Handle("POST /api/settings/proxy/test", s.requireAuthCSRF(s.handleSettingsProxyTest))
 	mux.Handle("GET /api/logs", s.requireAuth(s.handleLogs))
 	// 本地檔案管理：清理屬狀態變更，需 CSRF + 請求內的明確確認
 	mux.Handle("GET /api/local-files", s.requireAuth(s.handleLocalFilesList))

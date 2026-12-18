@@ -1,15 +1,22 @@
 package external
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"regexp"
 	"strings"
+	"time"
 )
 
-const maxExternalProxyEntries = 50
+const (
+	maxExternalProxyEntries = 50
+	defaultIPSBGeoIPEndpoint = "https://api.ip.sb/geoip"
+)
 
 var proxyIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,48}$`)
 
@@ -132,4 +139,135 @@ func ResolveProxyEntry(entries []ProxyEntry, proxyID string) (ProxyEntry, bool) 
 		}
 	}
 	return ProxyEntry{}, false
+}
+
+// ProxyTestResult 為透過 api.ip.sb/geoip 測試出口代理（或本機直連）的診斷結果。
+type ProxyTestResult struct {
+	OK              bool   `json:"ok"`
+	LatencyMS       int64  `json:"latency_ms"`
+	IP              string `json:"ip,omitempty"`
+	ASN             int    `json:"asn,omitempty"`
+	ASNOrganization string `json:"asn_organization,omitempty"`
+	ISP             string `json:"isp,omitempty"`
+	Country         string `json:"country,omitempty"`
+	CountryCode     string `json:"country_code,omitempty"`
+	Region          string `json:"region,omitempty"`
+	City            string `json:"city,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+// TestProxyViaIPSB 透過與外部下載引擎一致的 HTTP Client 呼叫 api.ip.sb/geoip，
+// 檢測指定代理（proxyURL 為空時強制本機直連）的連通性、延遲、出口 IP 與 ASN 資訊。
+func TestProxyViaIPSB(ctx context.Context, proxyURL, endpoint string, allowPrivate bool) ProxyTestResult {
+	start := time.Now()
+	p := strings.TrimSpace(proxyURL)
+	if err := ValidateProxyURL(p); err != nil {
+		return ProxyTestResult{
+			OK:        false,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Error:     err.Error(),
+		}
+	}
+	target := strings.TrimSpace(endpoint)
+	if target == "" {
+		target = defaultIPSBGeoIPEndpoint
+	}
+	client, err := NewSafeHTTPClientWithProxy(12*time.Second, allowPrivate, p, p == "", false)
+	if err != nil {
+		return ProxyTestResult{
+			OK:        false,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Error:     redactErr(err.Error(), p),
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return ProxyTestResult{
+			OK:        false,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Error:     redactErr(err.Error(), p),
+		}
+	}
+	req.Header.Set("User-Agent", mediaFireBrowserUA)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return ProxyTestResult{
+			OK:        false,
+			LatencyMS: latency,
+			Error:     redactErr(err.Error(), p),
+		}
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return ProxyTestResult{
+			OK:        false,
+			LatencyMS: latency,
+			Error:     fmt.Sprintf("讀取 ip.sb 回應失敗：%s", redactErr(err.Error(), p)),
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ProxyTestResult{
+			OK:        false,
+			LatencyMS: latency,
+			Error:     fmt.Sprintf("ip.sb 回應異常（HTTP %d）", resp.StatusCode),
+		}
+	}
+
+	var wire struct {
+		IP              string `json:"ip"`
+		ASN             int    `json:"asn"`
+		ASNOrganization string `json:"asn_organization"`
+		ISP             string `json:"isp"`
+		Organization    string `json:"organization"`
+		Country         string `json:"country"`
+		CountryCode     string `json:"country_code"`
+		Region          string `json:"region"`
+		City            string `json:"city"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return ProxyTestResult{
+			OK:        false,
+			LatencyMS: latency,
+			Error:     "解析 ip.sb JSON 回應失敗",
+		}
+	}
+	if strings.TrimSpace(wire.IP) == "" {
+		return ProxyTestResult{
+			OK:        false,
+			LatencyMS: latency,
+			Error:     "ip.sb 回應缺少 IP 欄位",
+		}
+	}
+	asnOrg := strings.TrimSpace(wire.ASNOrganization)
+	if asnOrg == "" {
+		asnOrg = strings.TrimSpace(wire.Organization)
+	}
+	if asnOrg == "" {
+		asnOrg = strings.TrimSpace(wire.ISP)
+	}
+	return ProxyTestResult{
+		OK:              true,
+		LatencyMS:       latency,
+		IP:              strings.TrimSpace(wire.IP),
+		ASN:             wire.ASN,
+		ASNOrganization: asnOrg,
+		ISP:             strings.TrimSpace(wire.ISP),
+		Country:         strings.TrimSpace(wire.Country),
+		CountryCode:     strings.TrimSpace(wire.CountryCode),
+		Region:          strings.TrimSpace(wire.Region),
+		City:            strings.TrimSpace(wire.City),
+	}
+}
+
+func redactErr(msg, proxyURL string) string {
+	if proxyURL == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, proxyURL, RedactProxyURL(proxyURL))
 }
