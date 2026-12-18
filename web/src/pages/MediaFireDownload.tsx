@@ -185,9 +185,10 @@ export default function MediaFireDownload({
   return (
     <div className="space-y-4 text-sm">
       <p className="text-xs leading-relaxed text-dim">
-        支援 MediaFire 單檔（<code className="rounded bg-panel2 px-1">/file/...</code>）與整個資料夾（
-        <code className="rounded bg-panel2 px-1">/folder/...</code>
-        ）自動遞迴展開；下載當下即時提取最新直鏈（防短期 Token 過期），並支援斷點續傳、7zz 密碼庫解壓與 Rclone 自動上傳。
+        支援 MediaFire 單檔（<code className="rounded bg-panel2 px-1">/file/...</code>）、資料夾（
+        <code className="rounded bg-panel2 px-1">/folder/...</code>）以及瀏覽器取得的{" "}
+        <code className="rounded bg-panel2 px-1">download*.mediafire.com</code>{" "}
+        直鏈；若伺服器 IP 觸發 Cloudflare 驗證，可於「設定 → MediaFire」配置代理（支援僅解析走代理、拿到直鏈後轉本機直連省流量）。
       </p>
 
       <Field

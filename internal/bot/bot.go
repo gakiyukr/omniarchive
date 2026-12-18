@@ -451,7 +451,9 @@ func (c *Controller) handleIncomingURL(ctx context.Context, token string, chatID
 	// 2.5 MediaFire 單檔／資料夾連結
 	if external.IsMediaFireURL(rawURL) {
 		rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		res, err := external.ResolveMediaFire(rctx, rawURL, external.MediaFireOptions{})
+		res, err := external.ResolveMediaFire(rctx, rawURL, external.MediaFireOptions{
+			ProxyURL: c.readSettingString(ctx, "mediafire.proxy"),
+		})
 		cancel()
 		if err != nil {
 			_ = c.sendMessage(ctx, token, chatID, "❌ 解析 MediaFire 連結失敗："+err.Error(), nil)
@@ -805,23 +807,24 @@ func (c *Controller) cmdTransfer(ctx context.Context, token string, chatID int64
 	_ = c.sendMessage(ctx, token, chatID, fmt.Sprintf("✅ 已建立跨雲互傳任務 #%d：%s → %s", t.ID, args[0], args[1]), nil)
 }
 
-func (c *Controller) defaultUploadRemote(ctx context.Context) string {
-	readStr := func(key string) string {
-		var raw string
-		if err := c.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", key).Scan(&raw); err != nil {
-			return ""
-		}
-		var s string
-		if json.Unmarshal([]byte(raw), &s) == nil {
-			return strings.TrimSpace(s)
-		}
-		return strings.TrimSpace(raw)
+func (c *Controller) readSettingString(ctx context.Context, key string) string {
+	var raw string
+	if err := c.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", key).Scan(&raw); err != nil {
+		return ""
 	}
-	r := strings.TrimSuffix(readStr("upload.default_remote"), ":")
+	var s string
+	if json.Unmarshal([]byte(raw), &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(raw)
+}
+
+func (c *Controller) defaultUploadRemote(ctx context.Context) string {
+	r := strings.TrimSuffix(c.readSettingString(ctx, "upload.default_remote"), ":")
 	if r == "" {
 		return ""
 	}
-	p := strings.TrimPrefix(readStr("upload.default_remote_path"), "/")
+	p := strings.TrimPrefix(c.readSettingString(ctx, "upload.default_remote_path"), "/")
 	if p == "" {
 		return r + ":"
 	}

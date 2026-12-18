@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/service"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
@@ -626,10 +627,12 @@ type settingsData struct {
 		KeepMessages bool   `json:"keep_messages"`
 	} `json:"relay"`
 	External struct {
-		YtdlpPath    string `json:"ytdlp_path"`
-		YtdlpProxies string `json:"ytdlp_proxies"`
-		Aria2RPCURL  string `json:"aria2_rpc_url"`
-		Aria2HasSec  bool   `json:"aria2_has_secret"`
+		YtdlpPath              string `json:"ytdlp_path"`
+		YtdlpProxies           string `json:"ytdlp_proxies"`
+		Aria2RPCURL            string `json:"aria2_rpc_url"`
+		Aria2HasSec            bool   `json:"aria2_has_secret"`
+		MediaFireProxy         string `json:"mediafire_proxy"`
+		MediaFireProxyDownload bool   `json:"mediafire_proxy_download"`
 	} `json:"external"`
 }
 
@@ -692,6 +695,8 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.External.YtdlpProxies = s.settingString(ctx, "ytdlp.proxies")
 	v.External.Aria2RPCURL = s.settingString(ctx, "aria2.rpc_url")
 	v.External.Aria2HasSec = s.settingString(ctx, "aria2.secret_enc") != "" || s.settingString(ctx, "aria2.secret") != ""
+	v.External.MediaFireProxy = s.settingString(ctx, "mediafire.proxy")
+	v.External.MediaFireProxyDownload = strings.EqualFold(s.settingString(ctx, "mediafire.proxy_download"), "true")
 	return v
 }
 
@@ -829,7 +834,7 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		return decodeInt64(0, 0)
 	case "limits.events_retention_days":
 		return decodeInt64(1, 0)
-	case "archive.save_metadata", "relay.keep_messages":
+	case "archive.save_metadata", "relay.keep_messages", "mediafire.proxy_download":
 		var b bool
 		if err := json.Unmarshal(raw, &b); err == nil {
 			out, _ := json.Marshal(fmt.Sprint(b))
@@ -849,6 +854,17 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		v = strings.TrimSpace(v)
 		if v != "" && v != "rename" && v != "overwrite" && v != "skip" {
 			return "", fmt.Errorf("設定項 %q 僅支援 rename / overwrite / skip", key)
+		}
+		out, _ := json.Marshal(v)
+		return string(out), nil
+	case "mediafire.proxy":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return "", fmt.Errorf("設定項 %q 必須為字串", key)
+		}
+		v = strings.TrimSpace(v)
+		if err := external.ValidateProxyURL(v); err != nil {
+			return "", err
 		}
 		out, _ := json.Marshal(v)
 		return string(out), nil

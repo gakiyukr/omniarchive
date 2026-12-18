@@ -189,3 +189,125 @@ func TestMediaFireResolveFolderAndDownloadScrambled(t *testing.T) {
 		t.Fatalf("直鏈回傳 HTML 應拒絕寫入，得: %v", err)
 	}
 }
+
+func TestMediaFireProxySplitResolveAndDownload(t *testing.T) {
+	payload := []byte("split-proxy-direct-binary-content")
+	var (
+		proxyHitsPage int
+		proxyHitsCDN  int
+		directHitsCDN int
+	)
+
+	// 模擬 MediaFire 原始站點（頁面 + CDN）
+	var origin *httptest.Server
+	origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/file/split000000001":
+			enc := base64.StdEncoding.EncodeToString([]byte(origin.URL + "/cdn/sample.bin"))
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<a id="downloadButton" data-scrambled-url="` + enc + `">Download</a>`))
+		case "/file/cf000000000001":
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("challenge"))
+		case "/cdn/sample.bin":
+			if r.Header.Get("X-Via-Proxy") == "" {
+				directHitsCDN++
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+
+	// 模擬 HTTP 正向代理伺服器
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.RequestURI
+		if strings.Contains(target, "/file/") {
+			proxyHitsPage++
+		} else if strings.Contains(target, "/cdn/") {
+			proxyHitsCDN++
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		req.Header = r.Header.Clone()
+		req.Header.Set("X-Via-Proxy", "1")
+		resp, err := origin.Client().Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				_, _ = w.Write(buf[:n])
+			}
+			if rerr != nil {
+				break
+			}
+		}
+	}))
+	defer proxySrv.Close()
+
+	ctx := context.Background()
+
+	// 模式 1：ProxyDownload=false → 僅解析走代理，下載切本機直連
+	part1 := filepath.Join(t.TempDir(), "p1.part")
+	res1, err := DownloadMediaFire(ctx, MediaFireDownloadRequest{
+		PageURL:       origin.URL + "/file/split000000001",
+		PartPath:      part1,
+		ProxyURL:      proxySrv.URL,
+		ProxyDownload: false,
+		AllowPrivate:  true,
+	})
+	if err != nil {
+		t.Fatalf("僅解析走代理模式失敗: %v", err)
+	}
+	if res1.Bytes != int64(len(payload)) || proxyHitsPage != 1 || proxyHitsCDN != 0 || directHitsCDN != 1 {
+		t.Fatalf("流量分流不符預期: bytes=%d proxyPage=%d proxyCDN=%d directCDN=%d",
+			res1.Bytes, proxyHitsPage, proxyHitsCDN, directHitsCDN)
+	}
+
+	// 模式 2：ProxyDownload=true → 解析與下載皆走代理
+	part2 := filepath.Join(t.TempDir(), "p2.part")
+	if _, err := DownloadMediaFire(ctx, MediaFireDownloadRequest{
+		PageURL:       origin.URL + "/file/split000000001",
+		PartPath:      part2,
+		ProxyURL:      proxySrv.URL,
+		ProxyDownload: true,
+		AllowPrivate:  true,
+	}); err != nil {
+		t.Fatalf("全程代理模式失敗: %v", err)
+	}
+	if proxyHitsPage != 2 || proxyHitsCDN != 1 || directHitsCDN != 1 {
+		t.Fatalf("全程代理模式計數不符: proxyPage=%d proxyCDN=%d directCDN=%d",
+			proxyHitsPage, proxyHitsCDN, directHitsCDN)
+	}
+
+	// 模式 3：偵測 Cloudflare Cf-Mitigated: challenge 標頭
+	if _, err := DownloadMediaFire(ctx, MediaFireDownloadRequest{
+		PageURL:      origin.URL + "/file/cf000000000001",
+		PartPath:     filepath.Join(t.TempDir(), "cf.part"),
+		AllowPrivate: true,
+	}); err == nil || !strings.Contains(err.Error(), "cf-mitigated") {
+		t.Fatalf("應明確回報 Cloudflare 人機驗證，得: %v", err)
+	}
+
+	// 模式 4：直接貼 download*.mediafire.com 直鏈應辨識為 direct
+	if kind, _, ok := ParseMediaFireURL("https://download2260.mediafire.com/abc123/xyz/pack.rar"); !ok || kind != "direct" {
+		t.Fatalf("應辨識 download*.mediafire.com 直鏈為 direct，得 kind=%q ok=%v", kind, ok)
+	}
+}

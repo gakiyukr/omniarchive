@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"path"
@@ -91,18 +92,74 @@ func isPrivateIP(ip net.IP) bool {
 	return false
 }
 
+// ValidateProxyURL 校驗代理 URL（空字串代表不設代理；支援 http / https / socks5 / socks5h）。
+func ValidateProxyURL(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return errors.New("external: 代理位址不可包含控制字元")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return fmt.Errorf("external: 代理位址格式錯誤: %w", err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("external: 不支援的代理協定 %q（僅支援 http / https / socks5 / socks5h）", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return errors.New("external: 代理位址缺少主機名稱")
+	}
+	return nil
+}
+
 // NewSafeHTTPClient 建立具備 Dial 階段 IP 校驗與重定向 SSRF 防護的 HTTP Client，
 // 可同時防範 302 重定向與 DNS Rebinding 攻擊。
 func NewSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
+	c, _ := newSafeHTTPClient(timeout, allowPrivate, "", false, false)
+	return c
+}
+
+// NewSafeHTTPClientWithProxy 建立安全 HTTP Client：
+//   - proxyRaw 非空時透過指定代理（http/https/socks5/socks5h）連線，目標 URL 與每跳重定向皆仍做 SSRF 校驗；
+//   - proxyRaw 為空且 forceDirect 為 true 時強制忽略環境代理直連（用於「僅解析走代理、下載直連」省流量模式）；
+//   - withCookieJar 為 true 時附掛 CookieJar，供 302 跳轉保留網盤會話 Cookie。
+func NewSafeHTTPClientWithProxy(timeout time.Duration, allowPrivate bool, proxyRaw string, forceDirect, withCookieJar bool) (*http.Client, error) {
+	return newSafeHTTPClient(timeout, allowPrivate, proxyRaw, forceDirect, withCookieJar)
+}
+
+func newSafeHTTPClient(timeout time.Duration, allowPrivate bool, proxyRaw string, forceDirect, withCookieJar bool) (*http.Client, error) {
+	proxyStr := strings.TrimSpace(proxyRaw)
+	var proxyFn func(*http.Request) (*url.URL, error)
+	useCustomProxy := false
+	if proxyStr != "" {
+		if err := ValidateProxyURL(proxyStr); err != nil {
+			return nil, err
+		}
+		pu, err := url.Parse(proxyStr)
+		if err != nil {
+			return nil, err
+		}
+		proxyFn = http.ProxyURL(pu)
+		useCustomProxy = true
+	} else if !forceDirect {
+		proxyFn = http.ProxyFromEnvironment
+	}
+
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxyFn,
 		MaxIdleConns:          32,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if allowPrivate {
+			// 透過指定代理連線時，addr 是代理本身位址（可能為本機 127.0.0.1 等），
+			// 目標主機的 SSRF 防護由請求前置檢查與 CheckRedirect 嚴格把關。
+			if allowPrivate || useCustomProxy {
 				return dialer.DialContext(ctx, network, addr)
 			}
 			host, port, err := net.SplitHostPort(addr)
@@ -128,9 +185,15 @@ func NewSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 		},
 	}
+
+	var jar http.CookieJar
+	if withCookieJar {
+		jar, _ = cookiejar.New(nil)
+	}
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: tr,
+		Jar:       jar,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("external: 重新導向次數過多")
@@ -140,7 +203,7 @@ func NewSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
 			}
 			return nil
 		},
-	}
+	}, nil
 }
 
 // DirectRequest 描述單次安全 HTTP 直鏈下載參數（支援 .part Range 續傳與自訂 Header）。

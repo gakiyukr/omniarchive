@@ -29,6 +29,7 @@ type MediaFireOptions struct {
 	HTTPClient   *http.Client
 	AllowPrivate bool
 	APIBaseURL   string // 預設 https://www.mediafire.com
+	ProxyURL     string // 選填：僅用於解析（或配合 ProxyDownload 用於下載），支援 http/https/socks5/socks5h
 }
 
 func (o MediaFireOptions) baseURL() string {
@@ -38,11 +39,11 @@ func (o MediaFireOptions) baseURL() string {
 	return defaultMediaFireBaseURL
 }
 
-func (o MediaFireOptions) client(timeout time.Duration) *http.Client {
+func (o MediaFireOptions) client(timeout time.Duration) (*http.Client, error) {
 	if o.HTTPClient != nil {
-		return o.HTTPClient
+		return o.HTTPClient, nil
 	}
-	return NewSafeHTTPClient(timeout, o.AllowPrivate)
+	return NewSafeHTTPClientWithProxy(timeout, o.AllowPrivate, o.ProxyURL, false, true)
 }
 
 // MediaFireFile 代表從 MediaFire 單檔或資料夾展開的單個可下載檔案。
@@ -67,16 +68,20 @@ type MediaFireResolveResult struct {
 
 // MediaFireDownloadRequest 描述單筆 MediaFire 檔案的即時解析與斷點續傳下載請求。
 type MediaFireDownloadRequest struct {
-	PageURL      string
-	PartPath     string
-	HTTPClient   *http.Client
-	AllowPrivate bool
-	OnProgress   func(done, total int64)
+	PageURL        string
+	PartPath       string
+	ProxyURL       string       // 選填：出口代理（http/https/socks5/socks5h），預設僅用於解析取得 download*.mediafire.com 直鏈
+	ProxyDownload  bool         // false=拿到直鏈後轉本機直連下載（省代理流量）；true=解析與下載皆走代理
+	HTTPClient     *http.Client // 測試用：覆寫解析頁客戶端
+	DownloadClient *http.Client // 測試用：覆寫檔案直連下載客戶端
+	AllowPrivate   bool
+	OnProgress     func(done, total int64)
 }
 
 var (
 	mfKeyRe         = regexp.MustCompile(`^[A-Za-z0-9]{8,24}$`)
-	mfURLInTextRe   = regexp.MustCompile(`https?://(?:www\.|m\.|app\.)?mediafire\.com/[^\s<>"'\]\)]+`)
+	mfDirectHostRe  = regexp.MustCompile(`^download\d*\.mediafire\.com$`)
+	mfURLInTextRe   = regexp.MustCompile(`https?://(?:(?:www\.|m\.|app\.|download\d*\.)?mediafire\.com)/[^\s<>"'\]\)]+`)
 	mfAnchorTagRe   = regexp.MustCompile(`(?is)<a\b[^>]*\bid\s*=\s*(?:"downloadButton"|'downloadButton'|downloadButton\b)[^>]*>`)
 	mfScrambledRe   = regexp.MustCompile(`(?i)\bdata-scrambled-url\s*=\s*(?:"([^"]+)"|'([^']+)')`)
 	mfHrefRe        = regexp.MustCompile(`(?i)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')`)
@@ -106,6 +111,9 @@ func ParseMediaFireURL(rawURL string) (string, []string, bool) {
 		return "", nil, false
 	}
 	host := strings.ToLower(u.Hostname())
+	if mfDirectHostRe.MatchString(host) && strings.Trim(u.Path, "/") != "" {
+		return "direct", []string{u.String()}, true
+	}
 	if host != "mediafire.com" && host != "www.mediafire.com" && host != "m.mediafire.com" && host != "app.mediafire.com" {
 		return "", nil, false
 	}
@@ -225,6 +233,28 @@ func ResolveMediaFireMany(ctx context.Context, rawURLs []string, opt MediaFireOp
 
 		for _, key := range keys {
 			switch kind {
+			case "direct":
+				// 已是瀏覽器手動取得的 download*.mediafire.com 真實直鏈，直接視為單檔項目
+				fn := sanitizeDirectName(path.Base(raw))
+				if u, perr := url.Parse(raw); perr == nil {
+					if unesc, uerr := url.PathUnescape(path.Base(u.Path)); uerr == nil {
+						if clean := sanitizeDirectName(unesc); clean != "" {
+							fn = clean
+						}
+					}
+				}
+				if fn == "" {
+					fn = "mediafire_download"
+				}
+				kinds = append(kinds, "file")
+				if firstTitle == "" {
+					firstTitle = trimExt(fn)
+				}
+				addItem(MediaFireFile{
+					QuickKey: fn,
+					FileName: fn,
+					PageURL:  raw,
+				})
 			case "folder":
 				title, files, err := resolveMediaFireFolder(ctx, key, opt)
 				if err != nil {
@@ -338,7 +368,10 @@ func mediaFireGet(ctx context.Context, client *http.Client, targetURL string) ([
 }
 
 func resolveMediaFireSingleFile(ctx context.Context, quickKey, rawURL string, opt MediaFireOptions) (MediaFireFile, error) {
-	client := opt.client(20 * time.Second)
+	client, err := opt.client(20 * time.Second)
+	if err != nil {
+		return MediaFireFile{}, err
+	}
 	base := opt.baseURL()
 	canonicalPage := fmt.Sprintf("%s/file/%s", base, url.PathEscape(quickKey))
 
@@ -422,7 +455,10 @@ func inferNameFromMediaFireURL(rawURL, fallback string) string {
 }
 
 func resolveMediaFireFolder(ctx context.Context, folderKey string, opt MediaFireOptions) (string, []MediaFireFile, error) {
-	client := opt.client(25 * time.Second)
+	client, err := opt.client(25 * time.Second)
+	if err != nil {
+		return "", nil, err
+	}
 	base := opt.baseURL()
 
 	// 先查資料夾名稱
@@ -596,21 +632,40 @@ func walkMediaFireFolder(
 }
 
 // ResolveMediaFireDirectURL 在下載當下即時向 MediaFire 單檔頁提取最新鮮的直鏈（防止短期 Token 過期）。
-// 同時支援新版 data-scrambled-url（Base64 解碼）與傳統 downloadButton href。
+// 同時支援新版 data-scrambled-url（Base64 解碼）與傳統 downloadButton href；若已為 download*.mediafire.com 直鏈則直接放行。
 func ResolveMediaFireDirectURL(ctx context.Context, pageURL string, opt MediaFireOptions) (directURL string, fileName string, err error) {
 	if !opt.AllowPrivate {
 		if err := CheckSafePublicURL(pageURL); err != nil {
 			return "", "", err
 		}
 	}
-	client := opt.client(25 * time.Second)
-	return fetchAndParseMediaFirePage(ctx, client, pageURL, opt.AllowPrivate)
+	if kind, _, ok := ParseMediaFireURL(pageURL); ok && kind == "direct" {
+		fn := ""
+		if u, perr := url.Parse(pageURL); perr == nil {
+			if unesc, uerr := url.PathUnescape(path.Base(u.Path)); uerr == nil {
+				fn = sanitizeDirectName(unesc)
+			}
+		}
+		return pageURL, fn, nil
+	}
+	client, err := opt.client(25 * time.Second)
+	if err != nil {
+		return "", "", err
+	}
+	u, name, err := fetchAndParseMediaFirePage(ctx, client, pageURL, opt.AllowPrivate)
+	if err != nil && strings.TrimSpace(opt.ProxyURL) != "" {
+		return "", "", errors.New(strings.ReplaceAll(err.Error(), opt.ProxyURL, RedactProxyURL(opt.ProxyURL)))
+	}
+	return u, name, err
 }
 
 func fetchAndParseMediaFirePage(ctx context.Context, client *http.Client, pageURL string, allowPrivate bool) (string, string, error) {
 	body, resp, err := mediaFireGet(ctx, client, pageURL)
 	if err != nil {
 		return "", "", fmt.Errorf("external: 讀取 MediaFire 頁面失敗: %w", err)
+	}
+	if cfMit := strings.TrimSpace(resp.Header.Get("Cf-Mitigated")); strings.EqualFold(cfMit, "challenge") {
+		return "", "", errors.New("external: MediaFire 觸發 Cloudflare 人機驗證（cf-mitigated: challenge），請於「設定 → MediaFire」配置出口代理，或於瀏覽器取得 download*.mediafire.com 直鏈後貼入")
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
@@ -722,19 +777,45 @@ func firstNonEmpty(a, b string) string {
 }
 
 // DownloadMediaFire 即時解析 MediaFire 單檔頁最新直鏈並交由 DownloadDirect 進行斷點續傳下載。
+// 當設定 ProxyURL 且 ProxyDownload=false（預設）時，僅解析頁面取得 download*.mediafire.com 直鏈走代理，
+// 實際檔案本體強制切換為本機直連下載以節省代理流量；ProxyDownload=true 則解析與下載全程走代理。
 func DownloadMediaFire(ctx context.Context, req MediaFireDownloadRequest) (*DirectResult, error) {
+	proxyURL := strings.TrimSpace(req.ProxyURL)
 	directURL, pageFileName, err := ResolveMediaFireDirectURL(ctx, req.PageURL, MediaFireOptions{
 		HTTPClient:   req.HTTPClient,
 		AllowPrivate: req.AllowPrivate,
+		ProxyURL:     proxyURL,
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	dlClient := req.DownloadClient
+	if dlClient == nil {
+		if proxyURL != "" && req.ProxyDownload {
+			// 全程代理模式：檔案下載亦透過代理
+			var cerr error
+			dlClient, cerr = NewSafeHTTPClientWithProxy(0, req.AllowPrivate, proxyURL, false, true)
+			if cerr != nil {
+				return nil, cerr
+			}
+		} else if req.HTTPClient != nil && proxyURL == "" {
+			// 測試未特別拆分時相容舊呼叫端
+			dlClient = req.HTTPClient
+		} else {
+			// 僅解析走代理或未設代理：下載檔案本體強制走本機直連（忽略環境代理，絕不消耗代理流量）
+			var cerr error
+			dlClient, cerr = NewSafeHTTPClientWithProxy(0, req.AllowPrivate, "", proxyURL != "", false)
+			if cerr != nil {
+				return nil, cerr
+			}
+		}
+	}
+
 	res, err := DownloadDirect(ctx, DirectRequest{
 		URL:          directURL,
 		PartPath:     req.PartPath,
-		HTTPClient:   req.HTTPClient,
+		HTTPClient:   dlClient,
 		AllowPrivate: req.AllowPrivate,
 		RejectHTML:   true,
 		Headers: map[string]string{
@@ -744,7 +825,14 @@ func DownloadMediaFire(ctx context.Context, req MediaFireDownloadRequest) (*Dire
 		OnProgress: req.OnProgress,
 	})
 	if err != nil {
-		return nil, err
+		msg := err.Error()
+		if proxyURL != "" {
+			msg = strings.ReplaceAll(msg, proxyURL, RedactProxyURL(proxyURL))
+			if !req.ProxyDownload && (strings.Contains(msg, "HTTP 403") || strings.Contains(msg, "HTTP 410") || strings.Contains(msg, "HTML")) {
+				msg += "（此 MediaFire 直鏈可能綁定解析來源 IP，可於「設定 → MediaFire」勾選『下載檔案本體也走代理』後重試）"
+			}
+		}
+		return nil, errors.New(msg)
 	}
 	if (res.FileName == "" || res.FileName == "download") && pageFileName != "" {
 		res.FileName = pageFileName

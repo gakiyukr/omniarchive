@@ -36,6 +36,8 @@ interface SettingsView {
     ytdlp_proxies: string;
     aria2_rpc_url: string;
     aria2_has_secret: boolean;
+    mediafire_proxy: string;
+    mediafire_proxy_download: boolean;
   };
 }
 
@@ -46,6 +48,7 @@ type SectionKey =
   | "extract"
   | "aria2"
   | "ytdlp"
+  | "mediafire"
   | "telegram";
 
 const SECTIONS: { key: SectionKey; label: string }[] = [
@@ -55,6 +58,7 @@ const SECTIONS: { key: SectionKey; label: string }[] = [
   { key: "extract", label: "解壓（7zz）" },
   { key: "aria2", label: "Aria2" },
   { key: "ytdlp", label: "yt-dlp" },
+  { key: "mediafire", label: "MediaFire" },
   { key: "telegram", label: "Telegram 憑證" },
 ];
 
@@ -119,6 +123,9 @@ export default function SettingsPage() {
 
     ytdlp_path: "yt-dlp",
     ytdlp_proxies: "",
+
+    mediafire_proxy: "",
+    mediafire_proxy_download: false,
   });
 
   useEffect(() => {
@@ -152,6 +159,9 @@ export default function SettingsPage() {
 
       ytdlp_path: s.external?.ytdlp_path ?? "yt-dlp",
       ytdlp_proxies: s.external?.ytdlp_proxies ?? "",
+
+      mediafire_proxy: s.external?.mediafire_proxy ?? "",
+      mediafire_proxy_download: Boolean(s.external?.mediafire_proxy_download),
     });
   };
 
@@ -239,6 +249,11 @@ export default function SettingsPage() {
       case "ytdlp": {
         payload["ytdlp.path"] = draft.ytdlp_path.trim();
         payload["ytdlp.proxies"] = draft.ytdlp_proxies;
+        break;
+      }
+      case "mediafire": {
+        payload["mediafire.proxy"] = draft.mediafire_proxy.trim();
+        payload["mediafire.proxy_download"] = String(draft.mediafire_proxy_download);
         break;
       }
       default:
@@ -619,6 +634,55 @@ export default function SettingsPage() {
                         setDraft({ ...draft, ytdlp_proxies: e.target.value })
                       }
                       placeholder={"http://127.0.0.1:7890\nsocks5://127.0.0.1:1080"}
+                    />
+                  </SettingField>
+                </div>
+              )}
+
+              {section === "mediafire" && (
+                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                  <SettingField
+                    label="MediaFire 出口代理（選填）"
+                    hint="支援 http://、https://、socks5://、socks5h://（可帶帳密）。留空代表直連；設定後即時生效免重啟。"
+                    spanFull
+                  >
+                    <Input
+                      className="font-mono text-xs"
+                      value={draft.mediafire_proxy}
+                      onChange={(e) =>
+                        setDraft({ ...draft, mediafire_proxy: e.target.value })
+                      }
+                      placeholder="socks5://127.0.0.1:1080 或 http://user:pass@host:port"
+                    />
+                  </SettingField>
+
+                  <SettingField
+                    label="代理使用範圍（流量控制）"
+                    hint={
+                      draft.mediafire_proxy_download
+                        ? "目前為全程代理：解析分享頁與下載檔案本體都會透過上方代理（適合直鏈綁定來源 IP 或本機直連較慢時）。"
+                        : "目前為省流量模式：僅解析分享頁取得 download*.mediafire.com 直鏈時走代理，拿到直鏈後立即切回伺服器本機直連下載，不消耗代理流量。"
+                    }
+                    spanFull
+                  >
+                    <CustomSelect
+                      value={draft.mediafire_proxy_download ? "both" : "resolve_only"}
+                      onValueChange={(v) =>
+                        setDraft({
+                          ...draft,
+                          mediafire_proxy_download: v === "both",
+                        })
+                      }
+                      options={[
+                        {
+                          value: "resolve_only",
+                          label: "僅解析直鏈走代理，下載轉本機直連（省代理流量・推薦）",
+                        },
+                        {
+                          value: "both",
+                          label: "解析直鏈與檔案下載全程走代理",
+                        },
+                      ]}
                     />
                   </SettingField>
                 </div>

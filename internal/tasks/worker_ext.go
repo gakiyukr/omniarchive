@@ -319,9 +319,13 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 			}
 		}
 		partPath := filepath.Join(w.partDir(t.ID), fmt.Sprintf("mf-%d.part", item.ID))
+		mfProxy := strings.TrimSpace(w.readSettingString(ctx, "mediafire.proxy"))
+		mfProxyDownload := strings.EqualFold(strings.TrimSpace(w.readSettingString(ctx, "mediafire.proxy_download")), "true")
 		res, err := external.DownloadMediaFire(ctx, external.MediaFireDownloadRequest{
-			PageURL:  item.SourceURL,
-			PartPath: partPath,
+			PageURL:       item.SourceURL,
+			PartPath:      partPath,
+			ProxyURL:      mfProxy,
+			ProxyDownload: mfProxyDownload,
 			OnProgress: func(done, total int64) {
 				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
 			},

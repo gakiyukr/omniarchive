@@ -189,7 +189,9 @@ func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) 
 	}
 	rctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	res, err := external.ResolveMediaFireMany(rctx, rawList, external.MediaFireOptions{})
+	res, err := external.ResolveMediaFireMany(rctx, rawList, external.MediaFireOptions{
+		ProxyURL: s.settingString(r.Context(), "mediafire.proxy"),
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "MEDIAFIRE_RESOLVE_FAILED", err.Error())
 		return
@@ -243,7 +245,9 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 			}
 			if kind == "folder" || kind == "auto" || len(keys) > 1 {
 				rctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-				res, err := external.ResolveMediaFire(rctx, u, external.MediaFireOptions{})
+				res, err := external.ResolveMediaFire(rctx, u, external.MediaFireOptions{
+					ProxyURL: s.settingString(r.Context(), "mediafire.proxy"),
+				})
 				cancel()
 				if err != nil {
 					writeError(w, http.StatusBadRequest, "MEDIAFIRE_RESOLVE_FAILED", err.Error())
