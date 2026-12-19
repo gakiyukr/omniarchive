@@ -727,11 +727,14 @@ func (s *LocalFileService) Cleanup(ctx context.Context, p CleanupParams) (*Clean
 					res.Errors = append(res.Errors, fmt.Sprintf("目錄 %s 刪除失敗: %v", f.FileName, err))
 					continue
 				}
+				s.pruneEmptyParentDirs(filepath.Dir(abs))
 			} else {
 				if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
 					res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 刪除失敗: %v", f.FileName, err))
 					continue
 				}
+				// 同步移除伴隨的 .meta.json Sidecar，避免孤兒元資料檔阻礙空資料夾清理
+				_ = os.Remove(abs + ".meta.json")
 				// 解壓入庫單檔清理後若父解壓目錄已空，清空對應父項引用；並統一向上清理空子目錄（絕不刪除根目錄）。
 				if strings.HasPrefix(f.MediaKey, "extracted:") {
 					parentDir := filepath.Dir(abs)
@@ -795,7 +798,47 @@ func (s *LocalFileService) Cleanup(ctx context.Context, p CleanupParams) (*Clean
 	if !p.DryRun && res.Deleted > 0 {
 		s.recordCleanupEvent(ctx, res)
 	}
+	// 非預覽整批清理時，順手掃除受管目錄下已無任何檔案的歷史空資料夾（避開進行中任務目錄）
+	if !p.DryRun && len(p.IDs) == 0 {
+		if _, activeIDs, aerr := s.activeTaskUsage(ctx); aerr == nil {
+			s.pruneAllEmptyDirs(activeIDs)
+		}
+	}
 	return res, nil
+}
+
+// pruneAllEmptyDirs 由深到淺掃描受管根目錄下的所有子目錄，安全移除空資料夾（跳過符號連結與進行中任務目錄）。
+func (s *LocalFileService) pruneAllEmptyDirs(activeTaskIDs map[int64]bool) {
+	for _, root := range s.roots {
+		if root == "" {
+			continue
+		}
+		st, err := os.Lstat(root)
+		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		var dirs []string
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || !d.IsDir() {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return filepath.SkipDir
+			}
+			if p == root {
+				return nil
+			}
+			if s.isPathUnderActiveTaskRoot(p, activeTaskIDs) {
+				return filepath.SkipDir
+			}
+			dirs = append(dirs, p)
+			return nil
+		})
+		// 由最深層往淺層刪除，非空目錄由 os.Remove 自然略過
+		for i := len(dirs) - 1; i >= 0; i-- {
+			_ = os.Remove(dirs[i])
+		}
+	}
 }
 
 // pruneEmptyParentDirs 由指定目錄起向上逐層移除空目錄，直到觸及受管根目錄前停止（絕不移除根目錄本身）。

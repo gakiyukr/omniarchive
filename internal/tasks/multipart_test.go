@@ -83,3 +83,25 @@ func TestRemoveArchiveAndSecondaryVolumesCleansSiblings(t *testing.T) {
 		t.Errorf("無關檔案 %s 不應被誤刪", other)
 	}
 }
+
+func TestWorkerPruneEmptyParentDirsRemovesEmptyAlbumButKeepsRoot(t *testing.T) {
+	filesRoot := filepath.Join(t.TempDir(), "files")
+	albumDir := filepath.Join(filesRoot, "AlbumDone", "nested")
+	if err := os.MkdirAll(albumDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(albumDir, "done.jpg")
+	if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &Worker{filesDir: filesRoot}
+	w.removeLocalIfUnshared(context.Background(), target)
+
+	if _, err := os.Stat(filepath.Join(filesRoot, "AlbumDone")); !os.IsNotExist(err) {
+		t.Errorf("刪除最後一個檔案後，空資料夾 AlbumDone 應已移除，stat err=%v", err)
+	}
+	if _, err := os.Stat(filesRoot); err != nil {
+		t.Errorf("files 根目錄不可被移除: %v", err)
+	}
+}

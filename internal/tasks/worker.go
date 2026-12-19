@@ -1264,6 +1264,7 @@ func (w *Worker) cleanupExpandedArchives(ctx context.Context, t *Task, adaptedCf
 				_, _ = w.svc.db.ExecContext(ctx,
 					"UPDATE task_items SET extracted_dir = '', updated_at = ? WHERE id = ?",
 					time.Now().UnixMilli(), parent.ID)
+				w.pruneEmptyParentDirs(filepath.Dir(parent.ExtractedDir))
 			}
 			if t.Config.DeleteArchiveAfterExtract && parent.LocalPath != "" {
 				w.removeArchiveAndSecondaryVolumes(ctx, t.ID, parent, items)
@@ -1541,6 +1542,7 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upl
 				_, _ = w.svc.db.ExecContext(ctx,
 					"UPDATE task_items SET extracted_dir = '', updated_at = ? WHERE id = ?",
 					time.Now().UnixMilli(), item.ID)
+				w.pruneEmptyParentDirs(filepath.Dir(item.ExtractedDir))
 			}
 			if t.Config.DeleteArchiveAfterExtract && item.LocalPath != "" {
 				w.removeArchiveAndSecondaryVolumes(ctx, t.ID, item, nil)
@@ -1551,6 +1553,8 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upl
 				// 解壓展開的單檔：上傳完且 keep_local=false 時刪除實體檔並同步清理 files 表紀錄，
 				// 不在「本地檔案」頁遺留不存在的幽靈紀錄；若 keep_local=true 則完整保留於 files 表。
 				_ = os.Remove(item.LocalPath)
+				_ = os.Remove(item.LocalPath + metadata.SidecarSuffix)
+				w.pruneEmptyParentDirs(filepath.Dir(item.LocalPath))
 				if item.MediaKey != "" {
 					_, _ = w.svc.db.ExecContext(ctx, "DELETE FROM files WHERE media_key = ?", item.MediaKey)
 				}
@@ -1641,6 +1645,11 @@ func (w *Worker) finalizeTask(ctx context.Context, taskID int64) error {
 	if failed > 0 {
 		return w.transitionTask(ctx, taskID, StatusFailed,
 			fmt.Sprintf("%d 個項目失敗（可 retry 僅重試失敗項）", failed))
+	}
+	// 任務完全結束時順手清理已變空的任務暫存／解壓子目錄（非空時 os.Remove 會安全略過）
+	w.pruneEmptyParentDirs(w.partDir(taskID))
+	if w.extractDir != "" {
+		w.pruneEmptyParentDirs(filepath.Join(w.extractDir, fmt.Sprintf("%d", taskID)))
 	}
 	return w.transitionTask(ctx, taskID, StatusCompleted, "")
 }
@@ -2285,6 +2294,7 @@ func (w *Worker) finalizeAndRenameWithPolicy(partPath string, taskID int64, dest
 	case "skip":
 		if _, err := os.Stat(candidate); err == nil {
 			_ = os.Remove(partPath)
+			w.pruneEmptyParentDirs(filepath.Dir(partPath))
 			return candidate, true, nil
 		}
 	case "overwrite":
@@ -2314,6 +2324,7 @@ func (w *Worker) finalizeAndRenameWithPolicy(partPath string, taskID int64, dest
 			return "", false, fmt.Errorf("發布檔案失敗: %w（跨裝置搬移回退亦失敗: %v）", err, merr)
 		}
 	}
+	w.pruneEmptyParentDirs(filepath.Dir(partPath))
 	return candidate, false, nil
 }
 
@@ -2491,6 +2502,7 @@ func (w *Worker) removeLocalIfUnshared(ctx context.Context, localPath string, me
 	if w.svc == nil || w.svc.db == nil {
 		_ = os.Remove(localPath)
 		_ = os.Remove(localPath + metadata.SidecarSuffix)
+		w.pruneEmptyParentDirs(filepath.Dir(localPath))
 		return
 	}
 	var preferredKey string
@@ -2519,6 +2531,7 @@ func (w *Worker) removeLocalIfUnshared(ctx context.Context, localPath string, me
 	if len(refs) == 0 {
 		_ = os.Remove(localPath)
 		_ = os.Remove(localPath + metadata.SidecarSuffix)
+		w.pruneEmptyParentDirs(filepath.Dir(localPath))
 		return
 	}
 	target := refs[0]
@@ -2548,6 +2561,60 @@ func (w *Worker) removeLocalIfUnshared(ctx context.Context, localPath string, me
 	if remaining == 0 {
 		_ = os.Remove(localPath)
 		_ = os.Remove(localPath + metadata.SidecarSuffix)
+		w.pruneEmptyParentDirs(filepath.Dir(localPath))
+	}
+}
+
+// pruneEmptyParentDirs 由指定目錄起向上逐層移除空子目錄，直到觸及受管根目錄前停止
+// （絕不刪除 filesDir / downloadsDir / extractDir / tempDir 根目錄本身，非空目錄安全保留）。
+func (w *Worker) pruneEmptyParentDirs(startDir string) {
+	if strings.TrimSpace(startDir) == "" {
+		return
+	}
+	roots := make([]string, 0, 4)
+	for _, r := range []string{w.filesDir, w.downloadsDir, w.extractDir, w.tempDir} {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(r); err == nil {
+			roots = append(roots, filepath.Clean(abs))
+		}
+	}
+	if len(roots) == 0 {
+		return
+	}
+	dir, err := filepath.Abs(startDir)
+	if err != nil {
+		return
+	}
+	dir = filepath.Clean(dir)
+	for {
+		if dir == "" || dir == "." || dir == string(os.PathSeparator) {
+			return
+		}
+		insideRoot := false
+		for _, root := range roots {
+			if dir == root {
+				return
+			}
+			rel, rerr := filepath.Rel(root, dir)
+			if rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				insideRoot = true
+				break
+			}
+		}
+		if !insideRoot {
+			return
+		}
+		if err := os.Remove(dir); err != nil {
+			// 目錄非空或權限限制即停止向上移除
+			return
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return
+		}
+		dir = parent
 	}
 }
 
