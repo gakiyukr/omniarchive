@@ -336,6 +336,48 @@ func (c *Client) TestRemote(ctx context.Context, remoteName string) (*RemoteTest
 	}, nil
 }
 
+// Mkdir 以單一 rclone 進程預先建立遠端目標目錄（冪等；已存在則無動作）。
+// 對 PikPak / Google Drive 等允許同層同名資料夾的 ID 型網盤，必須在併發啟動多個
+// `rclone copyto` 子進程前先串行建好目標目錄，避免多個進程同時 mkdir 建出重複同名資料夾。
+func (c *Client) Mkdir(ctx context.Context, remoteDir string) error {
+	target := strings.TrimSpace(remoteDir)
+	if target == "" {
+		return nil
+	}
+	remote, relPath, err := SplitRemotePath(target)
+	if err != nil {
+		return err
+	}
+	cleanPath := strings.Trim(relPath, "/")
+	if cleanPath == "" {
+		return nil // 根目錄無需建立
+	}
+	args := append([]string{}, c.baseArgs()...)
+	args = append(args,
+		"mkdir",
+		"--contimeout", "15s",
+		"--timeout", "30s",
+		"--retries", "2",
+		"--",
+		remote+":"+cleanPath,
+	)
+	cmd := exec.CommandContext(ctx, c.cfg.Path, args...)
+	cmd.Env = c.env()
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return fmt.Errorf("upload: rclone mkdir %s 失敗: %s", remote+":"+cleanPath, detail)
+		}
+		return fmt.Errorf("upload: rclone mkdir %s 失敗: %w", remote+":"+cleanPath, err)
+	}
+	return nil
+}
+
 // RemoteEntry 為遠端目錄瀏覽器（`rclone lsjson`）的單一條目。
 type RemoteEntry struct {
 	Path     string `json:"path"`

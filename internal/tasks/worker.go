@@ -1029,13 +1029,17 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 		}
 	}
 	if hasValidFolder {
-		remote, _, splitErr := upload.SplitRemotePath(t.Config.TargetRemote)
-		var precheckErr error
+		remote, remotePath, splitErr := upload.SplitRemotePath(t.Config.TargetRemote)
+		var (
+			precheckErr error
+			preClient   *upload.Client
+		)
 		if splitErr != nil {
 			precheckErr = splitErr
-		} else if preClient, cerr := upload.NewClient(adaptedCfg); cerr != nil {
+		} else if c, cerr := upload.NewClient(adaptedCfg); cerr != nil {
 			precheckErr = cerr
 		} else {
+			preClient = c
 			ok, herr := preClient.HasRemote(ctx, remote)
 			if herr != nil {
 				precheckErr = fmt.Errorf("查詢 rclone remote 失敗: %w", herr)
@@ -1052,6 +1056,12 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 			}
 			_ = w.svc.RefreshCounters(ctx, t.ID)
 			return w.finalizeTask(ctx, t.ID)
+		}
+		// 併發上傳前先以單進程串行預建所有遠端目標目錄：
+		// PikPak / Google Drive 等 ID 型網盤允許同層存在同名資料夾，若直接同時啟動多個
+		// rclone copyto 子進程往尚未存在的目錄寫入，會因競態建出兩個同名資料夾導致檔案分散。
+		if preClient != nil {
+			w.ensureRemoteDirs(ctx, t, preClient, remote, remotePath, pending)
 		}
 	}
 
@@ -1192,6 +1202,57 @@ func (w *Worker) resolveUploadFolder(ctx context.Context, cfg Config, item Item)
 		}
 	}
 	return ""
+}
+
+// remoteMkdirMu 串行化跨任務與單任務的遠端目標目錄預建，
+// 防止多任務同時建立相同上級目錄（如 pikpak-new:gakiyukr/NSFW/Z-Zzyuri）觸發同層同名資料夾競態。
+var remoteMkdirMu sync.Mutex
+
+// ensureRemoteDirs 收集本次批次待上傳項目的所有不重複遠端目標目錄，以單進程串行執行 rclone mkdir。
+// 若遇不支援或禁止 mkdir 的後端僅記錄警告並交由後續 copyto 自行處理，不阻斷任務。
+func (w *Worker) ensureRemoteDirs(ctx context.Context, t *Task, client *upload.Client, remote, remotePath string, items []Item) {
+	seen := make(map[string]bool)
+	dirs := make([]string, 0, 2)
+	addDir := func(d string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(d), "/")
+		if trimmed == "" || strings.HasSuffix(trimmed, ":") || seen[trimmed] {
+			return
+		}
+		seen[trimmed] = true
+		dirs = append(dirs, trimmed)
+	}
+	for _, item := range items {
+		folder := w.resolveUploadFolder(ctx, t.Config, item)
+		if folder == "" {
+			continue
+		}
+		dirDst := remoteDestination(remote, remotePath, folder, "", true)
+		// 若為未扁平化的相對子路徑（如 sub/001.jpg），連同子目錄一併預建
+		if item.PeerType == PeerTypeExtracted {
+			if rel := cleanExtractedRelPath(item.FileName); rel != "" && strings.Contains(rel, "/") {
+				subDir := path.Dir(rel)
+				if subDir != "" && subDir != "." {
+					addDir(strings.TrimRight(dirDst, "/") + "/" + subDir)
+					continue
+				}
+			}
+		}
+		addDir(dirDst)
+	}
+	if len(dirs) == 0 {
+		return
+	}
+	remoteMkdirMu.Lock()
+	defer remoteMkdirMu.Unlock()
+	for _, d := range dirs {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := client.Mkdir(ctx, d); err != nil {
+			w.log.Warn("預先建立遠端目標目錄失敗（將由上傳階段繼續嘗試）",
+				"task_id", t.ID, "remote_dir", d, "error", err)
+		}
+	}
 }
 
 // uploadConcurrency 決定同時進行的上傳數：沿用 rclone transfers 設定
