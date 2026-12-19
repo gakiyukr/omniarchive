@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"iter"
 	"net/url"
 	"os"
 	"os/exec"
@@ -489,18 +488,53 @@ func (s *chromeSession) Version() string {
 func (s *chromeSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		// 先請瀏覽器自行退出，逾時或失敗再由取消 context 強制終止程序
-		cctx, cancel := context.WithTimeout(context.Background(), chromeCloseGrace)
+		// 先請瀏覽器優雅退出；若超過寬限時間仍未結束，由 AfterFunc 取消 allocator 強制終止程序，
+		// 確保 chromedp.Cancel 與 s.cancel 絕不會永久阻塞在等待程序退出。
+		cctx, cancel := context.WithTimeout(s.rootCtx, chromeCloseGrace)
+		stopKill := context.AfterFunc(cctx, s.allocCancel)
 		_ = chromedp.Cancel(cctx)
+		stopKill()
 		cancel()
-		s.cancel()
 		s.allocCancel()
+		s.cancel()
 		removeAllRetry(s.dataDir)
 		if s.release != nil {
 			s.release()
 		}
 	})
 	return nil
+}
+
+// bindTabContext 從 tabCtx 衍生子 context 讓 chromedp 能定位目標分頁，
+// 同時連動 callerCtx 的取消與截止時間，避免把單次逾時綁回瀏覽器根壽命。
+func bindTabContext(callerCtx, tabCtx context.Context) (context.Context, context.CancelFunc) {
+	var (
+		out    context.Context
+		cancel context.CancelFunc
+	)
+	if dl, ok := callerCtx.Deadline(); ok {
+		out, cancel = context.WithDeadline(tabCtx, dl)
+	} else {
+		out, cancel = context.WithCancel(tabCtx)
+	}
+	stop := context.AfterFunc(callerCtx, cancel)
+	return out, func() {
+		stop()
+		cancel()
+	}
+}
+
+// bindTabContextWithDeadline 在 bindTabContext 基礎上再套用額外截止時間（取較早者）。
+func bindTabContextWithDeadline(callerCtx, tabCtx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if dl, ok := callerCtx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	out, cancel := context.WithDeadline(tabCtx, deadline)
+	stop := context.AfterFunc(callerCtx, cancel)
+	return out, func() {
+		stop()
+		cancel()
+	}
 }
 
 // WithPage 實作 BrowserSession。
@@ -511,17 +545,20 @@ func (s *chromeSession) WithPage(ctx context.Context, pageURL string, readySelec
 	tabCtx, closeTab := chromedp.NewContext(s.rootCtx)
 	defer closeTab()
 
-	// 分頁的首次 Run 只建立分頁，不綁定瀏覽器壽命，因此可以套用逾時；
+	// 分頁的首次 Do 只建立分頁，不綁定瀏覽器壽命，因此可以套用逾時；
 	// 逾時必須從分頁 context 衍生，chromedp 靠 context 值找到目標分頁
-	openCtx, cancelOpen := context.WithTimeout(tabCtx, chromeTabOpenTimeout)
+	openCtx, cancelOpen := bindTabContextWithDeadline(ctx, tabCtx, time.Now().Add(chromeTabOpenTimeout))
 	err := chromedp.Do(openCtx)
 	cancelOpen()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("external: 瀏覽器無法開啟分頁: %w", err)
 	}
 	p := s.newPage(tabCtx)
 	if s.proxy.needsAuth() {
-		if err := s.answerProxyAuth(tabCtx); err != nil {
+		if err := s.answerProxyAuth(ctx, tabCtx); err != nil {
 			return err
 		}
 	}
@@ -529,7 +566,7 @@ func (s *chromeSession) WithPage(ctx context.Context, pageURL string, readySelec
 	deadline := time.Now().Add(s.opts.readyTimeout())
 	var navErr error
 	if pageURL != "" {
-		navCtx, cancelNav := context.WithDeadline(ctx, deadline)
+		navCtx, cancelNav := bindTabContextWithDeadline(ctx, tabCtx, deadline)
 		navErr = chromedp.Do(navCtx, chromedp.Navigate(pageURL))
 		cancelNav()
 		if navErr != nil && ctx.Err() != nil {
@@ -545,8 +582,11 @@ func (s *chromeSession) WithPage(ctx context.Context, pageURL string, readySelec
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			descCtx, cancelDesc := context.WithTimeout(tabCtx, 5*time.Second)
+			desc := describePage(descCtx, p)
+			cancelDesc()
 			return fmt.Errorf("%w：等待 %s 出現超過 %s（%s）%s", ErrBrowserPageNotReady, readySelector,
-				s.opts.readyTimeout(), describePage(tabCtx, p), navNote(navErr))
+				s.opts.readyTimeout(), desc, navNote(navErr))
 		}
 	}
 	return fn(p)
@@ -558,63 +598,74 @@ func (s *chromeSession) newPage(tabCtx context.Context) *BrowserPage {
 	var p *BrowserPage
 	p = &BrowserPage{
 		eval: func(ctx context.Context, expression string) ([]byte, error) {
-			return chromedp.Run(ctx, chromedp.Evaluate[[]byte](expression))
+			callCtx, cancel := bindTabContext(ctx, tabCtx)
+			defer cancel()
+			return chromedp.Run(callCtx, chromedp.Evaluate[[]byte](expression))
 		},
 		cookies: func(ctx context.Context, urls []string) ([]*network.Cookie, error) {
-			res, err := cdp.Call(ctx, tgt, network.GetCookies, network.GetCookiesParams{URLs: urls})
+			callCtx, cancel := bindTabContext(ctx, tabCtx)
+			defer cancel()
+			res, err := cdp.Call(callCtx, tgt, network.GetCookies, network.GetCookiesParams{URLs: urls})
 			return res.Cookies, err
 		},
 		click: func(ctx context.Context, selector string) error {
-			return chromedp.Do(ctx, chromedp.Click(chromedp.CSS(selector)))
+			callCtx, cancel := bindTabContext(ctx, tabCtx)
+			defer cancel()
+			return chromedp.Do(callCtx, chromedp.Click(chromedp.CSS(selector)))
 		},
 		download: func(ctx context.Context, req BrowserDownload) (BrowserDownloadResult, error) {
 			return s.download(ctx, tabCtx, p, req)
 		},
 	}
-	if ua, err := chromedp.Run(tabCtx, chromedp.Evaluate[string]("navigator.userAgent")); err == nil {
+	uaCtx, cancelUA := context.WithTimeout(tabCtx, 5*time.Second)
+	if ua, err := chromedp.Run(uaCtx, chromedp.Evaluate[string]("navigator.userAgent")); err == nil {
 		p.userAgent = ua
 	}
+	cancelUA()
 	return p
 }
 
 // answerProxyAuth 讓分頁對代理的認證挑戰自動回覆帳密。Chrome 的命令列不接受代理帳密，
 // 因此只以 --proxy-server 傳位址，認證改由 Fetch.authRequired 事件回覆。
-// 事件處理必須在獨立的 goroutine 進行：chromedp 的事件回呼內不可執行命令。
-func (s *chromeSession) answerProxyAuth(tabCtx context.Context) error {
-	if _, err := chromedp.Call(tabCtx, fetch.Enable, fetch.EnableParams{HandleAuthRequests: boolPtr(true)}); err != nil {
-		return fmt.Errorf("external: 瀏覽器無法啟用代理認證: %w", err)
-	}
+// 必須先以 Listen 同步註冊監聽再呼叫 Fetch.enable，避免首個 RequestPaused 遺失導致頁面掛起；
+// 事件回呼在讀取協程上執行，故 CDP 回覆以獨立 goroutine 發出。
+func (s *chromeSession) answerProxyAuth(ctx, tabCtx context.Context) error {
 	tgt := chromedp.FromContext(tabCtx).Target
 	user, pass := s.proxy.username, s.proxy.password
-	// 啟用後每個請求都會被暫停，必須逐一放行
-	go func() {
-		for ev, err := range chromedp.Events(tabCtx, fetch.RequestPaused) {
-			if err != nil {
-				return
-			}
-			_, _ = cdp.Call(tabCtx, tgt, fetch.ContinueRequest, fetch.ContinueRequestParams{RequestID: ev.RequestID})
-		}
-	}()
-	go func() {
-		for ev, err := range chromedp.Events(tabCtx, fetch.AuthRequired) {
-			if err != nil {
-				return
-			}
-			resp := &fetch.AuthChallengeResponse{Response: fetch.AuthChallengeResponseResponseDefault}
-			// 只代答代理的挑戰；網站本身的 HTTP 認證維持瀏覽器預設行為
-			if ev.AuthChallenge != nil && ev.AuthChallenge.Source == fetch.AuthChallengeSourceProxy {
-				resp = &fetch.AuthChallengeResponse{
-					Response: fetch.AuthChallengeResponseResponseProvideCredentials,
-					Username: user,
-					Password: pass,
+	if err := chromedp.Listen(tabCtx, func(ev any) {
+		switch e := ev.(type) {
+		case *fetch.EventRequestPaused:
+			reqID := e.RequestID
+			go func() {
+				_, _ = cdp.Call(tabCtx, tgt, fetch.ContinueRequest, fetch.ContinueRequestParams{RequestID: reqID})
+			}()
+		case *fetch.EventAuthRequired:
+			reqID := e.RequestID
+			isProxy := e.AuthChallenge != nil && e.AuthChallenge.Source == fetch.AuthChallengeSourceProxy
+			go func() {
+				resp := &fetch.AuthChallengeResponse{Response: fetch.AuthChallengeResponseResponseDefault}
+				// 只代答代理的挑戰；網站本身的 HTTP 認證維持瀏覽器預設行為
+				if isProxy {
+					resp = &fetch.AuthChallengeResponse{
+						Response: fetch.AuthChallengeResponseResponseProvideCredentials,
+						Username: user,
+						Password: pass,
+					}
 				}
-			}
-			_, _ = cdp.Call(tabCtx, tgt, fetch.ContinueWithAuth, fetch.ContinueWithAuthParams{
-				RequestID:             ev.RequestID,
-				AuthChallengeResponse: resp,
-			})
+				_, _ = cdp.Call(tabCtx, tgt, fetch.ContinueWithAuth, fetch.ContinueWithAuthParams{
+					RequestID:             reqID,
+					AuthChallengeResponse: resp,
+				})
+			}()
 		}
-	}()
+	}); err != nil {
+		return fmt.Errorf("external: 瀏覽器無法註冊代理認證監聽: %w", err)
+	}
+	enableCtx, cancelEnable := bindTabContextWithDeadline(ctx, tabCtx, time.Now().Add(chromeTabOpenTimeout))
+	defer cancelEnable()
+	if _, err := chromedp.Call(enableCtx, fetch.Enable, fetch.EnableParams{HandleAuthRequests: boolPtr(true)}); err != nil {
+		return fmt.Errorf("external: 瀏覽器無法啟用代理認證: %w", err)
+	}
 	return nil
 }
 
@@ -639,32 +690,72 @@ func (s *chromeSession) download(ctx, tabCtx context.Context, p *BrowserPage, re
 	if req.URL == "" && req.ClickSelector == "" {
 		return BrowserDownloadResult{}, errors.New("external: 瀏覽器下載缺少觸發方式")
 	}
-	_, err := chromedp.Call(ctx, browser.SetDownloadBehavior, browser.SetDownloadBehaviorParams{
+
+	// 訂閱必須同步註冊且早於觸發，事件才不會遺失
+	events := make(chan downloadEvent, 256)
+	listenCtx, stopListen := context.WithCancel(tabCtx)
+	defer stopListen()
+	pushEvent := func(ev any) {
+		var de downloadEvent
+		switch e := ev.(type) {
+		case *browser.EventDownloadWillBegin:
+			de = downloadEvent{guid: e.GUID, name: e.SuggestedFilename, begun: true}
+		case *browser.EventDownloadProgress:
+			de = downloadEvent{
+				guid:     e.GUID,
+				filePath: e.FilePath,
+				received: int64(e.ReceivedBytes),
+				total:    int64(e.TotalBytes),
+				state:    e.State,
+			}
+		default:
+			return
+		}
+		select {
+		case events <- de:
+		case <-listenCtx.Done():
+		default:
+			// 下載進度事件極密集時若通道暫滿，僅捨棄中間進度，絕不阻塞 CDP 讀取協程
+			if de.begun || de.state == browser.DownloadProgressStateCompleted || de.state == browser.DownloadProgressStateCanceled {
+				go func() {
+					select {
+					case events <- de:
+					case <-listenCtx.Done():
+					}
+				}()
+			}
+		}
+	}
+	if err := chromedp.ListenBrowser(listenCtx, pushEvent); err != nil {
+		return BrowserDownloadResult{}, fmt.Errorf("external: 無法監聽瀏覽器下載事件: %w", err)
+	}
+	if err := chromedp.Listen(listenCtx, pushEvent); err != nil {
+		return BrowserDownloadResult{}, fmt.Errorf("external: 無法監聽分頁下載事件: %w", err)
+	}
+
+	behaviorCtx, cancelBehavior := bindTabContextWithDeadline(ctx, tabCtx, time.Now().Add(chromeTabOpenTimeout))
+	_, err := chromedp.CallBrowser(behaviorCtx, browser.SetDownloadBehavior, browser.SetDownloadBehaviorParams{
 		Behavior:      browser.SetDownloadBehaviorBehaviorAllow,
 		DownloadPath:  req.DestDir,
 		EventsEnabled: boolPtr(true),
 	})
+	cancelBehavior()
 	if err != nil {
 		return BrowserDownloadResult{}, fmt.Errorf("external: 瀏覽器無法設定下載行為: %w", err)
 	}
 
-	// 訂閱必須早於觸發，事件才不會遺失
-	events := make(chan downloadEvent, 64)
-	listenCtx, stopListen := context.WithCancel(tabCtx)
-	defer stopListen()
-	go pumpDownloadEvents(listenCtx, events, chromedp.BrowserEvents(listenCtx, browser.DownloadProgress))
-	go pumpDownloadEvents(listenCtx, events, chromedp.BrowserEvents(listenCtx, browser.DownloadWillBegin))
-	go pumpDownloadEvents(listenCtx, events, chromedp.Events(listenCtx, browser.DownloadProgress))
-	go pumpDownloadEvents(listenCtx, events, chromedp.Events(listenCtx, browser.DownloadWillBegin))
-
 	// 導航到附檔回應會建立下載而不離開頁面；頁面若隨之導航，求值可能因執行環境銷毀而回錯，
 	// 屆時仍以是否出現下載事件判定成敗
 	triggerByURL := func() error {
-		_, err := chromedp.Run(ctx, chromedp.Evaluate[chromedp.Void]("location.assign("+jsString(req.URL)+")"))
+		tctx, tcancel := bindTabContextWithDeadline(ctx, tabCtx, time.Now().Add(chromeTabOpenTimeout))
+		defer tcancel()
+		_, err := chromedp.Run(tctx, chromedp.Evaluate[chromedp.Void]("location.assign("+jsString(req.URL)+")"))
 		return err
 	}
 	triggerByClick := func() error {
-		return p.click(ctx, req.ClickSelector)
+		tctx, tcancel := context.WithTimeout(ctx, chromeTabOpenTimeout)
+		defer tcancel()
+		return p.click(tctx, req.ClickSelector)
 	}
 	trigger := triggerByURL
 	if req.URL == "" {
@@ -727,8 +818,11 @@ func (s *chromeSession) download(ctx, tabCtx context.Context, p *BrowserPage, re
 					triggerErr = err
 				}
 			}
+			descCtx, cancelDesc := context.WithTimeout(tabCtx, 5*time.Second)
+			desc := describePage(descCtx, p)
+			cancelDesc()
 			return BrowserDownloadResult{}, fmt.Errorf("%w（%s）%s", ErrBrowserDownloadNotStarted,
-				describePage(ctx, p), causeNote(triggerErr))
+				desc, causeNote(triggerErr))
 
 		case <-ticker.C:
 			if started && time.Since(last) > chromeDownloadStallLimit {
@@ -736,35 +830,6 @@ func (s *chromeSession) download(ctx, tabCtx context.Context, p *BrowserPage, re
 				return BrowserDownloadResult{}, fmt.Errorf("%w：%d 秒沒有進度", ErrBrowserDownloadStalled,
 					int(chromeDownloadStallLimit/time.Second))
 			}
-		}
-	}
-}
-
-// pumpDownloadEvents 把一個事件迭代器轉入共用通道；ctx 結束時一併結束訂閱。
-func pumpDownloadEvents[E any](ctx context.Context, out chan<- downloadEvent, seq iter.Seq2[E, error]) {
-	for ev, err := range seq {
-		if err != nil {
-			return
-		}
-		var de downloadEvent
-		switch e := any(ev).(type) {
-		case *browser.EventDownloadWillBegin:
-			de = downloadEvent{guid: e.GUID, name: e.SuggestedFilename, begun: true}
-		case *browser.EventDownloadProgress:
-			de = downloadEvent{
-				guid:     e.GUID,
-				filePath: e.FilePath,
-				received: int64(e.ReceivedBytes),
-				total:    int64(e.TotalBytes),
-				state:    e.State,
-			}
-		default:
-			continue
-		}
-		select {
-		case out <- de:
-		case <-ctx.Done():
-			return
 		}
 	}
 }
@@ -888,8 +953,16 @@ func (p *BrowserPage) Download(ctx context.Context, req BrowserDownload) (Browse
 func waitPageReady(ctx context.Context, tabCtx context.Context, p *BrowserPage, selector string, deadline time.Time) error {
 	expr := "!!document.querySelector(" + jsString(selector) + ")"
 	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return ErrBrowserPageNotReady
+		}
+		evalTimeout := min(rem, 5*time.Second)
+		evalCtx, cancelEval := context.WithTimeout(ctx, evalTimeout)
 		var ok bool
-		if err := p.EvalJSON(ctx, expr, &ok); err == nil && ok {
+		err := p.EvalJSON(evalCtx, expr, &ok)
+		cancelEval()
+		if err == nil && ok {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
