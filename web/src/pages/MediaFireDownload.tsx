@@ -422,11 +422,18 @@ export default function MediaFireDownload({
       </div>
 
       {uploadChoice !== "none" && uploadChoice !== "default" && (
-        <Field label="遠端目標路徑（選填）">
+        <Field
+          label="遠端上級路徑（選填，保存資料夾將建在此路徑下）"
+          hint={
+            destName.trim()
+              ? `最終上傳目錄：${uploadChoice}:${[remotePath.replace(/^\/+|\/+$/g, ""), destName.trim()].filter(Boolean).join("/")}/（解壓檔案將直接平鋪至此資料夾，不保留壓縮包嵌套子資料夾）`
+              : "若留空則直接建在該 Remote 根目錄下；解壓出的檔案會直接平鋪至保存資料夾內"
+          }
+        >
           <Input
             value={remotePath}
             onChange={(e) => setRemotePath(e.target.value)}
-            placeholder="例如：archive/mediafire"
+            placeholder="例如：gakiyukr/NSFW/L-Linda"
           />
         </Field>
       )}

@@ -1597,8 +1597,16 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		w.recordExtraction(ctx, t.ID, item.ID, format.String(), result, err, a.id)
 		if err == nil {
+			// 解壓後立即扁平化目錄結構：將壓縮包內任意層級的子資料夾檔案拉平至根目錄並清掉空資料夾與系統垃圾檔，
+			// 讓圖片／影片直接上傳到使用者指定的「保存資料夾」，不再出現壓縮包嵌套子資料夾。
+			if flatCount, ferr := archive.FlattenDir(extractDir); ferr != nil {
+				w.log.Warn("扁平化解壓目錄失敗，沿用原始解壓結構",
+					"task_id", t.ID, "item_id", item.ID, "error", ferr)
+			} else if result != nil {
+				result.FileCount = flatCount
+			}
+			w.recordExtraction(ctx, t.ID, item.ID, format.String(), result, nil, a.id)
 			// 成功：密碼使用統計 + 項目結算
 			if a.id > 0 && w.pw != nil {
 				w.pw.MarkPasswordSuccess(ctx, a.id)
@@ -1626,6 +1634,7 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 				ExtractedDir: extractDir,
 			})
 		}
+		w.recordExtraction(ctx, t.ID, item.ID, format.String(), result, err, a.id)
 		var ee *archive.ExtractError
 		if !errors.As(err, &ee) {
 			return fmt.Errorf("解壓異常: %w", err)
