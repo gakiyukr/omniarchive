@@ -51,6 +51,12 @@ function formatEventPayload(type: string, payload: unknown): string {
     }
     if (parts.length > 0) return parts.join(" · ");
   }
+  if (type === "mediafire_stage") {
+    const parts: string[] = [];
+    if (typeof obj.file === "string" && obj.file) parts.push(`檔案：${obj.file}`);
+    if (typeof obj.stage === "string" && obj.stage) parts.push(obj.stage);
+    if (parts.length > 0) return parts.join(" · ");
+  }
   return JSON.stringify(payload);
 }
 

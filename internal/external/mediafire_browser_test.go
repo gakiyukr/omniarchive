@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/chromedp/cdproto/network"
 )
@@ -685,7 +686,7 @@ func TestProbeChromeFailureIsActionableAndRedacted(t *testing.T) {
 		ExecPath: filepath.Join(t.TempDir(), "no-such-chrome"),
 		ProxyURL: "http://proxy-user:proxy-secret@127.0.0.1:1",
 		DataDir:  t.TempDir(),
-	})
+	}, ChromeExitProbeURL)
 	if res.OK {
 		t.Fatal("不存在的執行檔不應探測成功")
 	}
@@ -711,5 +712,72 @@ func TestLazyBrowserSessionLifecycle(t *testing.T) {
 	}
 	if err := l.WithPage(context.Background(), "", "", func(*BrowserPage) error { return nil }); !errors.Is(err, ErrBrowserClosed) {
 		t.Fatalf("關閉後應拒絕開啟分頁，得: %v", err)
+	}
+}
+
+// 回歸：呼叫端常把「引擎啟用時才建立」的工作階段交給接收介面的參數，
+// nil 指標轉成介面後不再是 nil；方法必須容忍 nil 接收者而不是 panic。
+func TestLazyBrowserSessionTypedNilIsSafe(t *testing.T) {
+	var typedNil *LazyBrowserSession
+	var sess BrowserSession = typedNil
+	if sess == nil {
+		t.Skip("此 Go 版本對 nil 具體型別的介面判斷為 nil")
+	}
+	if err := sess.WithPage(context.Background(), "", "", func(*BrowserPage) error { return nil }); err == nil {
+		t.Fatal("未建立的工作階段應回報錯誤")
+	}
+	if v := sess.Version(); v != "" {
+		t.Fatalf("未建立的工作階段版本應為空，得 %q", v)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("關閉未建立的工作階段應成功，得: %v", err)
+	}
+}
+
+// 設定型別是 Worker、設定頁、解析入口與 Bot 共用的唯一來源：預設值與範圍夾取只能在此定義。
+func TestParseMediaFireBrowserSettings(t *testing.T) {
+	def := ParseMediaFireBrowserSettings("", "", "", 0)
+	if def.Engine != MediaFireEngineChrome || def.ChromeMode != MediaFireChromeModeBrowser ||
+		def.ExecPath != "" || def.ReadyTimeout != 90*time.Second || !def.UsesBrowser() {
+		t.Fatalf("預設設定不符: %+v", def)
+	}
+
+	got := ParseMediaFireBrowserSettings(" AUTO ", " Hybrid ", "  /usr/bin/chromium  ", 120)
+	if got.Engine != MediaFireEngineAuto || got.ChromeMode != MediaFireChromeModeHybrid ||
+		got.ExecPath != "/usr/bin/chromium" || got.ReadyTimeout != 120*time.Second {
+		t.Fatalf("設定應正規化: %+v", got)
+	}
+
+	for _, c := range []struct {
+		timeoutSec int
+		want       time.Duration
+	}{{5, 10 * time.Second}, {99999, 600 * time.Second}, {-1, 90 * time.Second}, {0, 90 * time.Second}} {
+		if got := ParseMediaFireBrowserSettings("", "", "", c.timeoutSec).ReadyTimeout; got != c.want {
+			t.Errorf("逾時設定 %d 應得 %v，得 %v", c.timeoutSec, c.want, got)
+		}
+	}
+
+	// 無法辨識的值視為預設，http 引擎不使用瀏覽器
+	if bad := ParseMediaFireBrowserSettings("bogus", "nope", "", 0); bad.Engine != MediaFireEngineChrome || bad.ChromeMode != MediaFireChromeModeBrowser {
+		t.Fatalf("無法辨識的值應採用預設: %+v", bad)
+	}
+	httpOnly := ParseMediaFireBrowserSettings("HTTP", "", "", 0)
+	if httpOnly.UsesBrowser() || httpOnly.NewBrowser("", t.TempDir()) != nil {
+		t.Fatalf("http 引擎不應建立瀏覽器: %+v", httpOnly)
+	}
+	if got := httpOnly.ResolveTimeout(30 * time.Second); got != 30*time.Second {
+		t.Fatalf("http 引擎不應延長逾時，得 %v", got)
+	}
+	if got := def.ResolveTimeout(30 * time.Second); got != 30*time.Second+MediaFireBrowserStartupGrace {
+		t.Fatalf("使用瀏覽器的引擎應為啟動保留時間，得 %v", got)
+	}
+
+	// chrome 引擎建立的工作階段維持未啟動
+	sess := def.NewBrowser("", t.TempDir())
+	if sess == nil || sess.Version() != "" {
+		t.Fatalf("chrome 引擎應建立尚未啟動的工作階段，得 %+v", sess)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("關閉未啟動的工作階段應成功，得: %v", err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -194,11 +195,17 @@ func (w *Worker) runTransferPhase(ctx context.Context, t *Task) error {
 	return w.finalizeTask(ctx, t.ID)
 }
 
-// runExternalDownloadPhase 處理 yt-dlp / HTTP 直鏈 / Aria2 下載任務。
+// runExternalDownloadPhase 處理 yt-dlp / HTTP 直鏈 / Aria2 / MediaFire 下載任務。
 func (w *Worker) runExternalDownloadPhase(ctx context.Context, t *Task) error {
 	items, err := w.svc.Items(ctx, t.ID, "")
 	if err != nil {
 		return err
+	}
+	// MediaFire 以瀏覽器下載時，整個任務共用一個工作階段：首次需要時才啟動 Chrome，
+	// 多檔任務不必逐檔重開
+	browser := w.mediaFireBrowser(ctx, t)
+	if browser != nil {
+		defer browser.Close()
 	}
 	for _, item := range items {
 		if ctx.Err() != nil || w.taskStopped(ctx, t.ID) {
@@ -207,7 +214,7 @@ func (w *Worker) runExternalDownloadPhase(ctx context.Context, t *Task) error {
 		if item.Status != ItemPending && item.Status != ItemFailedDL && item.Status != ItemDownloading {
 			continue
 		}
-		if err := w.downloadExternalItem(ctx, t, item); err != nil {
+		if err := w.downloadExternalItem(ctx, t, item, browser); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -221,7 +228,9 @@ func (w *Worker) runExternalDownloadPhase(ctx context.Context, t *Task) error {
 	return nil
 }
 
-func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) error {
+// downloadExternalItem 下載單一外部項目；browser 為 MediaFire 用的瀏覽器工作階段，
+// 僅在該任務的引擎不是 http 時提供。
+func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item, browser *external.LazyBrowserSession) error {
 	if w.minFreeSpace > 0 {
 		for _, dir := range w.spaceCheckDirs(t.Config.DestName) {
 			if free, err := FreeSpace(dir); err == nil && free < w.minFreeSpace {
@@ -327,7 +336,8 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 			}
 		}
 		partPath := filepath.Join(w.partDir(t.ID), fmt.Sprintf("mf-%d.part", item.ID))
-		res, err := external.DownloadMediaFire(ctx, external.MediaFireDownloadRequest{
+		mfSettings := w.mediaFireSettings(ctx)
+		req := external.MediaFireDownloadRequest{
 			PageURL:       item.SourceURL,
 			PartPath:      partPath,
 			ProxyURL:      resolveProxy,
@@ -335,7 +345,16 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item) e
 			OnProgress: func(done, total int64) {
 				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
 			},
-		})
+			Engine:     mfSettings.Engine,
+			ChromeMode: mfSettings.ChromeMode,
+			OnStage:    func(stage string) { w.recordMediaFireStageEvent(ctx, t.ID, item, stage) },
+		}
+		// 工作階段在任務開始時建立；執行中才把引擎改成 chrome 時沒有可用的工作階段，退回 HTTP。
+		// 只在非 nil 時指定，避免把 nil 指標包成「非 nil 的介面」。
+		if browser != nil {
+			req.Browser = browser
+		}
+		res, err := external.DownloadMediaFire(ctx, req)
 		if err != nil {
 			return err
 		}
@@ -639,6 +658,61 @@ func (w *Worker) resolveTaskProxy(ctx context.Context, cfg Config) (resolveProxy
 		return entry.URL, entry.URL
 	}
 	return entry.URL, ""
+}
+
+// MediaFire 瀏覽器下載的設定鍵（由設定頁的 MediaFire 分區寫入）。
+const (
+	settingMediaFireEngine       = "mediafire.engine"
+	settingMediaFireChromeMode   = "mediafire.chrome_mode"
+	settingMediaFireChromePath   = "mediafire.chrome_path"
+	settingMediaFireReadyTimeout = "mediafire.browser_timeout_sec"
+)
+
+// mediaFireSettings 讀取 MediaFire 以下載引擎為主的執行期設定；每個項目重新讀取，設定變更即時生效。
+func (w *Worker) mediaFireSettings(ctx context.Context) external.MediaFireBrowserSettings {
+	return external.ParseMediaFireBrowserSettings(
+		w.readSettingString(ctx, settingMediaFireEngine),
+		w.readSettingString(ctx, settingMediaFireChromeMode),
+		w.readSettingString(ctx, settingMediaFireChromePath),
+		w.readSettingInt(ctx, settingMediaFireReadyTimeout),
+	)
+}
+
+// mediaFireBrowser 依全域設定與任務的解析代理建立 MediaFire 用的瀏覽器工作階段；
+// 引擎為 http 或任務不是 MediaFire 時回傳 nil。
+// 瀏覽器的代理在啟動後無法變更，因此以任務開始時的解析代理為準：
+// 「僅解析走代理」在瀏覽器直接下載時等同全程走代理。
+func (w *Worker) mediaFireBrowser(ctx context.Context, t *Task) *external.LazyBrowserSession {
+	if t.Type != TypeMediaFire {
+		return nil
+	}
+	resolveProxy, _ := w.resolveTaskProxy(ctx, t.Config)
+	return w.mediaFireSettings(ctx).NewBrowser(resolveProxy, w.tempDir)
+}
+
+// recordMediaFireStageEvent 將 MediaFire 下載引擎的階段切換寫入 events 表，
+// 讓日誌看得出何時改用瀏覽器、以及回退的原因。
+func (w *Worker) recordMediaFireStageEvent(ctx context.Context, taskID int64, item Item, stage string) {
+	if w.svc == nil || w.svc.db == nil {
+		return
+	}
+	file := item.FileName
+	if strings.HasPrefix(file, "item_") {
+		file = ""
+	}
+	payload, _ := json.Marshal(map[string]string{"file": file, "stage": stage})
+	_, _ = w.svc.db.ExecContext(ctx,
+		`INSERT INTO events (ts, level, task_id, type, payload) VALUES (?, 'info', ?, 'mediafire_stage', ?)`,
+		time.Now().UnixMilli(), taskID, string(payload))
+}
+
+// readSettingInt 讀取整數設定；缺值或無法解析時回傳 0。
+func (w *Worker) readSettingInt(ctx context.Context, key string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(w.readSettingString(ctx, key)))
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // telegraphHTTPClient 依任務級 ProxyMode 決定下載 Telegraph 圖片時走外部代理或預設直連 w.httpc。

@@ -46,6 +46,10 @@ interface SettingsView {
     proxy_download: boolean;
     mediafire_proxy?: string;
     mediafire_proxy_download?: boolean;
+    mediafire_engine?: string;
+    mediafire_chrome_mode?: string;
+    mediafire_chrome_path?: string;
+    mediafire_browser_timeout_sec?: number;
   };
 }
 
@@ -55,6 +59,7 @@ type SectionKey =
   | "rclone"
   | "extract"
   | "proxy"
+  | "mediafire"
   | "aria2"
   | "ytdlp"
   | "telegram";
@@ -65,6 +70,7 @@ const SECTIONS: { key: SectionKey; label: string }[] = [
   { key: "rclone", label: "上傳（rclone）" },
   { key: "extract", label: "解壓（7zz）" },
   { key: "proxy", label: "外部下載代理" },
+  { key: "mediafire", label: "MediaFire" },
   { key: "aria2", label: "Aria2" },
   { key: "ytdlp", label: "yt-dlp" },
   { key: "telegram", label: "Telegram 憑證" },
@@ -72,7 +78,6 @@ const SECTIONS: { key: SectionKey; label: string }[] = [
 
 function sectionFromURL(): SectionKey {
   const seg = parseRoute(window.location.pathname).subPath.split("/")[0]?.toLowerCase();
-  if (seg === "mediafire") return "proxy";
   return seg && SECTIONS.some((s) => s.key === seg) ? (seg as SectionKey) : "core";
 }
 
@@ -88,6 +93,54 @@ interface ProxyTestResult {
   region?: string;
   city?: string;
   error?: string;
+}
+
+// 「測試 Chrome」的結果：啟動得到的版本，以及瀏覽器實際的網路出口。
+interface BrowserTestResult {
+  ok: boolean;
+  path: string;
+  version: string;
+  exit?: { ip: string; asn_organization?: string; country?: string; country_code?: string };
+  error?: string;
+  elapsed_ms: number;
+}
+
+// 代理選單中「不使用代理」的識別值；送請求時轉為空字串（後端以空值代表直連）。
+const BROWSER_TEST_DIRECT = "__direct__";
+
+function BrowserTestSummary({ result }: { result: BrowserTestResult }) {
+  if (!result.ok) {
+    return (
+      <div className="rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs leading-relaxed text-red-500">
+        <span className="font-medium">測試失敗 — </span>
+        {result.error || "無法啟動 Chrome"}
+        {result.path && (
+          <span className="mt-1 block break-all text-[11px] text-dim">嘗試的執行檔：{result.path}</span>
+        )}
+      </div>
+    );
+  }
+  const location = [result.exit?.country_code || result.exit?.country].filter(Boolean).join("");
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs">
+      <span className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
+        <span className="h-2 w-2 rounded-full bg-emerald-500" />
+        Chrome 可用 · {result.version} · {result.elapsed_ms} ms
+      </span>
+      {result.exit?.ip && (
+        <span className="text-soft">
+          出口 IP：
+          <code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-main">{result.exit.ip}</code>
+        </span>
+      )}
+      {result.exit?.asn_organization && (
+        <span className="text-soft">
+          ASN：<code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-main">{result.exit.asn_organization}</code>
+        </span>
+      )}
+      {location && <span className="text-dim">{location}</span>}
+    </div>
+  );
 }
 
 function ProxyTestSummary({
@@ -188,7 +241,17 @@ export default function SettingsPage() {
 
     ytdlp_path: "yt-dlp",
     ytdlp_proxies: "",
+
+    mediafire_engine: "chrome",
+    mediafire_chrome_mode: "browser",
+    mediafire_chrome_path: "",
+    mediafire_browser_timeout_sec: "90",
   });
+
+  // MediaFire「測試 Chrome」：以目前的 Chrome 路徑與所選代理實際啟動瀏覽器並查詢出口
+  const [testingBrowser, setTestingBrowser] = useState(false);
+  const [browserTestProxyID, setBrowserTestProxyID] = useState(BROWSER_TEST_DIRECT);
+  const [browserTestResult, setBrowserTestResult] = useState<BrowserTestResult | null>(null);
 
   // 多外部下載代理清單管理（即時透過 PUT /api/settings 保存 external.proxies）
   const [externalProxies, setExternalProxies] = useState<ExternalProxyEntry[]>([]);
@@ -230,6 +293,11 @@ export default function SettingsPage() {
 
       ytdlp_path: s.external?.ytdlp_path ?? "yt-dlp",
       ytdlp_proxies: s.external?.ytdlp_proxies ?? "",
+
+      mediafire_engine: s.external?.mediafire_engine || "chrome",
+      mediafire_chrome_mode: s.external?.mediafire_chrome_mode || "browser",
+      mediafire_chrome_path: s.external?.mediafire_chrome_path ?? "",
+      mediafire_browser_timeout_sec: String(s.external?.mediafire_browser_timeout_sec ?? 90),
     });
     setExternalProxies(parseProxiesFromSettings(s));
   };
@@ -318,6 +386,15 @@ export default function SettingsPage() {
       case "ytdlp": {
         payload["ytdlp.path"] = draft.ytdlp_path.trim();
         payload["ytdlp.proxies"] = draft.ytdlp_proxies;
+        break;
+      }
+      case "mediafire": {
+        const timeout = parseIntStrict(draft.mediafire_browser_timeout_sec, "頁面就緒逾時");
+        if (timeout === null) return;
+        payload["mediafire.engine"] = draft.mediafire_engine;
+        payload["mediafire.chrome_mode"] = draft.mediafire_chrome_mode;
+        payload["mediafire.chrome_path"] = draft.mediafire_chrome_path.trim();
+        payload["mediafire.browser_timeout_sec"] = timeout;
         break;
       }
       default:
@@ -451,6 +528,32 @@ export default function SettingsPage() {
       notify.error(`${label} 測試失敗：${errMsg}`);
     } finally {
       setTestingProxyKey(null);
+    }
+  };
+
+  // 以表單目前的 Chrome 路徑與所選代理實際啟動瀏覽器：Chrome 能啟動不代表能連外，
+  // 代理設定或帳密認證的問題只有真正發出請求時才會顯現。
+  const runBrowserTest = async () => {
+    setTestingBrowser(true);
+    try {
+      const res = await api.post<BrowserTestResult>("/api/settings/browser/test", {
+        path: draft.mediafire_chrome_path.trim(),
+        proxy_id: browserTestProxyID === BROWSER_TEST_DIRECT ? "" : browserTestProxyID,
+      });
+      setBrowserTestResult(res);
+      if (res.ok) {
+        notify.success(
+          `Chrome 可用：${res.version}${res.exit?.ip ? ` · 出口 ${res.exit.ip}` : ""} · ${res.elapsed_ms} ms`,
+        );
+      } else {
+        notify.error(`Chrome 測試失敗：${res.error || "未知錯誤"}`);
+      }
+    } catch (e: any) {
+      const errMsg = e.message || "測試請求失敗";
+      setBrowserTestResult({ ok: false, path: draft.mediafire_chrome_path.trim(), version: "", error: errMsg, elapsed_ms: 0 });
+      notify.error(`Chrome 測試失敗：${errMsg}`);
+    } finally {
+      setTestingBrowser(false);
     }
   };
 
@@ -805,6 +908,105 @@ export default function SettingsPage() {
                       placeholder={"http://127.0.0.1:7890\nsocks5://127.0.0.1:1080"}
                     />
                   </SettingField>
+                </div>
+              )}
+
+              {section === "mediafire" && (
+                <div className="space-y-5">
+                  <div className="rounded-xl border border-line bg-panel2/40 px-4 py-3 text-xs leading-relaxed text-soft">
+                    {"MediaFire 遇到 Cloudflare 人機驗證時，純 HTTP 取不到下載直鏈；改以 Chrome 開啟頁面即可通過。伺服器需安裝 Google Chrome 或 Chromium（Debian／Ubuntu："}
+                    <code className="rounded bg-panel px-1 py-0.5 font-mono text-main">apt install chromium</code>
+                    {"），可在下方「測試 Chrome」確認。需要點選的互動式驗證在無頭瀏覽器中仍無法完成，會以逾時收場。"}
+                  </div>
+
+                  <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                    <SettingField
+                      label="下載引擎"
+                      hint="chrome：一律以瀏覽器下載；auto：先以 HTTP，遇到人機驗證或取不到直鏈才改用瀏覽器；http：僅 HTTP，遇到驗證會失敗。"
+                    >
+                      <CustomSelect
+                        value={draft.mediafire_engine}
+                        onValueChange={(v) => setDraft({ ...draft, mediafire_engine: v })}
+                        options={[
+                          { value: "chrome", label: "Chrome（遇到驗證也能下載）" },
+                          { value: "auto", label: "自動（HTTP 失敗才改用 Chrome）" },
+                          { value: "http", label: "僅 HTTP（不使用瀏覽器）" },
+                        ]}
+                      />
+                    </SettingField>
+
+                    <SettingField
+                      label="下載方式"
+                      hint={
+                        draft.mediafire_chrome_mode === "hybrid"
+                          ? "Chrome 開啟頁面取得直鏈、Cookie 與 UA 後交由 HTTP 下載（保留斷點續傳，可省代理流量）；直鏈被拒時自動改由 Chrome 直接下載。"
+                          : "由 Chrome 直接下載整個檔案。注意：搭配「僅解析走代理」時等同全程走代理；要省代理流量請改用「HTTP 下載」。"
+                      }
+                    >
+                      <CustomSelect
+                        value={draft.mediafire_chrome_mode}
+                        onValueChange={(v) => setDraft({ ...draft, mediafire_chrome_mode: v })}
+                        disabled={draft.mediafire_engine === "http"}
+                        options={[
+                          { value: "browser", label: "Chrome 直接下載（最穩）" },
+                          { value: "hybrid", label: "Chrome 取直鏈後 HTTP 下載（省代理流量）" },
+                        ]}
+                      />
+                    </SettingField>
+
+                    <SettingField
+                      label="Chrome 執行檔路徑"
+                      hint="留空自動偵測系統上的 Chrome／Chromium；自動偵測不到時填入完整路徑。"
+                    >
+                      <Input
+                        value={draft.mediafire_chrome_path}
+                        onChange={(e) => setDraft({ ...draft, mediafire_chrome_path: e.target.value })}
+                        placeholder="/usr/bin/chromium"
+                      />
+                    </SettingField>
+
+                    <SettingField
+                      label="頁面就緒逾時（秒）"
+                      hint="等待 MediaFire 頁面（含自動通過的人機驗證）出現下載按鈕的上限，10–600 秒。"
+                    >
+                      <Input
+                        type="number"
+                        value={draft.mediafire_browser_timeout_sec}
+                        onChange={(e) =>
+                          setDraft({ ...draft, mediafire_browser_timeout_sec: e.target.value })
+                        }
+                      />
+                    </SettingField>
+                  </div>
+
+                  <div className="space-y-3 rounded-xl border border-line bg-panel2/30 p-4">
+                    <div className="flex flex-wrap items-end gap-3">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <label className="block text-xs font-medium text-main">測試 Chrome（此次使用的代理）</label>
+                        <CustomSelect
+                          value={browserTestProxyID}
+                          onValueChange={setBrowserTestProxyID}
+                          options={[
+                            { value: BROWSER_TEST_DIRECT, label: "不使用代理（直連）" },
+                            ...externalProxies.map((p) => ({ value: p.id, label: p.name })),
+                          ]}
+                        />
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        isDisabled={testingBrowser || saving}
+                        onPress={runBrowserTest}
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${testingBrowser ? "animate-spin" : ""}`} />
+                        <span>{testingBrowser ? "測試中…" : "測試 Chrome"}</span>
+                      </Button>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-dim">
+                      {"以表單目前的 Chrome 路徑與所選代理實際啟動瀏覽器並查詢出口 IP，確認執行檔、代理與代理帳密認證都能運作。測試會短暫啟動 Chrome，最長約需「就緒逾時 + 45 秒」。"}
+                    </p>
+                    {browserTestResult && <BrowserTestSummary result={browserTestResult} />}
+                  </div>
                 </div>
               )}
 

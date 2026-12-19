@@ -450,10 +450,11 @@ func (c *Controller) handleIncomingURL(ctx context.Context, token string, chatID
 
 	// 2.5 MediaFire 單檔／資料夾連結
 	if external.IsMediaFireURL(rawURL) {
-		rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		res, err := external.ResolveMediaFire(rctx, rawURL, external.MediaFireOptions{
-			ProxyURL: c.externalProxyURL(ctx),
-		})
+		mfOpt, closeBrowser := c.mediaFireResolveOptions(ctx)
+		defer closeBrowser()
+		// 以瀏覽器解析時需容納 Chrome 啟動與頁面就緒，逾時跟著放寬
+		rctx, cancel := context.WithTimeout(ctx, c.mediaFireSettings(ctx).ResolveTimeout(25*time.Second))
+		res, err := external.ResolveMediaFire(rctx, rawURL, mfOpt)
 		cancel()
 		if err != nil {
 			_ = c.sendMessage(ctx, token, chatID, "❌ 解析 MediaFire 連結失敗："+err.Error(), nil)
@@ -840,6 +841,41 @@ func (c *Controller) externalProxyURL(ctx context.Context) string {
 		return entry.URL
 	}
 	return ""
+}
+
+// mediaFireSettings 讀取 MediaFire 以下載引擎為主的執行期設定。
+func (c *Controller) mediaFireSettings(ctx context.Context) external.MediaFireBrowserSettings {
+	return external.ParseMediaFireBrowserSettings(
+		c.readSettingString(ctx, "mediafire.engine"),
+		c.readSettingString(ctx, "mediafire.chrome_mode"),
+		c.readSettingString(ctx, "mediafire.chrome_path"),
+		c.readSettingInt(ctx, "mediafire.browser_timeout_sec"),
+	)
+}
+
+// mediaFireResolveOptions 組裝 Bot 解析 MediaFire 連結的選項；引擎啟用瀏覽器時一併建立工作階段，
+// 並回傳必須於結束時呼叫的清理函式。
+func (c *Controller) mediaFireResolveOptions(ctx context.Context) (external.MediaFireOptions, func()) {
+	opt := external.MediaFireOptions{
+		ProxyURL: c.externalProxyURL(ctx),
+		Engine:   c.mediaFireSettings(ctx).Engine,
+	}
+	browser := c.mediaFireSettings(ctx).NewBrowser(opt.ProxyURL, "")
+	if browser == nil {
+		return opt, func() {}
+	}
+	// 只在非 nil 時指定，避免把 nil 指標包成「非 nil 的介面」
+	opt.Browser = browser
+	return opt, func() { _ = browser.Close() }
+}
+
+// readSettingInt 讀取整數設定；缺值或無法解析時回傳 0。
+func (c *Controller) readSettingInt(ctx context.Context, key string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(c.readSettingString(ctx, key)))
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 func (c *Controller) defaultUploadRemote(ctx context.Context) string {

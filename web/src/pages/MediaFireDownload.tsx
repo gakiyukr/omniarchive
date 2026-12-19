@@ -14,6 +14,7 @@ import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
 import { Textarea } from "../components/ui/textarea";
+import { navigatePath } from "../lib/router";
 
 interface MediaFireFile {
   quick_key: string;
@@ -55,6 +56,9 @@ export default function MediaFireDownload({
   const [resolving, setResolving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // 全域的 MediaFire 下載引擎設定（設定 → MediaFire），用來提示代理會如何被使用
+  const [engine, setEngine] = useState("chrome");
+  const [chromeMode, setChromeMode] = useState("browser");
 
   useEffect(() => {
     api
@@ -68,12 +72,16 @@ export default function MediaFireDownload({
           proxies?: ExternalProxyEntry[];
           proxy?: string;
           mediafire_proxy?: string;
+          mediafire_engine?: string;
+          mediafire_chrome_mode?: string;
         };
       }>("/api/settings")
       .then((s) => {
         const hasDef = !!s.upload?.default_remote;
         setHasDefaultTarget(hasDef);
         if (!hasDef) setUploadChoice("none");
+        setEngine(s.external?.mediafire_engine || "chrome");
+        setChromeMode(s.external?.mediafire_chrome_mode || "browser");
         const list = parseProxiesFromSettings(s);
         setProxies(list);
         if (list.length > 0) {
@@ -215,7 +223,9 @@ export default function MediaFireDownload({
         支援 MediaFire 單檔（<code className="rounded bg-panel2 px-1">/file/...</code>）、資料夾（
         <code className="rounded bg-panel2 px-1">/folder/...</code>）以及瀏覽器取得的{" "}
         <code className="rounded bg-panel2 px-1">download*.mediafire.com</code>{" "}
-        直鏈；若伺服器 IP 觸發 Cloudflare 驗證，請先於「設定 → 外部下載代理」填入出口代理，再於下方選擇本次代理模式。
+        {
+          "直鏈；遇到 Cloudflare 驗證時預設由 Chrome 自動通過（可於「設定 → MediaFire」調整），也可改以出口代理避開，再於下方選擇本次代理模式。"
+        }
       </p>
 
       <Field
@@ -241,6 +251,37 @@ export default function MediaFireDownload({
         proxyID={proxyID}
         onProxyIDChange={setProxyID}
       />
+
+      <div className="rounded-lg border border-line bg-panel2/40 px-3 py-2 text-[11px] leading-relaxed text-dim">
+        {"下載引擎："}
+        <span className="font-medium text-soft">
+          {engine === "auto"
+            ? "自動（先以 HTTP 下載，失敗才改用 Chrome）"
+            : engine === "http"
+              ? "僅 HTTP"
+              : "Chrome"}
+        </span>
+        {engine === "http" ? (
+          "。遇到 Cloudflare 人機驗證時會失敗，可改用 Chrome 通過。"
+        ) : (
+          chromeMode !== "hybrid" &&
+          proxyMode !== "direct" && (
+            <>
+              {"。目前由 Chrome 直接下載，無法只讓解析走代理——"}
+              <span className="font-medium text-soft">本次的流量會全程經過所選代理</span>
+              {"；要省代理流量可改用「Chrome 取直鏈後 HTTP 下載」。"}
+            </>
+          )
+        )}
+        {" "}
+        <button
+          type="button"
+          className="text-primary underline hover:text-btn-hover"
+          onClick={() => navigatePath("/settings/mediafire")}
+        >
+          前往設定
+        </button>
+      </div>
 
       <div className="flex flex-wrap items-center gap-2">
         <Button

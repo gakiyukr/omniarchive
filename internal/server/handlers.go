@@ -677,6 +677,11 @@ type settingsData struct {
 		ProxyDownload          bool                  `json:"proxy_download"`
 		MediaFireProxy         string                `json:"mediafire_proxy"`
 		MediaFireProxyDownload bool                  `json:"mediafire_proxy_download"`
+		// MediaFire 以瀏覽器下載的設定（對應 mediafire.* 設定鍵）
+		MediaFireEngine         string `json:"mediafire_engine"`
+		MediaFireChromeMode     string `json:"mediafire_chrome_mode"`
+		MediaFireChromePath     string `json:"mediafire_chrome_path"`
+		MediaFireBrowserTimeout int    `json:"mediafire_browser_timeout_sec"`
 	} `json:"external"`
 }
 
@@ -750,6 +755,11 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.External.ProxyDownload = extProxyDownload
 	v.External.MediaFireProxy = extProxy
 	v.External.MediaFireProxyDownload = extProxyDownload
+	mfSettings := s.mediaFireSettings(ctx)
+	v.External.MediaFireEngine = mfSettings.Engine
+	v.External.MediaFireChromeMode = mfSettings.ChromeMode
+	v.External.MediaFireChromePath = mfSettings.ExecPath
+	v.External.MediaFireBrowserTimeout = int(mfSettings.ReadyTimeout / time.Second)
 	return v
 }
 
@@ -831,6 +841,61 @@ func (s *Server) handleSettingsProxyTest(w http.ResponseWriter, r *http.Request)
 	tctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	writeJSON(w, external.TestProxyViaIPSB(tctx, targetURL, "", false))
+}
+
+// MediaFire 以瀏覽器下載的設定鍵。
+const (
+	keyMediaFireEngine       = "mediafire.engine"
+	keyMediaFireChromeMode   = "mediafire.chrome_mode"
+	keyMediaFireChromePath   = "mediafire.chrome_path"
+	keyMediaFireReadyTimeout = "mediafire.browser_timeout_sec"
+)
+
+// mediaFireSettings 讀取 MediaFire 以下載引擎為主的執行期設定。
+func (s *Server) mediaFireSettings(ctx context.Context) external.MediaFireBrowserSettings {
+	return external.ParseMediaFireBrowserSettings(
+		s.settingString(ctx, keyMediaFireEngine),
+		s.settingString(ctx, keyMediaFireChromeMode),
+		s.settingString(ctx, keyMediaFireChromePath),
+		s.settingInt(ctx, keyMediaFireReadyTimeout, 0),
+	)
+}
+
+// handleSettingsBrowserTest 啟動 Chrome 並以瀏覽器查詢網路出口，供設定頁確認執行檔、代理與代理認證皆可用。
+// path 可帶入尚未保存的 Chrome 路徑；proxy_id 指定這次測試使用的代理清單項目，省略時為直連。
+func (s *Server) handleSettingsBrowserTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path    string `json:"path"`
+		ProxyID string `json:"proxy_id"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	settings := s.mediaFireSettings(r.Context())
+	if path := strings.TrimSpace(req.Path); path != "" {
+		settings.ExecPath = path
+	}
+	proxyURL := ""
+	if id := strings.TrimSpace(req.ProxyID); id != "" {
+		entry, ok := external.ResolveProxyEntry(s.externalProxyEntries(r.Context()), id)
+		if !ok {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "指定的外部代理不存在")
+			return
+		}
+		proxyURL = entry.URL
+	}
+	if err := external.ValidateProxyURL(proxyURL); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	tctx, cancel := context.WithTimeout(r.Context(), settings.ReadyTimeout+external.MediaFireBrowserStartupGrace)
+	defer cancel()
+	res := external.ProbeChrome(tctx, settings.BrowserOptions(proxyURL, s.cfg.Paths.Temp), external.ChromeExitProbeURL)
+	if proxyURL != "" {
+		res.Error = strings.ReplaceAll(res.Error, proxyURL, external.RedactProxyURL(proxyURL))
+	}
+	writeJSON(w, res)
 }
 
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
@@ -1038,6 +1103,27 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		return string(out), nil
 	case "relay.min_size_mb":
 		return decodeInt64(1, 4096)
+	case "mediafire.engine", "mediafire.chrome_mode":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return "", fmt.Errorf("設定項 %q 必須為字串", key)
+		}
+		v = strings.ToLower(strings.TrimSpace(v))
+		valid := v == external.MediaFireEngineChrome || v == external.MediaFireEngineAuto || v == external.MediaFireEngineHTTP
+		allowed := "chrome / auto / http"
+		if key == keyMediaFireChromeMode {
+			valid = v == external.MediaFireChromeModeBrowser || v == external.MediaFireChromeModeHybrid
+			allowed = "browser / hybrid"
+		}
+		if !valid {
+			return "", fmt.Errorf("設定項 %q 僅支援 %s", key, allowed)
+		}
+		out, _ := json.Marshal(v)
+		return string(out), nil
+	case "mediafire.chrome_path":
+		return decodeString(true)
+	case "mediafire.browser_timeout_sec":
+		return decodeInt64(external.MediaFireMinReadyTimeoutSec, external.MediaFireMaxReadyTimeoutSec)
 	default:
 		return "", fmt.Errorf("不允許修改的設定項 %q", key)
 	}

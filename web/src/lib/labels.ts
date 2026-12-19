@@ -135,6 +135,7 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
   local_cleanup: "本地檔案清理",
   rclone_config: "遠端儲存設定",
   upload_adaptive: "上傳參數自動適配",
+  mediafire_stage: "MediaFire 下載階段",
 };
 
 export const PROXY_MODE_SHORT_LABELS: Record<string, string> = {

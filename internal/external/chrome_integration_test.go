@@ -26,6 +26,10 @@ func chromeIntegrationSite(t *testing.T, authMode string, neverReady bool) *http
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/geoip":
+			// 出口查詢頁：以本機站台代替 ip.sb，內容為文件保留的範例位址
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.7","asn_organization":"Example ASN","country":"Taiwan","country_code":"TW"}`))
 		case strings.HasPrefix(r.URL.Path, "/api/1.5/"):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"response":{"result":"Error","message":"unknown quickkey"}}`))
@@ -67,9 +71,12 @@ func TestChromeIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	probe := ProbeChrome(ctx, BrowserOptions{DataDir: t.TempDir(), ReadyTimeout: 20 * time.Second})
+	probe := ProbeChrome(ctx, BrowserOptions{DataDir: t.TempDir(), ReadyTimeout: 20 * time.Second}, "")
 	if !probe.OK {
 		t.Fatalf("Chrome 探測失敗: %+v", probe)
+	}
+	if probe.Exit != nil {
+		t.Fatalf("未指定出口查詢頁時不應有出口資訊，得 %+v", probe.Exit)
 	}
 	t.Logf("Chrome 探測成功: path=%s version=%s elapsed=%dms", probe.Path, probe.Version, probe.ElapsedMS)
 
@@ -124,6 +131,18 @@ func TestChromeIntegration(t *testing.T) {
 	second, secondData := download("browser-again", open, MediaFireChromeModeBrowser)
 	if !bytes.Equal(firstData, secondData) || first.FileName != second.FileName {
 		t.Fatalf("同一工作階段的兩次下載應一致: %q vs %q", first.FileName, second.FileName)
+	}
+
+	// 2b. 探測的出口查詢：從頁面讀出出口資訊；查詢頁載入失敗時不得回報成功
+	exitProbe := ProbeChrome(ctx, BrowserOptions{DataDir: t.TempDir(), ReadyTimeout: 20 * time.Second}, open.URL+"/geoip")
+	if !exitProbe.OK || exitProbe.Exit == nil || exitProbe.Exit.IP != "203.0.113.7" ||
+		exitProbe.Exit.ASNOrganization != "Example ASN" || exitProbe.Exit.CountryCode != "TW" {
+		t.Fatalf("探測應回報瀏覽器的出口資訊，得: %+v", exitProbe)
+	}
+	badProbe := ProbeChrome(ctx, BrowserOptions{DataDir: t.TempDir(), ReadyTimeout: 20 * time.Second},
+		"http://127.0.0.1:1/geoip")
+	if badProbe.OK || badProbe.Version == "" || !strings.Contains(badProbe.Error, "無法完成出口查詢") {
+		t.Fatalf("出口查詢失敗時應回報失敗並保留版本，得: %+v", badProbe)
 	}
 
 	// 3. hybrid：以頁面 Cookie 與 navigator.userAgent 送 HTTP 下載

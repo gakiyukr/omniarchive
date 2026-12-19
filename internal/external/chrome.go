@@ -101,6 +101,9 @@ type BrowserDownloadResult struct {
 
 // LazyBrowserSession 延遲到第一次需要時才啟動 Chrome。同一個實例共用一個瀏覽器，
 // 讓多檔任務不必逐檔重開；啟動失敗的原因會被記住，後續呼叫直接回報同一錯誤。
+//
+// 呼叫方常以「引擎啟用時才建立」的方式取得 *LazyBrowserSession，再把結果交給接收介面的參數；
+// nil 指標一旦轉成介面就不再是 nil，因此方法必須容忍 nil 接收者。
 type LazyBrowserSession struct {
 	opts    BrowserOptions
 	mu      sync.Mutex
@@ -117,6 +120,9 @@ func NewLazyBrowserSession(opt BrowserOptions) *LazyBrowserSession {
 
 // WithPage 實作 BrowserSession。
 func (l *LazyBrowserSession) WithPage(ctx context.Context, pageURL string, readySelector string, fn func(p *BrowserPage) error) error {
+	if l == nil {
+		return errors.New("external: 未建立瀏覽器工作階段（下載引擎未啟用瀏覽器）")
+	}
 	sess, err := l.session(ctx)
 	if err != nil {
 		return err
@@ -126,6 +132,9 @@ func (l *LazyBrowserSession) WithPage(ctx context.Context, pageURL string, ready
 
 // Version 實作 BrowserSession；尚未啟動時回傳空字串而不觸發啟動。
 func (l *LazyBrowserSession) Version() string {
+	if l == nil {
+		return ""
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.sess == nil {
@@ -134,8 +143,21 @@ func (l *LazyBrowserSession) Version() string {
 	return l.sess.Version()
 }
 
+// Closed 回報工作階段是否已關閉（或從未建立）。
+func (l *LazyBrowserSession) Closed() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
+}
+
 // Close 實作 BrowserSession。
 func (l *LazyBrowserSession) Close() error {
+	if l == nil {
+		return nil
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closed = true
@@ -158,30 +180,95 @@ func (l *LazyBrowserSession) session(ctx context.Context) (BrowserSession, error
 	return l.sess, l.err
 }
 
+// ChromeExitProbeURL 為探測瀏覽器網路出口的查詢頁面，與代理連通測試使用同一個端點。
+const ChromeExitProbeURL = defaultIPSBGeoIPEndpoint
+
 // ChromeProbeResult 為設定頁「測試 Chrome」的結果。
 type ChromeProbeResult struct {
-	OK        bool   `json:"ok"`
-	Path      string `json:"path"`
-	Version   string `json:"version"`
-	Error     string `json:"error,omitempty"`
-	ElapsedMS int64  `json:"elapsed_ms"`
+	OK        bool            `json:"ok"`
+	Path      string          `json:"path"`
+	Version   string          `json:"version"`
+	Exit      *ChromeExitInfo `json:"exit,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	ElapsedMS int64           `json:"elapsed_ms"`
 }
 
-// ProbeChrome 啟動 Chrome 取得版本後立即關閉，用來確認執行檔可用的位置與版本。
+// ChromeExitInfo 為瀏覽器實際的網路出口；用來確認代理（含帳密認證）對瀏覽器確實生效。
+type ChromeExitInfo struct {
+	IP              string `json:"ip"`
+	ASNOrganization string `json:"asn_organization,omitempty"`
+	Country         string `json:"country,omitempty"`
+	CountryCode     string `json:"country_code,omitempty"`
+}
+
+// ProbeChrome 啯動 Chrome 取得版本後立即關閉，用來確認執行檔可用的位置與版本。
+// probeURL 非空時再以瀏覽器載入該出口查詢頁：Chrome 能啟動不代表能連外，
+// 代理設定錯誤或帳密認證失敗只會在真正發出請求時顯現。
 // 探測期間不佔用全域名額，因此工作中的下載不會讓設定頁的測試排隊。
-func ProbeChrome(ctx context.Context, opt BrowserOptions) ChromeProbeResult {
+func ProbeChrome(ctx context.Context, opt BrowserOptions, probeURL string) ChromeProbeResult {
 	start := time.Now()
 	res := ChromeProbeResult{Path: DescribeChromePath(opt.ExecPath)}
 	sess, err := openChromeSession(ctx, opt, false)
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = redactProxyError(err, opt.ProxyURL).Error()
+		res.ElapsedMS = time.Since(start).Milliseconds()
 		return res
 	}
+	defer sess.Close()
 	res.Version = sess.Version()
-	_ = sess.Close()
+
+	if url := strings.TrimSpace(probeURL); url != "" {
+		exit, err := probeChromeExit(ctx, sess, url)
+		if err != nil {
+			res.Error = fmt.Sprintf("Chrome 已啟動（%s），但無法完成出口查詢：%v", res.Version,
+				redactProxyError(err, opt.ProxyURL))
+			res.ElapsedMS = time.Since(start).Milliseconds()
+			return res
+		}
+		res.Exit = exit
+	}
 	res.OK = true
 	res.ElapsedMS = time.Since(start).Milliseconds()
 	return res
+}
+
+// probeChromeExit 讓瀏覽器載入出口查詢頁並讀取其 JSON 內容。
+func probeChromeExit(ctx context.Context, sess *chromeSession, probeURL string) (*ChromeExitInfo, error) {
+	var text string
+	err := sess.WithPage(ctx, probeURL, "", func(p *BrowserPage) error {
+		raw, err := p.eval(ctx, "(document.querySelector('pre') || document.body).innerText")
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, &text)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var wire struct {
+		IP              string `json:"ip"`
+		ASNOrganization string `json:"asn_organization"`
+		Organization    string `json:"organization"`
+		ISP             string `json:"isp"`
+		Country         string `json:"country"`
+		CountryCode     string `json:"country_code"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &wire); err != nil {
+		return nil, errors.New("出口查詢頁面回應無法解析")
+	}
+	if strings.TrimSpace(wire.IP) == "" {
+		return nil, errors.New("出口查詢頁面缺少 IP 欄位")
+	}
+	asnOrg := strings.TrimSpace(wire.ASNOrganization)
+	if asnOrg == "" {
+		asnOrg = firstNonEmpty(strings.TrimSpace(wire.Organization), strings.TrimSpace(wire.ISP))
+	}
+	return &ChromeExitInfo{
+		IP:              strings.TrimSpace(wire.IP),
+		ASNOrganization: asnOrg,
+		Country:         strings.TrimSpace(wire.Country),
+		CountryCode:     strings.TrimSpace(wire.CountryCode),
+	}, nil
 }
 
 // DescribeChromePath 回報實際會使用的瀏覽器執行檔；找不到時回傳 chromedp 預設會嘗試的名稱。

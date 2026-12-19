@@ -57,6 +57,75 @@ func NormalizeMediaFireChromeMode(v string) string {
 	return MediaFireChromeModeBrowser
 }
 
+// 頁面就緒逾時的允許範圍（秒）與預設值；設定頁的驗證與各執行入口共用同一組數字。
+const (
+	MediaFireMinReadyTimeoutSec     = 10
+	MediaFireMaxReadyTimeoutSec     = 600
+	MediaFireDefaultReadyTimeoutSec = 90
+
+	// MediaFireBrowserStartupGrace 為要求啟動瀏覽器的請求額外保留的時間：
+	// Chrome 的啟動與等待全域名額都計入請求逾時，不能只算頁面就緒的時限。
+	MediaFireBrowserStartupGrace = 45 * time.Second
+)
+
+// MediaFireBrowserSettings 為 MediaFire 以瀏覽器下載的執行期設定，
+// 由設定頁的 mediafire.engine / chrome_mode / chrome_path / browser_timeout_sec 彙整而來。
+type MediaFireBrowserSettings struct {
+	Engine       string        // 下載引擎：chrome / auto / http
+	ChromeMode   string        // chrome 引擎的作法：browser / hybrid
+	ExecPath     string        // Chrome 執行檔；空值自動偵測
+	ReadyTimeout time.Duration // 頁面就緒的等待上限
+}
+
+// ParseMediaFireBrowserSettings 正規化設定值：無法辨識的引擎與方式採用預設的 chrome / browser，
+// 就緒逾時夾在允許範圍內，timeoutSec 未設定（<= 0）時為預設值。
+func ParseMediaFireBrowserSettings(engine, chromeMode, execPath string, timeoutSec int) MediaFireBrowserSettings {
+	ready := timeoutSec
+	if ready <= 0 {
+		ready = MediaFireDefaultReadyTimeoutSec
+	}
+	return MediaFireBrowserSettings{
+		Engine:       firstNonEmpty(NormalizeMediaFireEngine(engine), MediaFireEngineChrome),
+		ChromeMode:   NormalizeMediaFireChromeMode(chromeMode),
+		ExecPath:     strings.TrimSpace(execPath),
+		ReadyTimeout: time.Duration(min(max(ready, MediaFireMinReadyTimeoutSec), MediaFireMaxReadyTimeoutSec)) * time.Second,
+	}
+}
+
+// UsesBrowser 回報這組設定是否會用到瀏覽器。
+func (s MediaFireBrowserSettings) UsesBrowser() bool {
+	return s.Engine != MediaFireEngineHTTP
+}
+
+// BrowserOptions 衍生瀏覽器工作階段的啟動選項。
+func (s MediaFireBrowserSettings) BrowserOptions(proxyURL, dataDir string) BrowserOptions {
+	return BrowserOptions{
+		ExecPath:     s.ExecPath,
+		ProxyURL:     proxyURL,
+		DataDir:      dataDir,
+		ReadyTimeout: s.ReadyTimeout,
+	}
+}
+
+// NewBrowser 依設定建立惰性工作階段（首次使用才啟動 Chrome）；引擎為 http 時回傳 nil。
+// 呼叫方應以 *LazyBrowserSession 保存結果，並只在非 nil 時轉成 BrowserSession：
+// nil 指標一旦轉成介面就不再是 nil。
+func (s MediaFireBrowserSettings) NewBrowser(proxyURL, dataDir string) *LazyBrowserSession {
+	if !s.UsesBrowser() {
+		return nil
+	}
+	return NewLazyBrowserSession(s.BrowserOptions(proxyURL, dataDir))
+}
+
+// ResolveTimeout 回傳 MediaFire 解析請求的總逾時：會用到瀏覽器時，
+// 需容納 Chrome 啟動、等待全域名額與頁面就緒。
+func (s MediaFireBrowserSettings) ResolveTimeout(httpTimeout time.Duration) time.Duration {
+	if !s.UsesBrowser() {
+		return httpTimeout
+	}
+	return httpTimeout + MediaFireBrowserStartupGrace
+}
+
 // mediaFirePageError 為 MediaFire 頁面解析錯誤；recoverable 供 errors.Is 判斷是否值得改用瀏覽器。
 type mediaFirePageError struct {
 	msg         string

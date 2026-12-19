@@ -198,16 +198,34 @@ func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	rctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	mfOpt, closeBrowser := s.mediaFireResolveOptions(r, extProxy)
+	defer closeBrowser()
+	// 以瀏覽器解析時需容納 Chrome 啟動與頁面就緒，請求逾時跟著放寬
+	rctx, cancel := context.WithTimeout(r.Context(), s.mediaFireSettings(r.Context()).ResolveTimeout(30*time.Second))
 	defer cancel()
-	res, err := external.ResolveMediaFireMany(rctx, rawList, external.MediaFireOptions{
-		ProxyURL: extProxy,
-	})
+	res, err := external.ResolveMediaFireMany(rctx, rawList, mfOpt)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "MEDIAFIRE_RESOLVE_FAILED", err.Error())
 		return
 	}
 	writeJSON(w, res)
+}
+
+// mediaFireResolveOptions 組裝預覽與建任務共用的 MediaFire 解析選項；引擎啟用瀏覽器時
+// 一併建立工作階段，並回傳必須於請求結束時呼叫的清理函式。
+func (s *Server) mediaFireResolveOptions(r *http.Request, proxyURL string) (external.MediaFireOptions, func()) {
+	settings := s.mediaFireSettings(r.Context())
+	opt := external.MediaFireOptions{
+		ProxyURL: proxyURL,
+		Engine:   settings.Engine,
+	}
+	browser := settings.NewBrowser(proxyURL, s.cfg.Paths.Temp)
+	if browser == nil {
+		return opt, func() {}
+	}
+	// 只在非 nil 時指定，避免把 nil 指標包成「非 nil 的介面」
+	opt.Browser = browser
+	return opt, func() { _ = browser.Close() }
 }
 
 func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request) {
@@ -254,6 +272,8 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	}
 	// MediaFire 任務：若使用者直接送入資料夾或未展開連結，自動展開為具體單檔項目清單
 	if req.Type == string(tasks.TypeMediaFire) {
+		mfOpt, closeBrowser := s.mediaFireResolveOptions(r, extProxy)
+		defer closeBrowser()
 		expanded := make([]tasks.ExternalItem, 0, len(req.URLs))
 		for _, it := range req.URLs {
 			u := strings.TrimSpace(it.URL)
@@ -266,10 +286,8 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 				return
 			}
 			if kind == "folder" || kind == "auto" || len(keys) > 1 {
-				rctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-				res, err := external.ResolveMediaFire(rctx, u, external.MediaFireOptions{
-					ProxyURL: extProxy,
-				})
+				rctx, cancel := context.WithTimeout(r.Context(), s.mediaFireSettings(r.Context()).ResolveTimeout(30*time.Second))
+				res, err := external.ResolveMediaFire(rctx, u, mfOpt)
 				cancel()
 				if err != nil {
 					writeError(w, http.StatusBadRequest, "MEDIAFIRE_RESOLVE_FAILED", err.Error())
