@@ -22,7 +22,7 @@ func (s *Server) rcloneClientForCurrentMode(ctx context.Context) (*upload.Client
 		mode = v
 	}
 	client, err := upload.NewClient(upload.Config{
-		Path:             s.cfg.Upload.RclonePath,
+		Path:             s.effectiveRclonePath(ctx),
 		Mode:             mode,
 		RcloneConfigPath: s.cfg.Upload.RcloneConfigPath,
 	})

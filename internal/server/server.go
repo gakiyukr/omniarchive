@@ -67,6 +67,12 @@ type Server struct {
 	// browserInstaller 管理背景一鍵下載安裝 Chrome for Testing 的狀態與互斥鎖。
 	browserInstallerMu sync.Mutex
 	browserInstaller   *external.ChromeInstaller
+	// toolInstallers 管理可選依賴模組（7z / aria2 / yt-dlp / rclone）的背景安裝狀態。
+	toolInstallersMu sync.Mutex
+	toolInstallers   *external.ToolInstallerManager
+	// aria2Daemon 管理程式託管的本機 Aria2 RPC 守護進程。
+	aria2DaemonMu sync.Mutex
+	aria2Daemon   *external.ManagedAria2Daemon
 	// telegraphAPIBase 覆蓋 telegra.ph API 前綴（測試用；空 = 官方端點）
 	telegraphAPIBase string
 	// startedAt 記錄進程啟動時間（供 /api/system/info 計算運行時長）
@@ -294,6 +300,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/settings/browser/install", s.requireAuthCSRF(s.handleSettingsBrowserInstall))
 	mux.Handle("POST /api/settings/browser/install/cancel", s.requireAuthCSRF(s.handleSettingsBrowserInstallCancel))
 	mux.Handle("DELETE /api/settings/browser/managed", s.requireAuthCSRF(s.handleSettingsBrowserManagedDelete))
+	// 可選依賴工具模組（7z / aria2 / ytdlp / rclone）一鍵安裝與託管控制
+	mux.Handle("GET /api/settings/tools", s.requireAuth(s.handleSettingsToolsList))
+	mux.Handle("GET /api/settings/tools/{name}/status", s.requireAuth(s.handleSettingsToolStatus))
+	mux.Handle("POST /api/settings/tools/{name}/install", s.requireAuthCSRF(s.handleSettingsToolInstall))
+	mux.Handle("POST /api/settings/tools/{name}/install/cancel", s.requireAuthCSRF(s.handleSettingsToolInstallCancel))
+	mux.Handle("DELETE /api/settings/tools/{name}/managed", s.requireAuthCSRF(s.handleSettingsToolManagedDelete))
+	mux.Handle("POST /api/settings/tools/aria2/daemon", s.requireAuthCSRF(s.handleSettingsAria2Daemon))
 	mux.Handle("GET /api/logs", s.requireAuth(s.handleLogs))
 	// 本地檔案管理：清理與單獨解壓／上傳任務皆屬狀態變更，需 CSRF 防護
 	mux.Handle("GET /api/local-files", s.requireAuth(s.handleLocalFilesList))
@@ -396,6 +409,9 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // ListenAndServe 啟動 HTTP 服務（阻塞；ctx 取消時優雅關閉）。
 func (s *Server) ListenAndServe(ctx context.Context) error {
+	s.autoStartManagedAria2()
+	defer s.stopManagedAria2()
+
 	addr := s.cfg.Server.Listen
 	srv := &http.Server{
 		Addr:              addr,

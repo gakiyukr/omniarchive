@@ -882,6 +882,7 @@ func (s *Server) uploadTarget(ctx context.Context, remote, path string) string {
 // settingsData 為運行時設置視圖（敏感欄位脫敏；架構 §7.2）。
 type settingsData struct {
 	Upload struct {
+		RclonePath        string `json:"rclone_path"`
 		ConfigMode        string `json:"config_mode"`
 		Transfers         int    `json:"transfers"`
 		BWLimit           string `json:"bwlimit"`
@@ -918,6 +919,7 @@ type settingsData struct {
 		YtdlpProxies           string                `json:"ytdlp_proxies"`
 		Aria2RPCURL            string                `json:"aria2_rpc_url"`
 		Aria2HasSec            bool                  `json:"aria2_has_secret"`
+		Aria2Managed           bool                  `json:"aria2_managed"`
 		Proxies                []external.ProxyEntry `json:"proxies"`
 		Proxy                  string                `json:"proxy"`
 		ProxyDownload          bool                  `json:"proxy_download"`
@@ -938,6 +940,7 @@ type settingsData struct {
 func (s *Server) settingsView(r *http.Request) settingsData {
 	ctx := r.Context()
 	var v settingsData
+	v.Upload.RclonePath = s.cfg.Upload.RclonePath
 	v.Upload.ConfigMode = s.cfg.Upload.ConfigMode
 	v.Upload.Transfers = s.cfg.Upload.Transfers
 	v.Upload.BWLimit = s.cfg.Upload.BWLimit
@@ -948,6 +951,9 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.Limits.MinFreeSpaceMB = s.cfg.Limits.MinFreeSpaceMB
 	v.Limits.EventsRetentionDays = s.cfg.Limits.EventsRetentionDays
 
+	if x := s.settingString(ctx, "upload.rclone_path"); x != "" {
+		v.Upload.RclonePath = x
+	}
 	if x := s.settingString(ctx, "upload.config_mode"); x != "" {
 		v.Upload.ConfigMode = x
 	}
@@ -991,6 +997,7 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.External.YtdlpProxies = s.settingString(ctx, "ytdlp.proxies")
 	v.External.Aria2RPCURL = s.settingString(ctx, "aria2.rpc_url")
 	v.External.Aria2HasSec = s.settingString(ctx, "aria2.secret_enc") != "" || s.settingString(ctx, "aria2.secret") != ""
+	v.External.Aria2Managed = strings.EqualFold(s.settingString(ctx, "aria2.managed"), "true")
 	extProxies := s.externalProxyEntries(ctx)
 	extProxy := ""
 	if len(extProxies) > 0 {
@@ -1441,10 +1448,10 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		return string(b), err
 	case "upload.transfers":
 		return decodeInt64(1, 16)
-	case "upload.bwlimit", "upload.default_remote", "upload.default_remote_path", "upload.default_folder":
+	case "upload.rclone_path", "upload.bwlimit", "upload.default_remote", "upload.default_remote_path", "upload.default_folder":
 		return decodeString(true)
 	case "extract.sevenzip_path":
-		return decodeString(false)
+		return decodeString(true)
 	case "extract.max_extract_size":
 		return decodeInt64(1, 0)
 	case "extract.max_file_count":
@@ -1455,7 +1462,7 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		return decodeInt64(0, 0)
 	case "limits.events_retention_days":
 		return decodeInt64(1, 0)
-	case "archive.save_metadata", "relay.keep_messages", "external.proxy_download", "mediafire.proxy_download", "mediafire.chrome_headless":
+	case "archive.save_metadata", "relay.keep_messages", "external.proxy_download", "mediafire.proxy_download", "mediafire.chrome_headless", "aria2.managed":
 		var b bool
 		if err := json.Unmarshal(raw, &b); err == nil {
 			out, _ := json.Marshal(fmt.Sprint(b))

@@ -218,7 +218,7 @@ func (s *Server) handleRcloneRemotes(w http.ResponseWriter, r *http.Request) {
 		mode = v
 	}
 	client, err := upload.NewClient(upload.Config{
-		Path:             s.cfg.Upload.RclonePath,
+		Path:             s.effectiveRclonePath(r.Context()),
 		Mode:             mode,
 		RcloneConfigPath: s.cfg.Upload.RcloneConfigPath,
 	})

@@ -258,6 +258,9 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item, b
 			proxies = []string{downloadProxy}
 		}
 		bin := w.readSettingString(ctx, "ytdlp.path")
+		if eff, ok := external.ResolveEffectiveToolPath(external.ToolYtdlp, w.effectiveDataDir(), bin); ok {
+			bin = eff
+		}
 		produced, err := external.RunYtdlp(ctx, external.YtdlpRequest{
 			BinaryPath:   bin,
 			URL:          item.SourceURL,

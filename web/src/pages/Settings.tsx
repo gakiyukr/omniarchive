@@ -9,6 +9,7 @@ import {
   redactProxyURL,
 } from "../components/ProxyModeField";
 import { notify } from "../components/toast-provider";
+import { ToolInstallCard } from "../components/ToolInstallCard";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { Checkbox } from "../components/ui/checkbox";
@@ -19,7 +20,7 @@ import { navigatePath, parseRoute, subscribeRoute } from "../lib/router";
 import { cn } from "../lib/utils";
 
 interface SettingsView {
-  upload: { config_mode: string; transfers: number; bwlimit: string };
+  upload: { rclone_path?: string; config_mode: string; transfers: number; bwlimit: string };
   extract: { sevenzip_path: string; max_extract_size: number; max_file_count: number };
   limits: {
     download_workers: number;
@@ -277,6 +278,7 @@ export default function SettingsPage() {
     filename_template: "",
     conflict_policy: "rename",
 
+    rclone_path: "rclone",
     config_mode: "user_config",
     transfers: "4",
     bwlimit: "",
@@ -336,6 +338,7 @@ export default function SettingsPage() {
       filename_template: s.archive?.filename_template ?? "",
       conflict_policy: s.archive?.conflict_policy || "rename",
 
+      rclone_path: s.upload.rclone_path ?? "rclone",
       config_mode: s.upload.config_mode || "user_config",
       transfers: String(s.upload.transfers),
       bwlimit: s.upload.bwlimit ?? "",
@@ -491,6 +494,7 @@ export default function SettingsPage() {
       case "rclone": {
         const transfers = parseIntStrict(draft.transfers, "並傳檔案數");
         if (transfers === null) return;
+        payload["upload.rclone_path"] = draft.rclone_path.trim();
         payload["upload.config_mode"] = draft.config_mode;
         payload["upload.transfers"] = transfers;
         payload["upload.bwlimit"] = draft.bwlimit.trim();
@@ -852,136 +856,180 @@ export default function SettingsPage() {
               )}
 
               {section === "rclone" && (
-                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField label="rclone 配置模式">
-                    <CustomSelect
-                      value={draft.config_mode}
-                      onValueChange={(v) => setDraft({ ...draft, config_mode: v })}
-                      options={[
-                        { value: "user_config", label: "系統使用者配置" },
-                        { value: "isolated", label: "獨立隔離配置" },
-                      ]}
-                    />
-                  </SettingField>
+                <div className="space-y-5">
+                  <ToolInstallCard
+                    tool="rclone"
+                    title="rclone 模組"
+                    proxies={externalProxies}
+                    disabled={saving}
+                    onSettingsChanged={loadSettings}
+                  />
+                  <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                    <SettingField label="rclone 執行檔路徑" spanFull>
+                      <Input
+                        value={draft.rclone_path}
+                        onChange={(e) => setDraft({ ...draft, rclone_path: e.target.value })}
+                        placeholder="rclone"
+                      />
+                    </SettingField>
 
-                  <SettingField label="基準並傳檔案數">
-                    <Input
-                      type="number"
-                      value={draft.transfers}
-                      onChange={(e) => setDraft({ ...draft, transfers: e.target.value })}
-                    />
-                  </SettingField>
+                    <SettingField label="rclone 配置模式">
+                      <CustomSelect
+                        value={draft.config_mode}
+                        onValueChange={(v) => setDraft({ ...draft, config_mode: v })}
+                        options={[
+                          { value: "user_config", label: "系統使用者配置" },
+                          { value: "isolated", label: "獨立隔離配置" },
+                        ]}
+                      />
+                    </SettingField>
 
-                  <SettingField
-                    label="上傳限速（bwlimit）"
-                    hint="支援 rclone 速率語法（如 10M、500K）"
-                    spanFull
-                  >
-                    <Input
-                      value={draft.bwlimit}
-                      onChange={(e) => setDraft({ ...draft, bwlimit: e.target.value })}
-                      placeholder="例如 10M（留空不限速）"
-                    />
-                  </SettingField>
+                    <SettingField label="基準並傳檔案數">
+                      <Input
+                        type="number"
+                        value={draft.transfers}
+                        onChange={(e) => setDraft({ ...draft, transfers: e.target.value })}
+                      />
+                    </SettingField>
+
+                    <SettingField
+                      label="上傳限速（bwlimit）"
+                      hint="支援 rclone 速率語法（如 10M、500K）"
+                      spanFull
+                    >
+                      <Input
+                        value={draft.bwlimit}
+                        onChange={(e) => setDraft({ ...draft, bwlimit: e.target.value })}
+                        placeholder="例如 10M（留空不限速）"
+                      />
+                    </SettingField>
+                  </div>
                 </div>
               )}
 
               {section === "extract" && (
-                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField label="7zz 執行檔路徑" spanFull>
-                    <Input
-                      value={draft.sevenzip_path}
-                      onChange={(e) =>
-                        setDraft({ ...draft, sevenzip_path: e.target.value })
-                      }
-                    />
-                  </SettingField>
+                <div className="space-y-5">
+                  <ToolInstallCard
+                    tool="7z"
+                    title="7-Zip（7zz）模組"
+                    proxies={externalProxies}
+                    disabled={saving}
+                    onSettingsChanged={loadSettings}
+                  />
+                  <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                    <SettingField label="7zz 執行檔路徑" spanFull>
+                      <Input
+                        value={draft.sevenzip_path}
+                        onChange={(e) =>
+                          setDraft({ ...draft, sevenzip_path: e.target.value })
+                        }
+                      />
+                    </SettingField>
 
-                  <SettingField label="解壓總大小上限（bytes）">
-                    <Input
-                      type="number"
-                      value={draft.max_extract_size}
-                      onChange={(e) =>
-                        setDraft({ ...draft, max_extract_size: e.target.value })
-                      }
-                    />
-                  </SettingField>
+                    <SettingField label="解壓總大小上限（bytes）">
+                      <Input
+                        type="number"
+                        value={draft.max_extract_size}
+                        onChange={(e) =>
+                          setDraft({ ...draft, max_extract_size: e.target.value })
+                        }
+                      />
+                    </SettingField>
 
-                  <SettingField label="單包檔案數上限">
-                    <Input
-                      type="number"
-                      value={draft.max_file_count}
-                      onChange={(e) =>
-                        setDraft({ ...draft, max_file_count: e.target.value })
-                      }
-                    />
-                  </SettingField>
+                    <SettingField label="單包檔案數上限">
+                      <Input
+                        type="number"
+                        value={draft.max_file_count}
+                        onChange={(e) =>
+                          setDraft({ ...draft, max_file_count: e.target.value })
+                        }
+                      />
+                    </SettingField>
+                  </div>
                 </div>
               )}
 
               {section === "aria2" && (
-                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField label="Aria2 JSON-RPC 位址" spanFull>
-                    <Input
-                      value={draft.aria2_rpc_url}
-                      onChange={(e) =>
-                        setDraft({ ...draft, aria2_rpc_url: e.target.value })
-                      }
-                      placeholder="http://127.0.0.1:6800/jsonrpc"
-                    />
-                  </SettingField>
-
-                  <SettingField label="Aria2 RPC Secret" spanFull>
-                    <div className="flex flex-wrap items-center gap-2">
+                <div className="space-y-5">
+                  <ToolInstallCard
+                    tool="aria2"
+                    title="Aria2 模組"
+                    proxies={externalProxies}
+                    disabled={saving}
+                    onSettingsChanged={loadSettings}
+                  />
+                  <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                    <SettingField label="Aria2 JSON-RPC 位址" spanFull>
                       <Input
-                        type="password"
-                        className="flex-1"
-                        value={draft.aria2_secret}
+                        value={draft.aria2_rpc_url}
                         onChange={(e) =>
-                          setDraft({ ...draft, aria2_secret: e.target.value })
+                          setDraft({ ...draft, aria2_rpc_url: e.target.value })
                         }
-                        placeholder={
-                          settings.external?.aria2_has_secret
-                            ? "••••••••（已設定，留空保持不變）"
-                            : "選填"
-                        }
+                        placeholder="http://127.0.0.1:6800/jsonrpc"
                       />
-                      {settings.external?.aria2_has_secret && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          isDisabled={saving}
-                          onPress={clearAria2Secret}
-                        >
-                          清除密鑰
-                        </Button>
-                      )}
-                    </div>
-                  </SettingField>
+                    </SettingField>
+
+                    <SettingField label="Aria2 RPC Secret" spanFull>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input
+                          type="password"
+                          className="flex-1"
+                          value={draft.aria2_secret}
+                          onChange={(e) =>
+                            setDraft({ ...draft, aria2_secret: e.target.value })
+                          }
+                          placeholder={
+                            settings.external?.aria2_has_secret
+                              ? "••••••••（已設定，留空保持不變）"
+                              : "選填"
+                          }
+                        />
+                        {settings.external?.aria2_has_secret && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            isDisabled={saving}
+                            onPress={clearAria2Secret}
+                          >
+                            清除密鑰
+                          </Button>
+                        )}
+                      </div>
+                    </SettingField>
+                  </div>
                 </div>
               )}
 
               {section === "ytdlp" && (
-                <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField label="yt-dlp 執行檔路徑" spanFull>
-                    <Input
-                      value={draft.ytdlp_path}
-                      onChange={(e) => setDraft({ ...draft, ytdlp_path: e.target.value })}
-                      placeholder="yt-dlp"
-                    />
-                  </SettingField>
+                <div className="space-y-5">
+                  <ToolInstallCard
+                    tool="ytdlp"
+                    title="yt-dlp 模組"
+                    proxies={externalProxies}
+                    disabled={saving}
+                    onSettingsChanged={loadSettings}
+                  />
+                  <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
+                    <SettingField label="yt-dlp 執行檔路徑" spanFull>
+                      <Input
+                        value={draft.ytdlp_path}
+                        onChange={(e) => setDraft({ ...draft, ytdlp_path: e.target.value })}
+                        placeholder="yt-dlp"
+                      />
+                    </SettingField>
 
-                  <SettingField label="代理輪換清單（每行一個）" spanFull>
-                    <Textarea
-                      rows={4}
-                      className="font-mono text-xs"
-                      value={draft.ytdlp_proxies}
-                      onChange={(e) =>
-                        setDraft({ ...draft, ytdlp_proxies: e.target.value })
-                      }
-                      placeholder={"http://127.0.0.1:7890\nsocks5://127.0.0.1:1080"}
-                    />
-                  </SettingField>
+                    <SettingField label="代理輪換清單（每行一個）" spanFull>
+                      <Textarea
+                        rows={4}
+                        className="font-mono text-xs"
+                        value={draft.ytdlp_proxies}
+                        onChange={(e) =>
+                          setDraft({ ...draft, ytdlp_proxies: e.target.value })
+                        }
+                        placeholder={"http://127.0.0.1:7890\nsocks5://127.0.0.1:1080"}
+                      />
+                    </SettingField>
+                  </div>
                 </div>
               )}
 

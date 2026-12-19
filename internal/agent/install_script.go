@@ -58,13 +58,12 @@ esac
 ASSET_NAME="tg-archive-linux-${ARCH}"
 echo "    偵測到架構：linux/${ARCH}（目標產物：${ASSET_NAME}）"
 
-echo "==> [2/6] 檢查基礎依賴（curl / rclone / 7z / xvfb）..."
+echo "==> [2/6] 檢查最基礎網路工具（ca-certificates / curl；rclone、7z、aria2、Chrome 預設不安裝，按需啟用）..."
 if command -v apt-get >/dev/null 2>&1; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq || true
-  apt-get install -y -qq ca-certificates curl p7zip-full xvfb >/dev/null 2>&1 || true
-  if ! command -v rclone >/dev/null 2>&1; then
-    apt-get install -y -qq rclone >/dev/null 2>&1 || true
+  if ! command -v curl >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq || true
+    apt-get install -y -qq ca-certificates curl >/dev/null 2>&1 || true
   fi
 fi
 

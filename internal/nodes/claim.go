@@ -322,8 +322,15 @@ func (s *Service) extractRcloneINI(ctx context.Context, remotes ...string) (stri
 	if v := s.readSettingString(ctx, "upload.config_mode"); v != "" {
 		mode = v
 	}
+	rclonePath := strings.TrimSpace(s.cfg.Upload.RclonePath)
+	if v := strings.TrimSpace(s.readSettingString(ctx, "upload.rclone_path")); v != "" {
+		rclonePath = v
+	}
+	if eff, ok := external.ResolveEffectiveToolPath(external.ToolRclone, s.cfg.Storage.DataDir, rclonePath); ok {
+		rclonePath = eff
+	}
 	client, err := upload.NewClient(upload.Config{
-		Path:             s.cfg.Upload.RclonePath,
+		Path:             rclonePath,
 		Mode:             mode,
 		RcloneConfigPath: s.cfg.Upload.RcloneConfigPath,
 	})

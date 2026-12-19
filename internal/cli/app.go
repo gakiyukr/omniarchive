@@ -118,6 +118,11 @@ func (a *App) applySettingsOverrides(ctx context.Context) {
 		return 0, false
 	}
 
+	if raw, ok := vals["upload.rclone_path"]; ok {
+		if s, ok := parseStr(raw); ok && s != "" {
+			a.Cfg.Upload.RclonePath = s
+		}
+	}
 	if raw, ok := vals["upload.config_mode"]; ok {
 		if s, ok := parseStr(raw); ok && s != "" {
 			a.Cfg.Upload.ConfigMode = s

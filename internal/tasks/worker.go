@@ -25,6 +25,7 @@ import (
 	"github.com/gakiyukr/tg-archive/internal/archive"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/errcode"
+	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/metadata"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
 	"github.com/gakiyukr/tg-archive/internal/telegraph"
@@ -1016,7 +1017,7 @@ func (w *Worker) maybeUploadPhase(ctx context.Context, t *Task) error {
 		// 無上傳配置：全部到位即完成
 		return w.finalizeTask(ctx, t.ID)
 	}
-	if w.uploadCfg.Path == "" {
+	if w.effectiveUploadConfig(ctx).Path == "" {
 		return w.transitionTask(ctx, t.ID, StatusFailed,
 			"任務配置上傳但 rclone 未配置（upload.rclone_path）")
 	}
@@ -1462,6 +1463,12 @@ func (w *Worker) effectiveUploadConfig(ctx context.Context) upload.Config {
 		}
 		return strings.Trim(raw, `"`), true
 	}
+	if v, ok := read("upload.rclone_path"); ok && strings.TrimSpace(v) != "" {
+		cfg.Path = strings.TrimSpace(v)
+	}
+	if eff, ok := external.ResolveEffectiveToolPath(external.ToolRclone, w.effectiveDataDir(), cfg.Path); ok {
+		cfg.Path = eff
+	}
 	if v, ok := read("upload.config_mode"); ok && v != "" {
 		cfg.Mode = v
 	}
@@ -1482,6 +1489,43 @@ func (w *Worker) effectiveUploadConfig(ctx context.Context) upload.Config {
 		cfg.ConflictPolicy = v
 	}
 	return cfg
+}
+
+// effectiveDataDir 由暫存或下載目錄推導資料根目錄（供解析託管工具模組路徑）。
+func (w *Worker) effectiveDataDir() string {
+	if strings.TrimSpace(w.tempDir) != "" {
+		return filepath.Dir(filepath.Clean(w.tempDir))
+	}
+	if strings.TrimSpace(w.downloadsDir) != "" {
+		return filepath.Dir(filepath.Clean(w.downloadsDir))
+	}
+	if strings.TrimSpace(w.extractDir) != "" {
+		return filepath.Dir(filepath.Clean(w.extractDir))
+	}
+	return ""
+}
+
+// effectiveSevenZipPath 以 settings["extract.sevenzip_path"] 為主，並自動回退程式託管 7z 與系統 PATH。
+func (w *Worker) effectiveSevenZipPath(ctx context.Context) string {
+	bin := strings.TrimSpace(w.sevenZipPath)
+	if w.svc != nil && w.svc.db != nil {
+		var raw string
+		if err := w.svc.db.QueryRowContext(ctx,
+			"SELECT value FROM settings WHERE key = 'extract.sevenzip_path'").Scan(&raw); err == nil {
+			var v string
+			if err := json.Unmarshal([]byte(raw), &v); err == nil {
+				if strings.TrimSpace(v) != "" {
+					bin = strings.TrimSpace(v)
+				}
+			} else if s := strings.TrimSpace(strings.Trim(raw, `"`)); s != "" {
+				bin = s
+			}
+		}
+	}
+	if eff, ok := external.ResolveEffectiveToolPath(external.Tool7z, w.effectiveDataDir(), bin); ok {
+		return eff
+	}
+	return bin
 }
 
 // recordUploadAdaptiveEvent 將本次任務自動選用的 rclone 上傳參數寫入 events 表供日誌檢視。
@@ -1800,7 +1844,7 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, plan *mult
 
 	// 4. 密碼候選迭代：首輪無密碼 → wrong_password 時逐候選；其他錯誤終止（保守策略）
 	extractor := &archive.Extractor{
-		SevenZipPath:   w.sevenZipPath,
+		SevenZipPath:   w.effectiveSevenZipPath(ctx),
 		MaxExtractSize: w.maxExtractSize,
 		MaxFileCount:   w.maxFileCount,
 	}
