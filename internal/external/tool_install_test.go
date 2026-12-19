@@ -51,9 +51,7 @@ func TestToolInstallerRawAndZipAndRemove(t *testing.T) {
 	rcloneZip := buildTestZip(t, map[string][]byte{
 		"rclone-v1.69.0-linux-amd64/rclone": []byte("#!/bin/sh\necho rclone v1.69.0\n"),
 	})
-	aria2Zip := buildTestZip(t, map[string][]byte{
-		"aria2c": []byte("#!/bin/sh\necho aria2 version 1.37.0\n"),
-	})
+	aria2Raw := []byte("#!/bin/sh\necho aria2-next 3.1.5\n")
 	ytdlpRaw := []byte("#!/bin/sh\necho 2026.01.01\n")
 
 	var srv *httptest.Server
@@ -71,14 +69,15 @@ func TestToolInstallerRawAndZipAndRemove(t *testing.T) {
 			_, _ = w.Write(rcloneZip)
 		case "/rel/aria2":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tag_name": "1.37.0",
+				"tag_name": "v3.1.5",
 				"assets": []map[string]string{
-					{"name": "aria2-x86_64-linux-musl_static.zip", "browser_download_url": srv.URL + "/dl/aria2.zip"},
+					{"name": "aria2-next-3.1.5-checksums.sha256", "browser_download_url": srv.URL + "/dl/checksums.sha256"},
+					{"name": "aria2-next-3.1.5-linux-x86_64", "browser_download_url": srv.URL + "/dl/aria2-next"},
 				},
 			})
-		case "/dl/aria2.zip":
-			w.Header().Set("Content-Type", "application/zip")
-			_, _ = w.Write(aria2Zip)
+		case "/dl/aria2-next":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(aria2Raw)
 		case "/rel/ytdlp":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name": "2026.01.01",
@@ -105,7 +104,7 @@ func TestToolInstallerRawAndZipAndRemove(t *testing.T) {
 		wantVer     string
 	}{
 		{ToolRclone, "/rel/rclone", "rclone", "v1.69.0"},
-		{ToolAria2, "/rel/aria2", "aria2c", "1.37.0"},
+		{ToolAria2, "/rel/aria2", "aria2-next", "v3.1.5"},
 		{ToolYtdlp, "/rel/ytdlp", "yt-dlp", "2026.01.01"},
 	}
 

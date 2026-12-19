@@ -28,7 +28,7 @@ type ManagedAria2Status struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// ManagedAria2Daemon 管理由 tg-archive 託管啟動的本機 aria2c JSON-RPC 子進程；
+// ManagedAria2Daemon 管理由 tg-archive 託管啟動的本機 Aria2 Next（或相容 aria2c）JSON-RPC 子進程；
 // 僅監聽 127.0.0.1 並強制使用隨機 rpc-secret，隨主服務優雅關閉一併終止。
 type ManagedAria2Daemon struct {
 	mu      sync.Mutex
@@ -67,11 +67,12 @@ func (d *ManagedAria2Daemon) Status() ManagedAria2Status {
 	}
 }
 
-// Start 啟動（或重啟）託管 aria2c JSON-RPC 守護進程並等待本機埠就緒。
-func (d *ManagedAria2Daemon) Start(binPath, downloadDir, secret string, port int) (ManagedAria2Status, error) {
+// Start 啟動（或重啟）託管 Aria2 Next（相容 aria2c）JSON-RPC 守護進程並等待本機埠就緒。
+// 當執行檔為 aria2-next 且提供 stateDir 時，啟用 --state-dir 將斷點狀態獨立存放於受管目錄。
+func (d *ManagedAria2Daemon) Start(binPath, downloadDir, stateDir, secret string, port int) (ManagedAria2Status, error) {
 	binPath = strings.TrimSpace(binPath)
 	if binPath == "" {
-		return d.Status(), errors.New("external: 缺少 aria2c 執行檔路徑")
+		return d.Status(), errors.New("external: 缺少 aria2-next 執行檔路徑")
 	}
 	if port <= 0 || port > 65535 {
 		port = DefaultManagedAria2Port
@@ -80,7 +81,7 @@ func (d *ManagedAria2Daemon) Start(binPath, downloadDir, secret string, port int
 		downloadDir = os.TempDir()
 	}
 	if err := os.MkdirAll(downloadDir, 0o750); err != nil {
-		return d.Status(), fmt.Errorf("external: 建立 Aria2 下載目錄失敗: %w", err)
+		return d.Status(), fmt.Errorf("external: 建立 Aria2 Next 下載目錄失敗: %w", err)
 	}
 
 	// 若先前已有託管進程在跑，先安全停止再重啟，避免埠口衝突
@@ -100,6 +101,13 @@ func (d *ManagedAria2Daemon) Start(binPath, downloadDir, secret string, port int
 		"--console-log-level=warn",
 		"--summary-interval=0",
 	}
+	if strings.Contains(strings.ToLower(filepath.Base(binPath)), "aria2-next") && strings.TrimSpace(stateDir) != "" {
+		if err := os.MkdirAll(stateDir, 0o750); err != nil {
+			cancel()
+			return d.Status(), fmt.Errorf("external: 建立 Aria2 Next 狀態目錄失敗: %w", err)
+		}
+		args = append(args, "--state-dir="+filepath.Clean(stateDir))
+	}
 	if s := strings.TrimSpace(secret); s != "" {
 		args = append(args, "--rpc-secret="+s)
 	}
@@ -111,7 +119,7 @@ func (d *ManagedAria2Daemon) Start(binPath, downloadDir, secret string, port int
 		d.mu.Lock()
 		d.lastErr = err.Error()
 		d.mu.Unlock()
-		return d.Status(), fmt.Errorf("external: 啟動託管 aria2c 失敗: %w", err)
+		return d.Status(), fmt.Errorf("external: 啟動託管 Aria2 Next 失敗: %w", err)
 	}
 
 	rpcURL := fmt.Sprintf("http://127.0.0.1:%d/jsonrpc", port)
@@ -125,7 +133,7 @@ func (d *ManagedAria2Daemon) Start(binPath, downloadDir, secret string, port int
 	d.mu.Unlock()
 
 	if d.log != nil {
-		d.log.Info("託管 Aria2 RPC 守護進程已啟動", "pid", cmd.Process.Pid, "rpc_url", rpcURL)
+		d.log.Info("託管 Aria2 Next RPC 守護進程已啟動", "bin", filepath.Base(binPath), "pid", cmd.Process.Pid, "rpc_url", rpcURL)
 	}
 
 	// 背景監控退出並自動更新狀態
@@ -138,7 +146,7 @@ func (d *ManagedAria2Daemon) Start(binPath, downloadDir, secret string, port int
 			d.cmd = nil
 			d.cancel = nil
 			if err != nil && !errors.Is(ctx.Err(), context.Canceled) {
-				d.lastErr = fmt.Sprintf("aria2c 已退出: %v", err)
+				d.lastErr = fmt.Sprintf("Aria2 Next 已退出: %v", err)
 			}
 		}
 		d.mu.Unlock()
@@ -154,7 +162,7 @@ func (d *ManagedAria2Daemon) Start(binPath, downloadDir, secret string, port int
 			return d.Status(), nil
 		}
 		if !d.Status().Running {
-			return d.Status(), fmt.Errorf("external: 託管 aria2c 啟動後立即退出（%s）", d.Status().Error)
+			return d.Status(), fmt.Errorf("external: 託管 Aria2 Next 啟動後立即退出（%s）", d.Status().Error)
 		}
 		time.Sleep(150 * time.Millisecond)
 	}

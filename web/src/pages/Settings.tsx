@@ -74,7 +74,7 @@ const SECTIONS: { key: SectionKey; label: string }[] = [
   { key: "extract", label: "解壓（7zz）" },
   { key: "proxy", label: "外部下載代理" },
   { key: "mediafire", label: "MediaFire" },
-  { key: "aria2", label: "Aria2" },
+  { key: "aria2", label: "Aria2 Next" },
   { key: "ytdlp", label: "yt-dlp" },
   { key: "telegram", label: "Telegram 憑證" },
 ];
@@ -953,13 +953,13 @@ export default function SettingsPage() {
                 <div className="space-y-5">
                   <ToolInstallCard
                     tool="aria2"
-                    title="Aria2 模組"
+                    title="Aria2 Next 模組"
                     proxies={externalProxies}
                     disabled={saving}
                     onSettingsChanged={loadSettings}
                   />
                   <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                    <SettingField label="Aria2 JSON-RPC 位址" spanFull>
+                    <SettingField label="Aria2 Next JSON-RPC 位址" spanFull>
                       <Input
                         value={draft.aria2_rpc_url}
                         onChange={(e) =>
@@ -969,7 +969,7 @@ export default function SettingsPage() {
                       />
                     </SettingField>
 
-                    <SettingField label="Aria2 RPC Secret" spanFull>
+                    <SettingField label="Aria2 Next RPC Secret" spanFull>
                       <div className="flex flex-wrap items-center gap-2">
                         <Input
                           type="password"

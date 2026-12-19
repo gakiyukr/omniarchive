@@ -172,7 +172,7 @@ export default function ExternalDownload({
     });
 
     const useExtract = kind !== "ytdlp" && extract;
-    const useProxy = kind !== "aria2";
+    const useProxy = true;
 
     setBusy(true);
     try {
@@ -223,8 +223,8 @@ export default function ExternalDownload({
       placeholder: "https://example.com/file.zip | custom_name.zip",
     },
     aria2: {
-      label: "磁力連結或直鏈（每行一個）",
-      placeholder: "magnet:?xt=urn:btih:...\nhttps://example.com/archive.7z",
+      label: "Aria2 Next 連結（每行一個，支援 HTTP(S) / Magnet / ED2K / HLS）",
+      placeholder: "magnet:?xt=urn:btih:...\ned2k://|file|...\nhttps://example.com/archive.7z",
     },
   };
 
@@ -241,7 +241,7 @@ export default function ExternalDownload({
             { value: "mediafire", label: "MediaFire（單檔 / 資料夾解析與下載）" },
             { value: "ytdlp", label: "yt-dlp（YouTube / B站 / X 等千站音視頻）" },
             { value: "direct_link", label: "安全 HTTP 直鏈（支援 JS 插件展開）" },
-            { value: "aria2", label: "Aria2 JSON-RPC（磁力連結 / 直鏈）" },
+            { value: "aria2", label: "Aria2 Next JSON-RPC（磁力 / ED2K / HLS / 直鏈）" },
           ]}
         />
       </Field>
@@ -279,15 +279,13 @@ export default function ExternalDownload({
             </div>
           )}
 
-          {kind !== "aria2" && (
-            <ProxyModeField
-              value={proxyMode}
-              onChange={setProxyMode}
-              proxies={proxies}
-              proxyID={proxyID}
-              onProxyIDChange={setProxyID}
-            />
-          )}
+          <ProxyModeField
+            value={proxyMode}
+            onChange={setProxyMode}
+            proxies={proxies}
+            proxyID={proxyID}
+            onProxyIDChange={setProxyID}
+          />
 
           {kind === "ytdlp" && (
             <div className="grid gap-3 rounded-xl border border-line bg-panel2/40 p-3.5 sm:grid-cols-2">

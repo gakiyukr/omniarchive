@@ -192,27 +192,26 @@ var toolSpecs = map[string]toolSpec{
 		destBinaryName:   "7zz",
 	},
 	ToolAria2: {
-		label:          "Aria2 (aria2c)",
-		repo:           "abcfy2/aria2-static-build",
-		lookCandidates: []string{"aria2c"},
+		label:          "Aria2 Next (aria2-next)",
+		repo:           "AnInsomniacy/aria2-next",
+		lookCandidates: []string{"aria2-next", "aria2c"},
 		versionArgs:    []string{"--version"},
 		matchAsset: func(name, goarch string) bool {
 			low := strings.ToLower(name)
-			if !strings.HasSuffix(low, ".zip") || !strings.Contains(low, "linux") {
+			if !strings.HasPrefix(low, "aria2-next-") || strings.Contains(low, "checksum") || strings.HasSuffix(low, ".sha256") || strings.HasSuffix(low, ".exe") {
 				return false
 			}
 			switch goarch {
 			case "amd64":
-				return strings.Contains(low, "x86_64") || strings.Contains(low, "amd64")
+				return strings.HasSuffix(low, "-linux-x86_64") || strings.HasSuffix(low, "-linux-amd64")
 			case "arm64":
-				return strings.Contains(low, "aarch64") || strings.Contains(low, "arm64")
+				return strings.HasSuffix(low, "-linux-aarch64") || strings.HasSuffix(low, "-linux-arm64")
 			default:
 				return false
 			}
 		},
-		extractKind:      "zip",
-		binaryCandidates: []string{"aria2c"},
-		destBinaryName:   "aria2c",
+		extractKind:    "raw",
+		destBinaryName: "aria2-next",
 	},
 	ToolYtdlp: {
 		label:          "yt-dlp",

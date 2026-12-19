@@ -147,10 +147,10 @@ export function ToolInstallCard({
     try {
       const st = await api.post<ToolStatusView>("/api/settings/tools/aria2/daemon", { action });
       setStatus(st);
-      notify.success(action === "start" ? "託管 Aria2 RPC 已啟動" : "託管 Aria2 RPC 已停止");
+      notify.success(action === "start" ? "託管 Aria2 Next RPC 已啟動" : "託管 Aria2 Next RPC 已停止");
       onSettingsChanged?.();
     } catch (e: any) {
-      notify.error(e.message || "操作 Aria2 RPC 失敗");
+      notify.error(e.message || "操作 Aria2 Next RPC 失敗");
     } finally {
       setDaemonBusy(false);
     }

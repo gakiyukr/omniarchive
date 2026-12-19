@@ -8,7 +8,7 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
   transfer: "跨雲互傳",
   ytdlp: "yt-dlp 音視頻",
   direct_link: "HTTP 直鏈",
-  aria2: "Aria2 下載",
+  aria2: "Aria2 Next 下載",
   mediafire: "MediaFire 下載",
   local_process: "本地解壓／上傳",
 };

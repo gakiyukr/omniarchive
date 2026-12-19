@@ -117,7 +117,7 @@ func (s *Server) ensureManagedAria2Running(ctx context.Context) (external.Manage
 	dataDir := s.chromeDataDir()
 	binPath, ok := external.ResolveEffectiveToolPath(external.ToolAria2, dataDir, "")
 	if !ok || strings.TrimSpace(binPath) == "" {
-		return s.aria2DaemonMgr().Status(), errors.New("尚未安裝 aria2c，請先點「一鍵安裝」")
+		return s.aria2DaemonMgr().Status(), errors.New("尚未安裝 Aria2 Next，請先點「一鍵安裝並自動配置」")
 	}
 
 	secret := s.readAria2SecretPlain(ctx)
@@ -131,8 +131,9 @@ func (s *Server) ensureManagedAria2Running(ctx context.Context) (external.Manage
 	if s.cfg != nil && strings.TrimSpace(s.cfg.Paths.Downloads) != "" {
 		dlDir = s.cfg.Paths.Downloads
 	}
+	stateDir := filepath.Join(external.ToolManagedDir(dataDir, external.ToolAria2), "state")
 
-	st, err := s.aria2DaemonMgr().Start(binPath, dlDir, secret, external.DefaultManagedAria2Port)
+	st, err := s.aria2DaemonMgr().Start(binPath, dlDir, stateDir, secret, external.DefaultManagedAria2Port)
 	if err != nil {
 		return st, err
 	}
@@ -248,10 +249,10 @@ func (s *Server) applyInstalledToolSettings(ctx context.Context, tool, execPath 
 		return err
 	}
 
-	// Aria2 安裝完成後自動補齊密鑰並拉起本機託管 RPC 守護進程
+	// Aria2 Next 安裝完成後自動補齊密鑰並拉起本機託管 RPC 守護進程
 	if tool == external.ToolAria2 {
 		if _, err := s.ensureManagedAria2Running(ctx); err != nil {
-			return fmt.Errorf("aria2c 已安裝但啟動託管 RPC 失敗: %w", err)
+			return fmt.Errorf("Aria2 Next 已安裝但啟動託管 RPC 失敗: %w", err)
 		}
 	}
 	return nil

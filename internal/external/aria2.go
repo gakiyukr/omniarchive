@@ -12,11 +12,12 @@ import (
 	"time"
 )
 
-// Aria2Client 封裝 Aria2 JSON-RPC 2.0 介面，支援直鏈與磁力連結下載並輪詢進度。
+// Aria2Client 封裝 Aria2 Next（相容標準 Aria2）JSON-RPC 2.0 介面，
+// 支援 HTTP/HTTPS、SFTP、磁力連結、ED2K 與 HLS/DASH 下載並輪詢進度。
 type Aria2Client struct {
 	RPCURL   string // 例如 http://127.0.0.1:6800/jsonrpc
-	Secret   string // Aria2 rpc-secret（可空）
-	ProxyURL string // 選填：僅 http/https 代理會轉為 Aria2 all-proxy（Aria2 不支援 socks5）
+	Secret   string // Aria2 Next rpc-secret（可空）
+	ProxyURL string // 選填：支援 http/https/socks5/socks5h（轉為 all-proxy）
 	HTTP     *http.Client
 }
 
@@ -122,7 +123,10 @@ func (c *Aria2Client) AddAndWait(ctx context.Context, uri, outputDir string, onP
 	}
 	if p := strings.TrimSpace(c.ProxyURL); p != "" {
 		lower := strings.ToLower(p)
-		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if strings.HasPrefix(lower, "http://") ||
+			strings.HasPrefix(lower, "https://") ||
+			strings.HasPrefix(lower, "socks5://") ||
+			strings.HasPrefix(lower, "socks5h://") {
 			opts["all-proxy"] = p
 		}
 	}

@@ -62,7 +62,7 @@ echo "── 可選依賴模組檢查 ──"
 echo "rclone / 7zz / aria2 / yt-dlp / Chrome 預設不隨安裝腳本自動安裝，皆可於啟動後在 Web「設定」頁一鍵安裝。"
 command -v rclone >/dev/null || echo "  · rclone：未預裝（可於 Web「設定 → rclone 上傳」一鍵安裝）"
 command -v 7zz >/dev/null || command -v 7z >/dev/null || echo "  · 7z：未預裝（可於 Web「設定 → 壓縮包解壓」一鍵安裝）"
-command -v aria2c >/dev/null || echo "  · aria2：未預裝（可於 Web「設定 → Aria2 RPC」一鍵安裝並自動啟動）"
+command -v aria2-next >/dev/null || command -v aria2c >/dev/null || echo "  · Aria2 Next：未預裝（可於 Web「設定 → Aria2 Next」一鍵安裝並自動啟動）"
 command -v yt-dlp >/dev/null || echo "  · yt-dlp：未預裝（可於 Web「設定 → yt-dlp」一鍵安裝）"
 
 echo ""
