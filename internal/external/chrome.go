@@ -555,9 +555,15 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 		chromedp.CombinedOutput(output),
 	)
 	if !opt.Headless {
-		// 有頭模式：Turnstile 的風險評估對真實窗口較寬鬆。Xvfb 提供虛擬顯示，
-		// 缺少時 chromedp 以 ErrNoDisplay 明確失敗而不會退回無頭。
-		allocOpts = append(allocOpts, chromedp.VisibleWindow)
+		// 有頭模式：由 startChromeDisplay 啟動 Xvfb 並經 chromedp.Env 傳入 DISPLAY。
+		// 不使用 chromedp.VisibleWindow，因其內部 checkDisplay() 只查父行程 os.Getenv("DISPLAY")，
+		// 會無視 chromedp.Env 注入的 DISPLAY 而誤報 ErrNoDisplay；改以等價旗標關閉無頭模式。
+		allocOpts = append(allocOpts,
+			chromedp.Flag("headless", false),
+			chromedp.Flag("hide-scrollbars", false),
+			chromedp.Flag("mute-audio", false),
+			chromedp.Flag("start-maximized", true),
+		)
 	}
 	if len(envVars) > 0 {
 		allocOpts = append(allocOpts, chromedp.Env(envVars...))
