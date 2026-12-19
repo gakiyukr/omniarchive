@@ -18,6 +18,7 @@ import (
 
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/tg-archive/internal/errcode"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
 	"github.com/gakiyukr/tg-archive/internal/telegraph"
 )
@@ -243,6 +244,7 @@ type Task struct {
 	// LeaseUntil 為子節點持有此任務的租約截止時間（UTC 毫秒；0 = 本機或未租用）。
 	LeaseUntil  int64  `json:"lease_until,omitempty"`
 	Error       string `json:"error"`
+	ErrorCode   string `json:"error_code,omitempty"`
 	Attempts         int    `json:"attempts"`
 	CreatedAt        int64  `json:"created_at"`
 	StartedAt        int64  `json:"started_at"`
@@ -276,6 +278,7 @@ type Item struct {
 	// 不代表下載進度更新次數（後者可能高達數十次，沒有可讀語意）。
 	Attempts     int    `json:"attempts"`
 	Error        string `json:"error"`
+	ErrorCode    string `json:"error_code,omitempty"`
 	MetadataJSON string `json:"metadata_json,omitempty"`
 }
 
@@ -593,7 +596,7 @@ func (s *Service) Get(ctx context.Context, id int64) (*Task, error) {
 		config, COALESCE(fingerprint,''),
 		total_items, done_items, failed_items, total_bytes, done_bytes,
 		COALESCE(account_id,0), COALESCE(assigned_node_id,''), COALESCE(lease_until,0),
-		COALESCE(error,''), attempts, created_at, COALESCE(started_at,0), COALESCE(completed_at,0)
+		COALESCE(error,''), COALESCE(error_code,''), attempts, created_at, COALESCE(started_at,0), COALESCE(completed_at,0)
 		FROM tasks WHERE id = ?`, id)
 
 	var (
@@ -607,7 +610,7 @@ func (s *Service) Get(ctx context.Context, id int64) (*Task, error) {
 		&cfgJSON, &t.Fingerprint,
 		&t.TotalItems, &t.DoneItems, &t.FailedItems, &t.TotalBytes, &t.DoneBytes,
 		&t.AccountID, &t.AssignedNodeID, &t.LeaseUntil,
-		&t.Error, &t.Attempts, &t.CreatedAt, &t.StartedAt, &t.CompletedAt)
+		&t.Error, &t.ErrorCode, &t.Attempts, &t.CreatedAt, &t.StartedAt, &t.CompletedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -616,6 +619,9 @@ func (s *Service) Get(ctx context.Context, id int64) (*Task, error) {
 	}
 	t.Type = TaskType(typeStr)
 	t.Status = Status(statusStr)
+	if t.Error != "" && t.ErrorCode == "" {
+		t.ErrorCode = string(errcode.ClassifyMessage(t.Error, t.Phase))
+	}
 	_ = json.Unmarshal([]byte(cfgJSON), &t.Config)
 	t.UploadedItems, t.UploadTotalItems = s.uploadCounters(ctx, t.ID)
 	return &t, nil
@@ -648,7 +654,7 @@ func (s *Service) List(ctx context.Context, status, taskType string) ([]Task, er
 		id, type, COALESCE(peer_type,''), COALESCE(peer_id,0), title, status, COALESCE(phase,''),
 		total_items, done_items, failed_items, total_bytes, done_bytes,
 		COALESCE(account_id,0), COALESCE(assigned_node_id,''), COALESCE(lease_until,0),
-		COALESCE(error,''), attempts, created_at, COALESCE(started_at,0), COALESCE(completed_at,0)
+		COALESCE(error,''), COALESCE(error_code,''), attempts, created_at, COALESCE(started_at,0), COALESCE(completed_at,0)
 		FROM tasks`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -671,11 +677,14 @@ func (s *Service) List(ctx context.Context, status, taskType string) ([]Task, er
 		if err := rows.Scan(&t.ID, &typeStr, &t.PeerType, &t.PeerID, &t.Title, &statusStr, &t.Phase,
 			&t.TotalItems, &t.DoneItems, &t.FailedItems, &t.TotalBytes, &t.DoneBytes,
 			&t.AccountID, &t.AssignedNodeID, &t.LeaseUntil,
-			&t.Error, &t.Attempts, &t.CreatedAt, &t.StartedAt, &t.CompletedAt); err != nil {
+			&t.Error, &t.ErrorCode, &t.Attempts, &t.CreatedAt, &t.StartedAt, &t.CompletedAt); err != nil {
 			return nil, err
 		}
 		t.Type = TaskType(typeStr)
 		t.Status = Status(statusStr)
+		if t.Error != "" && t.ErrorCode == "" {
+			t.ErrorCode = string(errcode.ClassifyMessage(t.Error, t.Phase))
+		}
 		result = append(result, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -705,7 +714,7 @@ func (s *Service) Items(ctx context.Context, taskID int64, status string) ([]Ite
 		COALESCE(source_url,''),
 		status, COALESCE(skip_reason,''), COALESCE(local_path,''), COALESCE(part_offset,0),
 		COALESCE(archive_format,''), format_mismatch, COALESCE(extracted_dir,''), COALESCE(content_hash,''),
-		attempts, COALESCE(error,''), COALESCE(metadata_json,'')
+		attempts, COALESCE(error,''), COALESCE(error_code,''), COALESCE(metadata_json,'')
 		FROM task_items WHERE task_id = ? AND (? = '' OR status = ?)
 		ORDER BY message_id`, taskID, status, status)
 	if err != nil {
@@ -724,13 +733,28 @@ func (s *Service) Items(ctx context.Context, taskID int64, status string) ([]Ite
 			&it.SourceURL,
 			&itStatus, &it.SkipReason, &it.LocalPath, &it.PartOffset,
 			&it.ArchiveFormat, &it.FormatMismatch, &it.ExtractedDir, &it.ContentHash,
-			&it.Attempts, &it.Error, &it.MetadataJSON); err != nil {
+			&it.Attempts, &it.Error, &it.ErrorCode, &it.MetadataJSON); err != nil {
 			return nil, err
 		}
 		it.Status = ItemStatus(itStatus)
+		if it.Error != "" && it.ErrorCode == "" {
+			it.ErrorCode = string(errcode.ClassifyMessage(it.Error, domainOfItemStatus(it.Status)))
+		}
 		result = append(result, it)
 	}
 	return result, rows.Err()
+}
+
+// domainOfItemStatus 依項目狀態推斷錯誤分類領域提示（供自動歸類精準命中階段錯誤碼）。
+func domainOfItemStatus(st ItemStatus) string {
+	switch st {
+	case ItemFailedEX, ItemExtracting:
+		return "extract"
+	case ItemFailedUP, ItemUploading:
+		return "upload"
+	default:
+		return "download"
+	}
 }
 
 // ItemStatus 重載式更新單一項目狀態與相關欄位（worker 執行路徑）。
@@ -743,11 +767,18 @@ type ItemUpdate struct {
 	ExtractedDir  string
 	ContentHash   string
 	Error         string
+	ErrorCode     string
 }
 
 // UpdateItem 更新項目狀態與欄位（含部分更新語意：零值欄位不覆寫既有值）。
 func (s *Service) UpdateItem(ctx context.Context, itemID int64, u ItemUpdate) error {
 	now := time.Now().UnixMilli()
+	ec := strings.TrimSpace(u.ErrorCode)
+	if u.Error == "" {
+		ec = ""
+	} else if ec == "" {
+		ec = string(errcode.ClassifyMessage(u.Error, domainOfItemStatus(u.Status)))
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE task_items SET
 		status = ?,
 		skip_reason = CASE WHEN ? <> '' THEN ? ELSE skip_reason END,
@@ -756,6 +787,7 @@ func (s *Service) UpdateItem(ctx context.Context, itemID int64, u ItemUpdate) er
 		extracted_dir = CASE WHEN ? <> '' THEN ? ELSE extracted_dir END,
 		content_hash = CASE WHEN ? <> '' THEN ? ELSE content_hash END,
 		error = ?,
+		error_code = ?,
 		updated_at = ?
 		WHERE id = ?`,
 		string(u.Status),
@@ -764,7 +796,7 @@ func (s *Service) UpdateItem(ctx context.Context, itemID int64, u ItemUpdate) er
 		u.HasPartOffset, u.PartOffset,
 		u.ExtractedDir, u.ExtractedDir,
 		u.ContentHash, u.ContentHash,
-		u.Error, now, itemID)
+		u.Error, ec, now, itemID)
 	if err != nil {
 		return fmt.Errorf("更新任務項目失敗: %w", err)
 	}
@@ -817,12 +849,31 @@ func (s *Service) transition(ctx context.Context, id int64, onlyFrom Status, to 
 			phase = PhaseOfStatus(t.Status)
 		}
 
+		// 計算任務級標準錯誤碼：若為失敗匯總訊息，優先繼承第一個失敗項目的精準錯誤碼（如密碼錯／限流／代理異常），
+		// 方便外部自動化直接依據任務層級 error_code 決策斷點續傳或處置動作。
+		errCode := ""
+		if errMsg != "" {
+			c := errcode.ClassifyMessage(errMsg, phase)
+			if to == StatusFailed && (c == errcode.TaskPartialFailed || c == errcode.SysInternal) {
+				if root := s.firstFailedItemErrorCode(ctx, id); root != "" {
+					c = root
+				}
+			}
+			errCode = string(c)
+		}
+
+		clearErr := to == StatusCompleted
 		res, err := s.db.ExecContext(ctx, `UPDATE tasks SET
-			status = ?, phase = ?, error = CASE WHEN ? <> '' THEN ? ELSE error END,
+			status = ?, phase = ?,
+			error = CASE WHEN ? THEN '' WHEN ? <> '' THEN ? ELSE error END,
+			error_code = CASE WHEN ? THEN '' WHEN ? <> '' THEN ? ELSE error_code END,
 			started_at = ?, completed_at = CASE WHEN ? > 0 THEN ? ELSE completed_at END,
 			updated_at = ?
 			WHERE id = ? AND status = ?`,
-			string(to), phase, errMsg, errMsg, startedAt, completed, completed, now,
+			string(to), phase,
+			clearErr, errMsg, errMsg,
+			clearErr, errCode, errCode,
+			startedAt, completed, completed, now,
 			id, string(t.Status))
 		if err != nil {
 			return fmt.Errorf("更新任務狀態失敗: %w", err)
@@ -836,7 +887,7 @@ func (s *Service) transition(ctx context.Context, id int64, onlyFrom Status, to 
 		}
 
 		// 狀態變化寫入事件流（SSE / 日誌頁共用；架構 §5.6 events 表）
-		s.recordEvent(ctx, id, to, errMsg)
+		s.recordEvent(ctx, id, to, errMsg, errCode)
 		if s.transitionHook != nil && (to == StatusCompleted || to == StatusFailed || to == StatusPaused) {
 			if latest, gerr := s.Get(context.WithoutCancel(ctx), id); gerr == nil {
 				s.transitionHook(latest, to, errMsg)
@@ -847,13 +898,50 @@ func (s *Service) transition(ctx context.Context, id int64, onlyFrom Status, to 
 	return fmt.Errorf("%w: 任務 %d 狀態被其他操作頻繁變更", ErrInvalidTransition, id)
 }
 
+// firstFailedItemErrorCode 查詢該任務第一個失敗項目（或失敗上傳）的標準錯誤碼，供任務層級繼承根因。
+func (s *Service) firstFailedItemErrorCode(ctx context.Context, taskID int64) errcode.Code {
+	var code, msg, st string
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(error_code,''), COALESCE(error,''), status
+		FROM task_items
+		WHERE task_id = ? AND (status LIKE 'failed_%' OR COALESCE(error,'') <> '')
+		ORDER BY id ASC LIMIT 1`, taskID).Scan(&code, &msg, &st)
+	if err == nil {
+		if code != "" && errcode.IsValid(errcode.Code(code)) {
+			return errcode.Code(code)
+		}
+		if msg != "" {
+			return errcode.ClassifyMessage(msg, domainOfItemStatus(ItemStatus(st)))
+		}
+	}
+	var upCode, upMsg string
+	if uerr := s.db.QueryRowContext(ctx, `SELECT COALESCE(error_code,''), COALESCE(error,'')
+		FROM uploads WHERE task_id = ? AND status = 'failed' ORDER BY id DESC LIMIT 1`, taskID).
+		Scan(&upCode, &upMsg); uerr == nil {
+		if upCode != "" && errcode.IsValid(errcode.Code(upCode)) {
+			return errcode.Code(upCode)
+		}
+		if upMsg != "" {
+			return errcode.ClassifyMessage(upMsg, "upload")
+		}
+	}
+	return ""
+}
+
 // recordEvent 寫入任務狀態變化事件；事件寫入失敗不影響狀態轉移本身。
-func (s *Service) recordEvent(ctx context.Context, taskID int64, to Status, errMsg string) {
+func (s *Service) recordEvent(ctx context.Context, taskID int64, to Status, errMsg, errCode string) {
 	level := "info"
-	data := map[string]string{"status": string(to)}
+	data := map[string]any{"status": string(to)}
 	if errMsg != "" {
 		level = "error"
 		data["error"] = errMsg
+		code := errcode.Code(strings.TrimSpace(errCode))
+		if !errcode.IsValid(code) {
+			code = errcode.ClassifyMessage(errMsg, PhaseOfStatus(to))
+		}
+		meta := errcode.MetaOf(code)
+		data["error_code"] = string(meta.Code)
+		data["retryable"] = meta.Retryable
+		data["resume_action"] = string(meta.ResumeAction)
 	}
 	b, _ := json.Marshal(data)
 	payload := string(b)
@@ -884,7 +972,7 @@ func (s *Service) Claim(ctx context.Context, id int64) (Status, bool, error) {
 			return "", false, err
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
-			s.recordEvent(ctx, id, StatusUploading, "")
+			s.recordEvent(ctx, id, StatusUploading, "", "")
 			return StatusUploading, true, nil
 		}
 		return "", false, nil
@@ -913,7 +1001,7 @@ func (s *Service) Claim(ctx context.Context, id int64) (Status, bool, error) {
 		return "", false, err
 	}
 	if n == 1 {
-		s.recordEvent(ctx, id, start, "")
+		s.recordEvent(ctx, id, start, "", "")
 	}
 	return start, n == 1, nil
 }
@@ -955,7 +1043,7 @@ func (s *Service) Resume(ctx context.Context, id int64) error {
 	}
 	now := time.Now().UnixMilli()
 	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET
-		status = 'pending', phase = '', error = '', config = ?,
+		status = 'pending', phase = '', error = '', error_code = '', config = ?,
 		assigned_node_id = '', lease_until = 0, updated_at = ?
 		WHERE id = ? AND status = 'paused'`, string(cfgJSON), now, id)
 	if err != nil {
@@ -966,7 +1054,7 @@ func (s *Service) Resume(ctx context.Context, id int64) error {
 	} else if n != 1 {
 		return fmt.Errorf("%w: 任務狀態已變更，無法恢復", ErrInvalidTransition)
 	}
-	s.recordEvent(ctx, id, StatusPending, "")
+	s.recordEvent(ctx, id, StatusPending, "", "")
 	return nil
 }
 
@@ -1107,6 +1195,7 @@ func (s *Service) RetryWithOptions(ctx context.Context, id int64, opt RetryOptio
 			END,
 			attempts = attempts + 1,
 			error = '',
+			error_code = '',
 			updated_at = ?
 			WHERE task_id = ?
 			  AND (status IN ('failed_dl','failed_ex','failed_up','downloading','extracting','uploading')
@@ -1117,7 +1206,7 @@ func (s *Service) RetryWithOptions(ctx context.Context, id int64, opt RetryOptio
 		}
 
 		res, err := tx.ExecContext(ctx, `UPDATE tasks SET
-			status = 'pending', phase = '', error = '', config = ?,
+			status = 'pending', phase = '', error = '', error_code = '', config = ?,
 			assigned_node_id = '', lease_until = 0,
 			attempts = attempts + 1, updated_at = ?
 			WHERE id = ? AND `+taskStatusCond, string(cfgJSON), now, id)
@@ -1176,7 +1265,7 @@ func (s *Service) RetryUploadItem(ctx context.Context, uploadID int64) error {
 	now := time.Now().UnixMilli()
 	return s.db.WithTx(func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx,
-			"UPDATE task_items SET status = 'uploading', error = '', updated_at = ? WHERE id = ? AND task_id = ?",
+			"UPDATE task_items SET status = 'uploading', error = '', error_code = '', updated_at = ? WHERE id = ? AND task_id = ?",
 			now, itemID, taskID)
 		if err != nil {
 			return err
@@ -1185,7 +1274,7 @@ func (s *Service) RetryUploadItem(ctx context.Context, uploadID int64) error {
 			return ErrNotFound
 		}
 		res, err = tx.ExecContext(ctx,
-			"UPDATE tasks SET status = 'pending', phase = '', error = '', config = ?, assigned_node_id = '', lease_until = 0, updated_at = ? WHERE id = ? AND status IN ('failed','cancelled')",
+			"UPDATE tasks SET status = 'pending', phase = '', error = '', error_code = '', config = ?, assigned_node_id = '', lease_until = 0, updated_at = ? WHERE id = ? AND status IN ('failed','cancelled')",
 			string(cfgJSON), now, taskID)
 		if err != nil {
 			return err
@@ -1243,26 +1332,36 @@ func (s *Service) RecoverForRestart(ctx context.Context) (int, error) {
 				WHEN status IN ('downloading','extracting','uploading') THEN 'recovered after restart'
 				ELSE error
 			END,
+			error_code = CASE
+				WHEN status IN ('downloading','extracting','uploading') THEN ?
+				ELSE error_code
+			END,
 			updated_at = ?
 			WHERE status IN ('downloading','extracting','uploading')
-			  AND task_id IN (SELECT id FROM tasks WHERE COALESCE(assigned_node_id,'') = '')`, now); err != nil {
+			  AND task_id IN (SELECT id FROM tasks WHERE COALESCE(assigned_node_id,'') = '')`,
+			string(errcode.SysRestarted), now); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE uploads SET
 			status = 'failed',
 			error = 'recovered after restart',
+			error_code = ?,
 			updated_at = ?
 			WHERE status = 'uploading'
-			  AND task_id IN (SELECT id FROM tasks WHERE COALESCE(assigned_node_id,'') = '')`, now); err != nil {
+			  AND task_id IN (SELECT id FROM tasks WHERE COALESCE(assigned_node_id,'') = '')`,
+			string(errcode.SysRestarted), now); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE tasks SET
 			status = 'pending', phase = '',
 			error = CASE WHEN status IN ('scanning','downloading','extracting','uploading')
 				THEN 'recovered after restart' ELSE error END,
+			error_code = CASE WHEN status IN ('scanning','downloading','extracting','uploading')
+				THEN ? ELSE error_code END,
 			updated_at = ?
 			WHERE status IN ('scanning','downloading','extracting','uploading')
-			  AND COALESCE(assigned_node_id,'') = ''`, now)
+			  AND COALESCE(assigned_node_id,'') = ''`,
+			string(errcode.SysRestarted), now)
 		return err
 	})
 	if err != nil {

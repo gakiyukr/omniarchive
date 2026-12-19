@@ -464,7 +464,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET
 			status = 'paused', phase = '', assigned_node_id = '', lease_until = 0,
-			error = '原執行子節點已被移除，任務已暫停', updated_at = ?
+			error = '原執行子節點已被移除，任務已暫停', error_code = 'TGA-NODE-3006', updated_at = ?
 			WHERE assigned_node_id = ? AND status IN ('scanning','downloading','extracting','uploading')`,
 			now, id); err != nil {
 			return err
@@ -634,6 +634,7 @@ func (s *Service) ReclaimExpiredLeases(ctx context.Context) {
 				res, err = tx.ExecContext(ctx, `UPDATE tasks SET
 					status = 'paused', lease_until = 0,
 					error = '原執行子節點離線；任務設為保留本機檔案，請待節點恢復後繼續',
+					error_code = 'TGA-NODE-3003',
 					updated_at = ?
 					WHERE id = ? AND assigned_node_id = ?
 					  AND status IN ('scanning','downloading','extracting','uploading')
@@ -643,6 +644,7 @@ func (s *Service) ReclaimExpiredLeases(ctx context.Context) {
 				res, err = tx.ExecContext(ctx, `UPDATE tasks SET
 					status = 'pending', phase = '', assigned_node_id = '', lease_until = 0,
 					error = '原執行子節點離線，已自動回收重派',
+					error_code = 'TGA-NODE-3003',
 					updated_at = ?
 					WHERE id = ? AND assigned_node_id = ?
 					  AND status IN ('scanning','downloading','extracting','uploading')

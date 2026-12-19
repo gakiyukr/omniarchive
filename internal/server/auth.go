@@ -169,8 +169,7 @@ func (s *Server) revokeAllSessions() error {
 func (s *Server) requireAuth(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := s.lookupSession(r); err != nil {
-			w.WriteHeader(http.StatusUnauthorized)
-			writeJSON(w, map[string]any{"error": map[string]string{"code": "UNAUTHORIZED", "message": "未認證或會話已失效"}})
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "未認證或會話已失效")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -184,14 +183,12 @@ func (s *Server) requireAuthCSRF(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec, err := s.lookupSession(r)
 		if err != nil {
-			w.WriteHeader(http.StatusUnauthorized)
-			writeJSON(w, map[string]any{"error": map[string]string{"code": "UNAUTHORIZED", "message": "未認證或會話已失效"}})
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "未認證或會話已失效")
 			return
 		}
 		token := r.Header.Get(csrfHeader)
 		if token == "" || !constantTimeEqual(token, rec.CSRFToken) {
-			w.WriteHeader(http.StatusForbidden)
-			writeJSON(w, map[string]any{"error": map[string]string{"code": "CSRF", "message": "CSRF 驗證失敗"}})
+			writeError(w, http.StatusForbidden, "CSRF", "CSRF 驗證失敗")
 			return
 		}
 		next.ServeHTTP(w, r)

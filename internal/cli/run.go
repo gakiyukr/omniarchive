@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gakiyukr/tg-archive/internal/bot"
+	"github.com/gakiyukr/tg-archive/internal/errcode"
 	"github.com/gakiyukr/tg-archive/internal/nodes"
 	"github.com/gakiyukr/tg-archive/internal/notify"
 	"github.com/gakiyukr/tg-archive/internal/plugins"
@@ -89,7 +90,7 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				default:
 					return
 				}
-				notifierSvc.Dispatch(notify.Event{
+				ev := notify.Event{
 					Type:        evType,
 					TaskID:      t.ID,
 					TaskType:    string(t.Type),
@@ -99,7 +100,18 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 					TotalItems:  t.TotalItems,
 					FailedItems: t.FailedItems,
 					Error:       errMsg,
-				})
+				}
+				ec := errcode.Code(t.ErrorCode)
+				if ec == "" && errMsg != "" {
+					ec = errcode.ClassifyMessage(errMsg, t.Phase)
+				}
+				if ec != "" {
+					meta := errcode.MetaOf(ec)
+					ev.ErrorCode = string(meta.Code)
+					ev.Retryable = meta.Retryable
+					ev.ResumeAction = string(meta.ResumeAction)
+				}
+				notifierSvc.Dispatch(ev)
 			})
 
 			worker := tasks.NewWorker(dynFetcher, svc, tasks.WorkerOptions{

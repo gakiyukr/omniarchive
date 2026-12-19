@@ -213,6 +213,46 @@ export const PASSWORD_MODE_LABELS: Record<string, string> = {
   mixed: "手動輸入＋密碼庫",
 };
 
+export const ERROR_CATEGORY_LABELS: Record<string, string> = {
+  sys: "系統",
+  auth: "認證授權",
+  task: "任務狀態",
+  node: "子節點調度",
+  net: "網路與代理",
+  tg: "Telegram",
+  ext: "外部下載",
+  arc: "壓縮包解壓",
+  upl: "雲端上傳",
+  disk: "磁碟與檔案",
+};
+
+export const RESUME_ACTION_LABELS: Record<string, string> = {
+  retry_backoff: "退避後重試",
+  resume_part: "保留 .part 斷點續傳",
+  restart_download: "重新下載（不沿用舊暫存）",
+  refresh_and_resume: "重新解析直鏈／檔案參照後續傳",
+  wait_flood: "等待限流冷卻後自動續跑",
+  switch_proxy: "切換出口代理或節點後重試",
+  switch_account: "切換其他 Telegram 帳號",
+  change_password: "保留已下載檔案，更換密碼重試解壓",
+  check_space: "清理磁碟空間後恢復續跑",
+  check_config: "檢查工具或設定後重試",
+  reauth: "重新登入或更新授權憑證",
+  reassign_node: "改派其他健康節點接手",
+  manual: "人工檢視錯誤詳情",
+  abort: "永久錯誤（不可自動重試）",
+};
+
+export function errorCategoryLabel(cat?: string): string {
+  if (!cat) return "-";
+  return ERROR_CATEGORY_LABELS[cat] ?? cat;
+}
+
+export function resumeActionLabel(action?: string): string {
+  if (!action) return "-";
+  return RESUME_ACTION_LABELS[action] ?? action;
+}
+
 export function taskTypeLabel(t: string): string {
   return TASK_TYPE_LABELS[t] ?? (t || "-");
 }

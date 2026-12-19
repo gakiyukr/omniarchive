@@ -629,7 +629,7 @@ func TestRecordEventValidJSONWithEmoji(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc.recordEvent(ctx, task.ID, StatusFailed, "表情🔥\n控制\x00字元")
+	svc.recordEvent(ctx, task.ID, StatusFailed, "表情🔥\n控制\x00字元", "")
 	var payload string
 	if err := db.QueryRow("SELECT payload FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 1", task.ID).Scan(&payload); err != nil {
 		t.Fatal(err)
@@ -787,7 +787,7 @@ func TestPurgeByStatusDeletesAllRelatedRowsAndRejectsActive(t *testing.T) {
 			VALUES (?, 'zip', 'success', '/tmp/ex', 1, 100, ?, ?)`, itemID, now, now); err != nil {
 			t.Fatal(err)
 		}
-		svc.recordEvent(ctx, taskID, StatusCompleted, "test")
+		svc.recordEvent(ctx, taskID, StatusCompleted, "test", "")
 	}
 	seedRelated(tDone.ID)
 	seedRelated(tCancel.ID)

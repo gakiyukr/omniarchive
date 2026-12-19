@@ -5,6 +5,7 @@ import { Copy, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, humanBytes, fmtTime, PasswordRow } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
+import { ErrorCodeBadge } from "../components/ErrorCodeBadge";
 import { Table } from "../components/table-lazy";
 import { notify } from "../components/toast-provider";
 import { Input } from "../components/ui/input";
@@ -19,6 +20,7 @@ interface ArchiveRow {
   file_count: number;
   total_size: number;
   error: string;
+  error_code?: string;
   created_at: number;
 }
 
@@ -114,8 +116,15 @@ export default function Archives() {
                       </Table.Cell>
                       <Table.Cell>{r.file_count}</Table.Cell>
                       <Table.Cell>{humanBytes(r.total_size)}</Table.Cell>
-                      <Table.Cell className="truncate text-soft">
-                        <span title={r.error}>{r.error || "-"}</span>
+                      <Table.Cell className="text-soft">
+                        <div className="flex items-center gap-1.5">
+                          {r.error_code && (
+                            <ErrorCodeBadge code={r.error_code} compact />
+                          )}
+                          <span className="truncate" title={r.error}>
+                            {r.error || "-"}
+                          </span>
+                        </div>
                       </Table.Cell>
                       <Table.Cell className="text-xs text-dim">
                         {fmtTime(r.created_at)}

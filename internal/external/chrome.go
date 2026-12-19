@@ -316,6 +316,7 @@ type ChromeProbeResult struct {
 	Version   string          `json:"version"`
 	Exit      *ChromeExitInfo `json:"exit,omitempty"`
 	Error     string          `json:"error,omitempty"`
+	ErrorCode string          `json:"error_code,omitempty"`
 	ElapsedMS int64           `json:"elapsed_ms"`
 }
 

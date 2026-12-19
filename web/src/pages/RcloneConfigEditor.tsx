@@ -24,6 +24,7 @@ import {
   RcloneTestResult,
 } from "../api";
 import { ConfirmDialog } from "../components/confirm-dialog";
+import { ErrorCodeBadge } from "../components/ErrorCodeBadge";
 import Modal, { Field, inputClass, primaryBtn, secondaryBtn } from "../components/Modal";
 import { notify } from "../components/toast-provider";
 import { Checkbox } from "../components/ui/checkbox";
@@ -967,9 +968,14 @@ export default function RcloneConfigEditor({
                         ) : (
                           <>
                             <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                            <span className="break-all">
-                              連線失敗（{res.latency_ms} ms）：{res.error || "未知錯誤"}
-                            </span>
+                            <div className="min-w-0 space-y-1">
+                              {res.error_code && (
+                                <ErrorCodeBadge code={res.error_code} compact />
+                              )}
+                              <div className="break-all">
+                                連線失敗（{res.latency_ms} ms）：{res.error || "未知錯誤"}
+                              </div>
+                            </div>
                           </>
                         )}
                       </div>

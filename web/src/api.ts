@@ -7,13 +7,49 @@ function getCookie(name: string): string {
   return match ? decodeURIComponent(match[1]) : "";
 }
 
+export interface ErrorCodeMeta {
+  code: string;
+  category: string;
+  http_status: number;
+  retryable: boolean;
+  resume_action: string;
+  title: string;
+  description: string;
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
-    super(message);
+  errorCode: string;
+  category?: string;
+  retryable?: boolean;
+  resumeAction?: string;
+  title?: string;
+  rawMessage: string;
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    extra?: {
+      errorCode?: string;
+      category?: string;
+      retryable?: boolean;
+      resumeAction?: string;
+      title?: string;
+    },
+  ) {
+    const ec = extra?.errorCode || "";
+    const formatted =
+      ec && !message.includes(ec) ? `[${ec}] ${message}` : message;
+    super(formatted);
     this.status = status;
     this.code = code;
+    this.errorCode = ec;
+    this.category = extra?.category;
+    this.retryable = extra?.retryable;
+    this.resumeAction = extra?.resumeAction;
+    this.title = extra?.title;
+    this.rawMessage = message;
   }
 }
 
@@ -38,11 +74,21 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   if (!res.ok) {
     let code = "ERROR";
     let message = `HTTP ${res.status}`;
+    let errorCode = "";
+    let category: string | undefined;
+    let retryable: boolean | undefined;
+    let resumeAction: string | undefined;
+    let title: string | undefined;
     try {
       const data = await res.json();
       if (data?.error) {
         code = data.error.code ?? code;
         message = data.error.message ?? message;
+        errorCode = data.error.error_code ?? "";
+        category = data.error.category;
+        retryable = typeof data.error.retryable === "boolean" ? data.error.retryable : undefined;
+        resumeAction = data.error.resume_action;
+        title = data.error.title;
       }
     } catch {
       // 非 JSON 回應，保留 HTTP 狀態
@@ -50,9 +96,38 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     if (res.status === 401 && path !== "/api/auth/login") {
       window.dispatchEvent(new Event("tgarch:unauthorized"));
     }
-    throw new ApiError(res.status, code, message);
+    throw new ApiError(res.status, code, message, {
+      errorCode,
+      category,
+      retryable,
+      resumeAction,
+      title,
+    });
   }
   return (await res.json()) as T;
+}
+
+let errorCodeMapPromise: Promise<Record<string, ErrorCodeMeta>> | null = null;
+
+/** 載入並快取後端標準錯誤碼字典（GET /api/error-codes）。 */
+export function loadErrorCodeMap(): Promise<Record<string, ErrorCodeMeta>> {
+  if (!errorCodeMapPromise) {
+    errorCodeMapPromise = api
+      .get<{ items: ErrorCodeMeta[] }>("/api/error-codes")
+      .then((res) => {
+        const map: Record<string, ErrorCodeMeta> = {};
+        for (const item of res.items ?? []) {
+          map[item.code] = item;
+        }
+        return map;
+      })
+      .catch(() => {
+        // 失敗時清除快取以便登入後或下次自動重試
+        errorCodeMapPromise = null;
+        return {};
+      });
+  }
+  return errorCodeMapPromise;
 }
 
 export const api = {
@@ -94,6 +169,7 @@ export interface Task {
   /** 子節點租約截止時間（UTC 毫秒）。 */
   lease_until?: number;
   error: string;
+  error_code?: string;
   attempts: number;
   created_at: number;
 }
@@ -193,6 +269,7 @@ export interface TaskItem {
   file_size: number;
   skip_reason: string;
   error: string;
+  error_code?: string;
   media_type?: string;
   local_path?: string;
   extracted_dir?: string;
@@ -221,6 +298,7 @@ export interface UploadRow {
   bytes_done: number;
   speed_bps: number;
   error: string;
+  error_code?: string;
   attempts: number;
 }
 
@@ -253,6 +331,7 @@ export interface RcloneTestResult {
   latency_ms: number;
   entries: number;
   error?: string;
+  error_code?: string;
 }
 
 export interface RcloneRawConfig {

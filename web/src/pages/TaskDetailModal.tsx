@@ -11,6 +11,7 @@ import {
 } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
+import { ErrorCodeBadge } from "../components/ErrorCodeBadge";
 import {
   buildPasswordPayload,
   EMPTY_PASSWORD_PICKER,
@@ -440,8 +441,13 @@ export default function TaskDetailModal({
 
           {d.error && (
             <div className="rounded-xl border border-red-400/40 bg-red-500/5 px-4 py-3">
-              <p className="text-xs text-red-400">錯誤訊息</p>
-              <p className="mt-1 break-words text-sm text-main">{d.error}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs text-red-400">錯誤訊息</p>
+                {d.error_code && (
+                  <ErrorCodeBadge code={d.error_code} showAction />
+                )}
+              </div>
+              <p className="mt-1.5 break-words text-sm text-main">{d.error}</p>
             </div>
           )}
 
@@ -494,6 +500,9 @@ export default function TaskDetailModal({
                         title={it.skip_reason ? skipReasonLabel(it.skip_reason) : it.error}
                       >
                         <div className="flex items-center gap-1.5">
+                          {it.error_code && (
+                            <ErrorCodeBadge code={it.error_code} compact />
+                          )}
                           <span className="truncate">
                             {it.skip_reason
                               ? skipReasonLabel(it.skip_reason)

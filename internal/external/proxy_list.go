@@ -154,6 +154,7 @@ type ProxyTestResult struct {
 	Region          string `json:"region,omitempty"`
 	City            string `json:"city,omitempty"`
 	Error           string `json:"error,omitempty"`
+	ErrorCode       string `json:"error_code,omitempty"`
 }
 
 // TestProxyViaIPSB 透過與外部下載引擎一致的 HTTP Client 呼叫 api.ip.sb/geoip，

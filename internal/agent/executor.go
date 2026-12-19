@@ -16,6 +16,7 @@ import (
 	"github.com/gakiyukr/tg-archive/internal/config"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/tg-archive/internal/errcode"
 	"github.com/gakiyukr/tg-archive/internal/nodes"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
@@ -272,6 +273,7 @@ func (e *Executor) reportFatal(taskID int64, msg string) {
 	_ = e.client.CompleteJob(ctx, taskID, nodes.CompleteReport{
 		FinalStatus: string(tasks.StatusFailed),
 		Error:       msg,
+		ErrorCode:   string(errcode.NodeDispatchFailed),
 		Events: []nodes.EventReport{{
 			Level:   "error",
 			Type:    "AGENT_INIT_FAILED",
@@ -387,9 +389,9 @@ func (e *Executor) seedJobDB(db *database.DB, bundle *nodes.JobBundle, pwIDs []i
 
 func collectProgress(db *database.DB, taskID, lastEventID int64) (*nodes.ProgressReport, int64) {
 	var rep nodes.ProgressReport
-	err := db.QueryRow(`SELECT status, COALESCE(phase,''), done_items, failed_items, total_bytes, done_bytes, COALESCE(error,'')
+	err := db.QueryRow(`SELECT status, COALESCE(phase,''), done_items, failed_items, total_bytes, done_bytes, COALESCE(error,''), COALESCE(error_code,'')
 		FROM tasks WHERE id = ?`, taskID).
-		Scan(&rep.Status, &rep.Phase, &rep.DoneItems, &rep.FailedItems, &rep.TotalBytes, &rep.DoneBytes, &rep.Error)
+		Scan(&rep.Status, &rep.Phase, &rep.DoneItems, &rep.FailedItems, &rep.TotalBytes, &rep.DoneBytes, &rep.Error, &rep.ErrorCode)
 	if err != nil {
 		return nil, lastEventID
 	}
@@ -401,10 +403,11 @@ func collectProgress(db *database.DB, taskID, lastEventID int64) (*nodes.Progres
 
 func collectComplete(db *database.DB, taskID, lastEventID int64, hits []int64, runErr error, ctxCancelled bool) nodes.CompleteReport {
 	var (
-		status string
-		errStr string
+		status  string
+		errStr  string
+		errCode string
 	)
-	_ = db.QueryRow(`SELECT status, COALESCE(error,'') FROM tasks WHERE id = ?`, taskID).Scan(&status, &errStr)
+	_ = db.QueryRow(`SELECT status, COALESCE(error,''), COALESCE(error_code,'') FROM tasks WHERE id = ?`, taskID).Scan(&status, &errStr, &errCode)
 
 	finalStatus := status
 	switch tasks.Status(finalStatus) {
@@ -424,11 +427,15 @@ func collectComplete(db *database.DB, taskID, lastEventID int64, hits []int64, r
 	if errStr == "" && runErr != nil && !ctxCancelled {
 		errStr = runErr.Error()
 	}
+	if errStr != "" && errCode == "" {
+		errCode = string(errcode.ClassifyMessage(errStr, ""))
+	}
 
 	evs, _ := readEventsSince(db, taskID, lastEventID)
 	return nodes.CompleteReport{
 		FinalStatus:    finalStatus,
 		Error:          errStr,
+		ErrorCode:      errCode,
 		Items:          readItemReports(db, taskID),
 		Uploads:        readUploadReports(db, taskID),
 		Files:          readFileReports(db),
@@ -441,7 +448,7 @@ func readItemReports(db *database.DB, taskID int64) []nodes.ItemReport {
 	rows, err := db.Query(`SELECT
 		id, status, COALESCE(skip_reason,''), COALESCE(file_name,''), COALESCE(file_size,0),
 		COALESCE(part_offset,0), COALESCE(local_path,''), COALESCE(extracted_dir,''),
-		COALESCE(archive_format,''), COALESCE(format_mismatch,0), COALESCE(content_hash,''), COALESCE(error,'')
+		COALESCE(archive_format,''), COALESCE(format_mismatch,0), COALESCE(content_hash,''), COALESCE(error,''), COALESCE(error_code,'')
 		FROM task_items WHERE task_id = ? ORDER BY id ASC`, taskID)
 	if err != nil {
 		return nil
@@ -454,7 +461,7 @@ func readItemReports(db *database.DB, taskID int64) []nodes.ItemReport {
 			mismatch int
 		)
 		if err := rows.Scan(&r.ID, &r.Status, &r.SkipReason, &r.FileName, &r.FileSize,
-			&r.PartOffset, &r.LocalPath, &r.ExtractedDir, &r.ArchiveFormat, &mismatch, &r.ContentHash, &r.Error); err == nil {
+			&r.PartOffset, &r.LocalPath, &r.ExtractedDir, &r.ArchiveFormat, &mismatch, &r.ContentHash, &r.Error, &r.ErrorCode); err == nil {
 			r.FormatMismatch = mismatch != 0
 			out = append(out, r)
 		}
@@ -465,7 +472,7 @@ func readItemReports(db *database.DB, taskID int64) []nodes.ItemReport {
 func readUploadReports(db *database.DB, taskID int64) []nodes.UploadReport {
 	rows, err := db.Query(`SELECT
 		COALESCE(task_item_id,0), remote_name, remote_path, status,
-		COALESCE(bytes_total,0), COALESCE(bytes_done,0), COALESCE(speed_bps,0), COALESCE(attempts,1), COALESCE(error,''),
+		COALESCE(bytes_total,0), COALESCE(bytes_done,0), COALESCE(speed_bps,0), COALESCE(attempts,1), COALESCE(error,''), COALESCE(error_code,''),
 		created_at, updated_at
 		FROM uploads WHERE task_id = ? ORDER BY id ASC`, taskID)
 	if err != nil {
@@ -476,7 +483,7 @@ func readUploadReports(db *database.DB, taskID int64) []nodes.UploadReport {
 	for rows.Next() {
 		var u nodes.UploadReport
 		if err := rows.Scan(&u.TaskItemID, &u.RemoteName, &u.RemotePath, &u.Status,
-			&u.BytesTotal, &u.BytesDone, &u.SpeedBPS, &u.Attempts, &u.Error, &u.CreatedAt, &u.UpdatedAt); err == nil {
+			&u.BytesTotal, &u.BytesDone, &u.SpeedBPS, &u.Attempts, &u.Error, &u.ErrorCode, &u.CreatedAt, &u.UpdatedAt); err == nil {
 			out = append(out, u)
 		}
 	}

@@ -24,6 +24,7 @@ import (
 
 	"github.com/gakiyukr/tg-archive/internal/archive"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/tg-archive/internal/errcode"
 	"github.com/gakiyukr/tg-archive/internal/metadata"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
 	"github.com/gakiyukr/tg-archive/internal/telegraph"
@@ -238,10 +239,11 @@ func (w *Worker) RunTask(ctx context.Context, taskID int64) error {
 			// 沒有可用連線（可能发生在調度後連線才失效）：回到 PENDING 待命，
 			// 而不是標 failed——填入憑證／啟用賬號卡片後即可自動執行。
 			now := time.Now().UnixMilli()
+			ec := string(errcode.ClassifyMessage(err.Error(), "tg"))
 			_, _ = w.svc.db.ExecContext(ctx,
-				"UPDATE tasks SET status = 'pending', phase = '', error = ?, updated_at = ? WHERE id = ?",
-				err.Error(), now, taskID)
-			w.svc.recordEvent(ctx, taskID, StatusPending, err.Error())
+				"UPDATE tasks SET status = 'pending', phase = '', error = ?, error_code = ?, updated_at = ? WHERE id = ?",
+				err.Error(), ec, now, taskID)
+			w.svc.recordEvent(ctx, taskID, StatusPending, err.Error(), ec)
 			return nil
 		}
 	}
@@ -1339,11 +1341,20 @@ func (w *Worker) updateUploadProgress(ctx context.Context, uploadID int64, done,
 	return err
 }
 
-// finishUpload 結束上傳記錄（success/failed；rclone_exit 由呼叫方視語意填寫）。
+// finishUpload 結束上傳記錄（success/failed；有錯誤時自動寫入標準 TGA 錯誤碼）。
 func (w *Worker) finishUpload(ctx context.Context, uploadID int64, status string, bytesDone int64, speed int64, errText string) error {
+	var errCode string
+	if errText != "" {
+		errCode = string(errcode.ClassifyMessage(errText, "upload"))
+	}
 	_, err := w.svc.db.ExecContext(ctx,
-		"UPDATE uploads SET status = ?, bytes_done = ?, speed_bps = ?, error = CASE WHEN ? <> '' THEN ? ELSE error END, updated_at = ? WHERE id = ?",
-		status, bytesDone, speed, errText, errText, time.Now().UnixMilli(), uploadID)
+		`UPDATE uploads SET
+			status = ?, bytes_done = ?, speed_bps = ?,
+			error = CASE WHEN ? <> '' THEN ? ELSE error END,
+			error_code = CASE WHEN ? <> '' THEN ? WHEN ? = 'success' THEN '' ELSE error_code END,
+			updated_at = ?
+		WHERE id = ?`,
+		status, bytesDone, speed, errText, errText, errCode, errCode, status, time.Now().UnixMilli(), uploadID)
 	return err
 }
 

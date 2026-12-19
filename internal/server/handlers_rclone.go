@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/errcode"
 	"github.com/gakiyukr/tg-archive/internal/upload"
 )
 
@@ -366,6 +367,9 @@ func (s *Server) handleRcloneRemoteTest(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
+	}
+	if res != nil && !res.OK && res.Error != "" && res.ErrorCode == "" {
+		res.ErrorCode = string(errcode.ClassifyMessage(res.Error, "upload"))
 	}
 	writeJSON(w, res)
 }

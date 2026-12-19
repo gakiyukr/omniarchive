@@ -41,17 +41,20 @@ const (
 
 // Event 為派發給所有通知管道的結構化事件。
 type Event struct {
-	Type        string `json:"type"`
-	Timestamp   int64  `json:"timestamp"`
-	TaskID      int64  `json:"task_id,omitempty"`
-	TaskType    string `json:"task_type,omitempty"`
-	Title       string `json:"title,omitempty"`
-	Status      string `json:"status,omitempty"`
-	DoneItems   int    `json:"done_items,omitempty"`
-	TotalItems  int    `json:"total_items,omitempty"`
-	FailedItems int    `json:"failed_items,omitempty"`
-	Error       string `json:"error,omitempty"`
-	Message     string `json:"message,omitempty"`
+	Type         string `json:"type"`
+	Timestamp    int64  `json:"timestamp"`
+	TaskID       int64  `json:"task_id,omitempty"`
+	TaskType     string `json:"task_type,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Status       string `json:"status,omitempty"`
+	DoneItems    int    `json:"done_items,omitempty"`
+	TotalItems   int    `json:"total_items,omitempty"`
+	FailedItems  int    `json:"failed_items,omitempty"`
+	Error        string `json:"error,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	Retryable    bool   `json:"retryable,omitempty"`
+	ResumeAction string `json:"resume_action,omitempty"`
+	Message      string `json:"message,omitempty"`
 }
 
 // HookRow 為回傳給前端的通知目標視圖（簽章密鑰脫敏）。
@@ -453,6 +456,9 @@ func (s *Service) deliverOne(ctx context.Context, kind, target, secret string, e
 			"TG_ARCHIVE_TASK_TITLE="+ev.Title,
 			"TG_ARCHIVE_TASK_STATUS="+ev.Status,
 			"TG_ARCHIVE_TASK_ERROR="+ev.Error,
+			"TG_ARCHIVE_ERROR_CODE="+ev.ErrorCode,
+			"TG_ARCHIVE_RETRYABLE="+fmt.Sprint(ev.Retryable),
+			"TG_ARCHIVE_RESUME_ACTION="+ev.ResumeAction,
 			"TG_ARCHIVE_PAYLOAD="+string(payload),
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {

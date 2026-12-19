@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Copy, DownloadCloud, Pencil, Plus, RefreshCw, Trash2, XCircle } from "lucide-react";
 import { api, humanBytes } from "../api";
 import { StatusChip } from "../components/chip";
+import { ErrorCodeBadge } from "../components/ErrorCodeBadge";
 import {
   ExternalProxyEntry,
   parseProxiesFromSettings,
@@ -94,6 +95,7 @@ interface ProxyTestResult {
   region?: string;
   city?: string;
   error?: string;
+  error_code?: string;
 }
 
 // 「測試 Chrome」的結果：啟動得到的版本，以及瀏覽器實際的網路出口。
@@ -103,6 +105,7 @@ interface BrowserTestResult {
   version: string;
   exit?: { ip: string; asn_organization?: string; country?: string; country_code?: string };
   error?: string;
+  error_code?: string;
   elapsed_ms: number;
 }
 
@@ -153,11 +156,14 @@ const BROWSER_TEST_DIRECT = "__direct__";
 function BrowserTestSummary({ result }: { result: BrowserTestResult }) {
   if (!result.ok) {
     return (
-      <div className="rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs leading-relaxed text-red-500">
-        <span className="font-medium">測試失敗 — </span>
-        {result.error || "無法啟動 Chrome"}
+      <div className="space-y-1 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs leading-relaxed text-red-500">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-medium">測試失敗</span>
+          {result.error_code && <ErrorCodeBadge code={result.error_code} compact />}
+        </div>
+        <div className="break-words">{result.error || "無法啟動 Chrome"}</div>
         {result.path && (
-          <span className="mt-1 block break-all text-[11px] text-dim">嘗試的執行檔：{result.path}</span>
+          <span className="block break-all text-[11px] text-dim">嘗試的執行檔：{result.path}</span>
         )}
       </div>
     );
@@ -196,6 +202,7 @@ function ProxyTestSummary({
     return (
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-500">
         {label && <span className="font-medium">{label}：</span>}
+        {result.error_code && <ErrorCodeBadge code={result.error_code} compact />}
         <span>測試失敗（{result.latency_ms} ms）— {result.error || "無法連線"}</span>
       </div>
     );

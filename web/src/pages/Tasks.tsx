@@ -5,6 +5,7 @@ import { Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, fmtTime, humanBytes, NodesListResponse, Stats, Task } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
+import { ErrorCodeBadge } from "../components/ErrorCodeBadge";
 import { Table } from "../components/table-lazy";
 import { notify } from "../components/toast-provider";
 import { phaseLabel, taskTypeLabel } from "../lib/labels";
@@ -240,12 +241,17 @@ export default function TasksPage() {
                             <span title={t.title}>{t.title || "-"}</span>
                           </Table.Cell>
                           <Table.Cell>
-                            <div className="flex items-center gap-1.5">
-                              <StatusChip status={t.status} />
-                              {t.phase && (
-                                <span className="text-xs text-dim">
-                                  ({phaseLabel(t.phase)})
-                                </span>
+                            <div className="flex flex-col items-start gap-1">
+                              <div className="flex items-center gap-1.5">
+                                <StatusChip status={t.status} />
+                                {t.phase && (
+                                  <span className="text-xs text-dim">
+                                    ({phaseLabel(t.phase)})
+                                  </span>
+                                )}
+                              </div>
+                              {t.error_code && (
+                                <ErrorCodeBadge code={t.error_code} compact />
                               )}
                             </div>
                           </Table.Cell>

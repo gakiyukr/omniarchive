@@ -4,11 +4,13 @@ import { Card } from "../components/ui/card";
 import { RefreshCw } from "lucide-react";
 import { api, fmtTime, humanBytes, LogRow } from "../api";
 import { StatusChip } from "../components/chip";
+import { ErrorCodeBadge } from "../components/ErrorCodeBadge";
 import { notify } from "../components/toast-provider";
 import {
   eventTypeLabel,
   logLevelLabel,
   RCLONE_ACTION_LABELS,
+  resumeActionLabel,
   statusLabel,
 } from "../lib/labels";
 
@@ -24,6 +26,9 @@ function formatEventPayload(type: string, payload: unknown): string {
     }
     if (typeof obj.error === "string" && obj.error) {
       parts.push(`原因：${obj.error}`);
+    }
+    if (typeof obj.resume_action === "string" && obj.resume_action) {
+      parts.push(`建議：${resumeActionLabel(obj.resume_action)}`);
     }
     if (parts.length > 0) return parts.join(" · ");
   }
@@ -149,6 +154,12 @@ export default function Logs() {
                 <span className="text-soft">任務 #{r.task_id}</span>
               )}
               <span className="font-medium text-main">{eventTypeLabel(r.type)}</span>
+              {r.payload &&
+                typeof r.payload === "object" &&
+                typeof r.payload.error_code === "string" &&
+                r.payload.error_code && (
+                  <ErrorCodeBadge code={r.payload.error_code} compact />
+                )}
               <span
                 className="break-all text-soft"
                 title={typeof r.payload === "string" ? r.payload : JSON.stringify(r.payload)}

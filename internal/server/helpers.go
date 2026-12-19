@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
+
+	"github.com/gakiyukr/tg-archive/internal/errcode"
 )
 
 // writeJSON 序列化回應（統一 Content-Type）。
@@ -14,13 +17,29 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = enc.Encode(v)
 }
 
-// writeError 統一錯誤格式（架構 §7.2）：
-// {"error":{"code":"...","message":"...","details":{}}}。
+// writeError 統一錯誤格式（保留既有 code 欄位向後相容，並附加標準 TGA 錯誤碼與自動化元資料）：
+// {"error":{"code":"...","error_code":"TGA-XXX-NNNN","category":"...","retryable":false,"resume_action":"...","title":"...","message":"..."}}。
 func writeError(w http.ResponseWriter, status int, code, message string) {
+	resolved := errcode.FromAPI(code, message, status)
+	meta := errcode.MetaOf(resolved)
+	legacyCode := strings.TrimSpace(code)
+	if legacyCode == "" {
+		legacyCode = string(meta.Code)
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]string{"code": code, "message": message},
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{
+		"error": map[string]any{
+			"code":          legacyCode,
+			"error_code":    string(meta.Code),
+			"category":      string(meta.Category),
+			"retryable":     meta.Retryable,
+			"resume_action": string(meta.ResumeAction),
+			"title":         meta.Title,
+			"message":       message,
+		},
 	})
 }
 

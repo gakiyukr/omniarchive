@@ -346,7 +346,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/bot/config", s.requireAuth(s.handleBotConfigGet))
 	mux.Handle("PUT /api/bot/config", s.requireAuthCSRF(s.handleBotConfigPut))
 
-	// 系統資訊、重啟與一鍵線上自我更新
+	// 系統資訊、錯誤碼字典、重啟與一鍵線上自我更新
+	mux.Handle("GET /api/error-codes", s.requireAuth(s.handleErrorCodes))
 	mux.Handle("GET /api/system/info", s.requireAuth(s.handleSystemInfo))
 	mux.Handle("POST /api/system/restart", s.requireAuthCSRF(s.handleSystemRestart))
 	mux.Handle("GET /api/system/update", s.requireAuth(s.handleSystemUpdateCheck))

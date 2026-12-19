@@ -198,6 +198,7 @@ type ItemReport struct {
 	FormatMismatch bool   `json:"format_mismatch,omitempty"`
 	ContentHash    string `json:"content_hash,omitempty"`
 	Error          string `json:"error,omitempty"`
+	ErrorCode      string `json:"error_code,omitempty"`
 }
 
 // EventReport 為子節點增量回傳的事件日誌（對齊 events 表：ts, level, task_id, type, payload）。
@@ -219,6 +220,7 @@ type UploadReport struct {
 	SpeedBPS   float64 `json:"speed_bps"`
 	Attempts   int     `json:"attempts"`
 	Error      string  `json:"error,omitempty"`
+	ErrorCode  string  `json:"error_code,omitempty"`
 	CreatedAt  int64   `json:"created_at"`
 	UpdatedAt  int64   `json:"updated_at"`
 }
@@ -245,6 +247,7 @@ type ProgressReport struct {
 	TotalBytes  int64         `json:"total_bytes"`
 	DoneBytes   int64         `json:"done_bytes"`
 	Error       string        `json:"error,omitempty"`
+	ErrorCode   string        `json:"error_code,omitempty"`
 	Items       []ItemReport  `json:"items,omitempty"`
 	Events      []EventReport `json:"events,omitempty"`
 }
@@ -253,6 +256,7 @@ type ProgressReport struct {
 type CompleteReport struct {
 	FinalStatus    string         `json:"final_status"` // completed | failed | paused | cancelled
 	Error          string         `json:"error,omitempty"`
+	ErrorCode      string         `json:"error_code,omitempty"`
 	Items          []ItemReport   `json:"items,omitempty"`
 	Uploads        []UploadReport `json:"uploads,omitempty"`
 	Files          []FileReport   `json:"files,omitempty"`

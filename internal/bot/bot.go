@@ -209,6 +209,9 @@ func (c *Controller) NotifyListener(ctx context.Context, ev notify.Event) {
 		lines = append(lines, ev.Message)
 	}
 	if ev.Error != "" {
+		if ev.ErrorCode != "" {
+			lines = append(lines, fmt.Sprintf("代碼：%s（建議：%s）", ev.ErrorCode, ev.ResumeAction))
+		}
 		lines = append(lines, "錯誤："+ev.Error)
 	}
 	text := strings.Join(lines, "\n")

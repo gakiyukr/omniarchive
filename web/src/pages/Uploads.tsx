@@ -4,6 +4,7 @@ import { Card } from "../components/ui/card";
 import { ArrowRightLeft, FolderOpen, RefreshCw, RotateCcw, Upload } from "lucide-react";
 import { api, humanBytes, UploadRow } from "../api";
 import { StatusChip } from "../components/chip";
+import { ErrorCodeBadge } from "../components/ErrorCodeBadge";
 import Modal, { Field, inputClass, primaryBtn, secondaryBtn } from "../components/Modal";
 import RcloneBrowserModal from "../components/RcloneBrowserModal";
 import { Table } from "../components/table-lazy";
@@ -375,8 +376,25 @@ function UploadRecordsSection() {
                         #{r.task_id}
                       </Table.Cell>
                       <Table.Cell className="truncate">{r.remote_name}</Table.Cell>
-                      <Table.Cell className="truncate text-soft">
-                        <span title={r.remote_path}>{r.remote_path}</span>
+                      <Table.Cell className="text-soft">
+                        <div className="truncate" title={r.remote_path}>
+                          {r.remote_path}
+                        </div>
+                        {(r.error_code || r.error) && (
+                          <div className="mt-0.5 flex items-center gap-1.5">
+                            {r.error_code && (
+                              <ErrorCodeBadge code={r.error_code} compact />
+                            )}
+                            {r.error && (
+                              <span
+                                className="truncate text-[11px] text-red-500"
+                                title={r.error}
+                              >
+                                {r.error}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </Table.Cell>
                       <Table.Cell>
                         <StatusChip status={r.status} />

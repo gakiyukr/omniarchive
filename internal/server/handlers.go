@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/tg-archive/internal/errcode"
 	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/service"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
@@ -594,11 +595,15 @@ func (s *Server) handleArchivesList(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 			return
 		}
+		errCode := ""
+		if errMsg != "" {
+			errCode = string(errcode.ClassifyMessage(errMsg, "extract"))
+		}
 		items = append(items, map[string]any{
 			"id": id, "task_item_id": itemID, "archive_format": format,
 			"status": statusStr, "password_id": pwID, "extracted_dir": dir,
 			"file_count": fileCount, "total_size": totalSize,
-			"error": errMsg, "created_at": createdAt,
+			"error": errMsg, "error_code": errCode, "created_at": createdAt,
 		})
 	}
 	writePage(w, items, s.countRows(r,
@@ -656,7 +661,7 @@ func (s *Server) handleUploadsList(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.QueryContext(r.Context(), `SELECT
 		id, task_id, COALESCE(task_item_id,0), remote_name, remote_path, status,
 		COALESCE(bytes_total,0), COALESCE(bytes_done,0), COALESCE(speed_bps,0),
-		COALESCE(error,''), attempts, created_at
+		COALESCE(error,''), COALESCE(error_code,''), attempts, created_at
 		FROM uploads
 		WHERE (? = '' OR status = ?)
 		ORDER BY id DESC LIMIT ? OFFSET ?`, status, status, size, offset)
@@ -671,18 +676,21 @@ func (s *Server) handleUploadsList(w http.ResponseWriter, r *http.Request) {
 		var (
 			id, taskID, itemID, total, done, attempts, createdAt int64
 			speed                                                float64
-			remoteName, remotePath, upStatus, errMsg             string
+			remoteName, remotePath, upStatus, errMsg, errCode    string
 		)
 		if err := rows.Scan(&id, &taskID, &itemID, &remoteName, &remotePath, &upStatus,
-			&total, &done, &speed, &errMsg, &attempts, &createdAt); err != nil {
+			&total, &done, &speed, &errMsg, &errCode, &attempts, &createdAt); err != nil {
 			writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 			return
+		}
+		if errMsg != "" && errCode == "" {
+			errCode = string(errcode.ClassifyMessage(errMsg, "upload"))
 		}
 		items = append(items, map[string]any{
 			"id": id, "task_id": taskID, "task_item_id": itemID,
 			"remote_name": remoteName, "remote_path": remotePath, "status": upStatus,
 			"bytes_total": total, "bytes_done": done, "speed_bps": speed,
-			"error": errMsg, "attempts": attempts, "created_at": createdAt,
+			"error": errMsg, "error_code": errCode, "attempts": attempts, "created_at": createdAt,
 		})
 	}
 	writePage(w, items, s.countRows(r,
@@ -1027,7 +1035,11 @@ func (s *Server) handleSettingsProxyTest(w http.ResponseWriter, r *http.Request)
 	}
 	tctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	writeJSON(w, external.TestProxyViaIPSB(tctx, targetURL, "", false))
+	res := external.TestProxyViaIPSB(tctx, targetURL, "", false)
+	if !res.OK && res.Error != "" && res.ErrorCode == "" {
+		res.ErrorCode = string(errcode.ClassifyMessage(res.Error, "net"))
+	}
+	writeJSON(w, res)
 }
 
 // MediaFire 以瀏覽器下載的設定鍵。
@@ -1083,6 +1095,9 @@ func (s *Server) handleSettingsBrowserTest(w http.ResponseWriter, r *http.Reques
 	res := external.ProbeChrome(tctx, settings.BrowserOptions(proxyURL, s.cfg.Paths.Temp), external.ChromeExitProbeURL)
 	if proxyURL != "" {
 		res.Error = strings.ReplaceAll(res.Error, proxyURL, external.RedactProxyURL(proxyURL))
+	}
+	if !res.OK && res.Error != "" && res.ErrorCode == "" {
+		res.ErrorCode = string(errcode.ClassifyMessage(res.Error, "external"))
 	}
 	writeJSON(w, res)
 }
@@ -1519,4 +1534,10 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writePage(w, items, s.countRows(r,
 		`SELECT COUNT(*) FROM events WHERE (? = '' OR level = ?) AND (? <= 0 OR task_id = ?)`,
 		level, level, taskID, taskID), page, size)
+}
+
+// handleErrorCodes 回傳完整標準錯誤碼字典（含分類、是否可自動重試、斷點續傳建議動作與說明），
+// 供前端介面與外部自動化腳本查詢對照。
+func (s *Server) handleErrorCodes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]any{"items": errcode.All()})
 }

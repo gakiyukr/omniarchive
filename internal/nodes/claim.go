@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/errcode"
 	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/service"
 	"github.com/gakiyukr/tg-archive/internal/tasks"
@@ -222,8 +223,8 @@ func (s *Service) ClaimForNode(ctx context.Context, nodeID string, req ClaimRequ
 			s.log.Warn("組裝子節點工單失敗，退回任務", "task_id", c.id, "node_id", nodeID, "error", err)
 			_, _ = s.db.ExecContext(ctx, `UPDATE tasks SET
 				status = 'failed', phase = '', assigned_node_id = '', lease_until = 0,
-				error = ?, updated_at = ? WHERE id = ?`,
-				fmt.Sprintf("派發至子節點失敗：%v", err), time.Now().UnixMilli(), c.id)
+				error = ?, error_code = ?, updated_at = ? WHERE id = ?`,
+				fmt.Sprintf("派發至子節點失敗：%v", err), string(errcode.NodeDispatchFailed), time.Now().UnixMilli(), c.id)
 			return nil, nil
 		}
 
@@ -418,6 +419,10 @@ func (s *Service) ReportProgress(ctx context.Context, nodeID string, taskID int6
 			if it.ID <= 0 {
 				continue
 			}
+			itemErrCode := strings.TrimSpace(it.ErrorCode)
+			if it.Error != "" && itemErrCode == "" {
+				itemErrCode = string(errcode.ClassifyMessage(it.Error, it.Status))
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE task_items SET
 				status = COALESCE(NULLIF(?,''), status),
 				skip_reason = ?,
@@ -430,6 +435,7 @@ func (s *Service) ReportProgress(ctx context.Context, nodeID string, taskID int6
 				format_mismatch = CASE WHEN ? = 1 THEN 1 ELSE format_mismatch END,
 				content_hash = CASE WHEN ? != '' THEN ? ELSE content_hash END,
 				error = ?,
+				error_code = ?,
 				updated_at = ?
 				WHERE id = ? AND task_id = ?`,
 				it.Status,
@@ -442,7 +448,7 @@ func (s *Service) ReportProgress(ctx context.Context, nodeID string, taskID int6
 				it.ArchiveFormat, it.ArchiveFormat,
 				boolInt(it.FormatMismatch),
 				it.ContentHash, it.ContentHash,
-				it.Error, now, it.ID, taskID); err != nil {
+				it.Error, itemErrCode, now, it.ID, taskID); err != nil {
 				return err
 			}
 		}
@@ -513,6 +519,10 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 			if it.ID <= 0 {
 				continue
 			}
+			itemErrCode := strings.TrimSpace(it.ErrorCode)
+			if it.Error != "" && itemErrCode == "" {
+				itemErrCode = string(errcode.ClassifyMessage(it.Error, it.Status))
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE task_items SET
 				status = COALESCE(NULLIF(?,''), status),
 				skip_reason = ?,
@@ -525,6 +535,7 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 				format_mismatch = CASE WHEN ? = 1 THEN 1 ELSE format_mismatch END,
 				content_hash = CASE WHEN ? != '' THEN ? ELSE content_hash END,
 				error = ?,
+				error_code = ?,
 				updated_at = ?
 				WHERE id = ? AND task_id = ?`,
 				it.Status,
@@ -537,7 +548,7 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 				it.ArchiveFormat, it.ArchiveFormat,
 				boolInt(it.FormatMismatch),
 				it.ContentHash, it.ContentHash,
-				it.Error, now, it.ID, taskID); err != nil {
+				it.Error, itemErrCode, now, it.ID, taskID); err != nil {
 				return err
 			}
 		}
@@ -555,11 +566,15 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 			if updatedAt <= 0 {
 				updatedAt = now
 			}
+			upErrCode := strings.TrimSpace(up.ErrorCode)
+			if up.Error != "" && upErrCode == "" {
+				upErrCode = string(errcode.ClassifyMessage(up.Error, "upload"))
+			}
 			_, err := tx.ExecContext(ctx, `INSERT INTO uploads
-				(task_item_id, task_id, remote_name, remote_path, status, bytes_total, bytes_done, speed_bps, attempts, error, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				(task_item_id, task_id, remote_name, remote_path, status, bytes_total, bytes_done, speed_bps, attempts, error, error_code, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				itemIDVal, taskID, up.RemoteName, up.RemotePath, up.Status,
-				up.BytesTotal, up.BytesDone, up.SpeedBPS, max(up.Attempts, 1), up.Error, createdAt, updatedAt)
+				up.BytesTotal, up.BytesDone, up.SpeedBPS, max(up.Attempts, 1), up.Error, upErrCode, createdAt, updatedAt)
 			if err != nil {
 				return err
 			}

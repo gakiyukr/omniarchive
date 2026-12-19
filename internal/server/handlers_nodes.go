@@ -209,13 +209,13 @@ func (s *Server) handleNodeEnrollTokenCreate(w http.ResponseWriter, r *http.Requ
 // 中控網址一律取自建權杖時綁定於資料庫的值，絕不接受未驗證的 query 參數覆蓋。
 func (s *Server) handleNodeInstallScript(w http.ResponseWriter, r *http.Request) {
 	if !agentPublicLimiter.allow(s.clientIP(r)) {
-		http.Error(w, "請求過於頻繁，請稍後再試。\n", http.StatusTooManyRequests)
+		http.Error(w, "[TGA-SYS-0007] 請求過於頻繁，請稍後再試。\n", http.StatusTooManyRequests)
 		return
 	}
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	rec, err := s.nodes.ValidateEnrollToken(r.Context(), token)
 	if err != nil {
-		http.Error(w, "無效或已過期的註冊權杖，請回中控重新產生安裝指令。\n", http.StatusNotFound)
+		http.Error(w, "[TGA-AUTH-1005] 無效或已過期的註冊權杖，請回中控重新產生安裝指令。\n", http.StatusNotFound)
 		return
 	}
 	masterURL := strings.TrimRight(strings.TrimSpace(rec.MasterURL), "/")

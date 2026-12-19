@@ -272,6 +272,7 @@ type RemoteTestResult struct {
 	LatencyMS int64  `json:"latency_ms"`
 	Entries   int    `json:"entries"`
 	Error     string `json:"error,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 // TestRemote 以 `rclone lsf --max-depth 1` 驗證指定 Remote 的連通性與憑證有效性。
