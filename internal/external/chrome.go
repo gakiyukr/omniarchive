@@ -1,0 +1,862 @@
+package external
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/fetch"
+	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/chromedp"
+)
+
+// Chrome 工作階段的時限。就緒逾時可由 BrowserOptions 覆寫，其餘固定：
+// 停滯的下載或無回應的瀏覽器必須在有限時間內釋放全域名額。
+const (
+	chromeDefaultReadyTimeout = 90 * time.Second
+	chromeDownloadStartGrace  = 30 * time.Second
+	chromeDownloadStallLimit  = 120 * time.Second
+	chromeTabOpenTimeout      = 30 * time.Second
+	chromeCloseGrace          = 10 * time.Second
+	chromeReadyPollInterval   = 500 * time.Millisecond
+	chromeStartupOutputLimit  = 4 << 10
+)
+
+var (
+	// ErrChromeNotAvailable 表示系統上找不到或無法啟動 Chrome／Chromium。
+	ErrChromeNotAvailable = errors.New("external: 無法啟動 Chrome／Chromium")
+	// ErrBrowserClosed 表示工作階段已關閉，無法再開啟分頁。
+	ErrBrowserClosed = errors.New("external: 瀏覽器工作階段已關閉")
+	// ErrBrowserPageNotReady 表示頁面在時限內未出現就緒元素（例如人機驗證未通過）。
+	ErrBrowserPageNotReady = errors.New("external: 瀏覽器頁面未在時限內就緒")
+	// ErrBrowserDownloadNotStarted 表示觸發後瀏覽器始終沒有建立下載。
+	ErrBrowserDownloadNotStarted = errors.New("external: 瀏覽器未開始下載")
+	// ErrBrowserDownloadStalled 表示下載在時限內沒有任何進度。
+	ErrBrowserDownloadStalled = errors.New("external: 瀏覽器下載停滯")
+	// ErrBrowserDownloadCanceled 表示瀏覽器自行取消了下載。
+	ErrBrowserDownloadCanceled = errors.New("external: 瀏覽器取消了下載")
+	// ErrChromeProxyAuthUnsupported 表示代理組合不受 Chrome 支援。
+	ErrChromeProxyAuthUnsupported = errors.New("external: Chrome 不支援帶帳號密碼的 SOCKS 代理，請改用 HTTP 代理或移除帳密")
+)
+
+// chromeSlot 限制同時運行的 Chrome 實例數：每個實例約佔 200–300 MB 記憶體，
+// 超出的呼叫排隊等候，且排隊可被 context 取消。
+var chromeSlot = make(chan struct{}, 1)
+
+// BrowserOptions 控制一個 Chrome 工作階段的啟動參數。
+type BrowserOptions struct {
+	ExecPath     string        // 執行檔路徑或名稱；空值自動偵測系統上的 Chrome／Chromium
+	ProxyURL     string        // 出口代理（http/https/socks5/socks5h，可含帳密）；帳密不進命令列
+	DataDir      string        // 暫存使用者資料目錄的上層目錄；空值使用系統暫存目錄
+	ReadyTimeout time.Duration // 頁面就緒（含通過人機驗證）的等待上限；空值 90 秒
+}
+
+func (o BrowserOptions) readyTimeout() time.Duration {
+	if o.ReadyTimeout > 0 {
+		return o.ReadyTimeout
+	}
+	return chromeDefaultReadyTimeout
+}
+
+// BrowserSession 為已啟動的瀏覽器工作階段。實作必須允許同時只有一個 WithPage 執行。
+type BrowserSession interface {
+	// WithPage 開啟新分頁載入 pageURL，等到 readySelector 出現（空值僅等待載入完成）後呼叫 fn；
+	// fn 回傳後關閉分頁。fn 內取得的 *BrowserPage 在 WithPage 返回後即不可使用。
+	WithPage(ctx context.Context, pageURL string, readySelector string, fn func(p *BrowserPage) error) error
+	// Version 回報瀏覽器版本（例如 Chrome/131.0.6778.86）；未啟動時為空字串。
+	Version() string
+	// Close 關閉瀏覽器並釋放資源；可重複呼叫。
+	Close() error
+}
+
+// BrowserDownload 描述如何讓瀏覽器建立一個下載。
+type BrowserDownload struct {
+	// URL 為以頁面導航觸發的檔案位址；空值時改以 ClickSelector 觸發。
+	URL string
+	// ClickSelector 為頁面上的下載元素；URL 為空，或 URL 觸發後未建立下載時點擊。
+	ClickSelector string
+	DestDir       string
+	OnProgress    func(done, total int64)
+}
+
+// BrowserDownloadResult 為瀏覽器完成下載後的檔案資訊。
+type BrowserDownloadResult struct {
+	Path     string
+	FileName string
+	Bytes    int64
+}
+
+// LazyBrowserSession 延遲到第一次需要時才啟動 Chrome。同一個實例共用一個瀏覽器，
+// 讓多檔任務不必逐檔重開；啟動失敗的原因會被記住，後續呼叫直接回報同一錯誤。
+type LazyBrowserSession struct {
+	opts    BrowserOptions
+	mu      sync.Mutex
+	sess    BrowserSession
+	started bool
+	err     error
+	closed  bool
+}
+
+// NewLazyBrowserSession 建立尚未啟動的瀏覽器工作階段；呼叫方結束時必須 Close。
+func NewLazyBrowserSession(opt BrowserOptions) *LazyBrowserSession {
+	return &LazyBrowserSession{opts: opt}
+}
+
+// WithPage 實作 BrowserSession。
+func (l *LazyBrowserSession) WithPage(ctx context.Context, pageURL string, readySelector string, fn func(p *BrowserPage) error) error {
+	sess, err := l.session(ctx)
+	if err != nil {
+		return err
+	}
+	return sess.WithPage(ctx, pageURL, readySelector, fn)
+}
+
+// Version 實作 BrowserSession；尚未啟動時回傳空字串而不觸發啟動。
+func (l *LazyBrowserSession) Version() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.sess == nil {
+		return ""
+	}
+	return l.sess.Version()
+}
+
+// Close 實作 BrowserSession。
+func (l *LazyBrowserSession) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	if l.sess == nil {
+		return nil
+	}
+	return l.sess.Close()
+}
+
+func (l *LazyBrowserSession) session(ctx context.Context) (BrowserSession, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, ErrBrowserClosed
+	}
+	if !l.started {
+		l.started = true
+		l.sess, l.err = openChromeSession(ctx, l.opts, true)
+	}
+	return l.sess, l.err
+}
+
+// ChromeProbeResult 為設定頁「測試 Chrome」的結果。
+type ChromeProbeResult struct {
+	OK        bool   `json:"ok"`
+	Path      string `json:"path"`
+	Version   string `json:"version"`
+	Error     string `json:"error,omitempty"`
+	ElapsedMS int64  `json:"elapsed_ms"`
+}
+
+// ProbeChrome 啟動 Chrome 取得版本後立即關閉，用來確認執行檔可用的位置與版本。
+// 探測期間不佔用全域名額，因此工作中的下載不會讓設定頁的測試排隊。
+func ProbeChrome(ctx context.Context, opt BrowserOptions) ChromeProbeResult {
+	start := time.Now()
+	res := ChromeProbeResult{Path: DescribeChromePath(opt.ExecPath)}
+	sess, err := openChromeSession(ctx, opt, false)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Version = sess.Version()
+	_ = sess.Close()
+	res.OK = true
+	res.ElapsedMS = time.Since(start).Milliseconds()
+	return res
+}
+
+// DescribeChromePath 回報實際會使用的瀏覽器執行檔；找不到時回傳 chromedp 預設會嘗試的名稱。
+func DescribeChromePath(execPath string) string {
+	if p := strings.TrimSpace(execPath); p != "" {
+		if found, err := exec.LookPath(p); err == nil {
+			return found
+		}
+		return p
+	}
+	for _, cand := range chromeCandidates {
+		if found, err := exec.LookPath(cand); err == nil {
+			return found
+		}
+	}
+	return "google-chrome"
+}
+
+// chromeCandidates 依序列出 Linux 上自動偵測的瀏覽器，順序與 chromedp 內建的一致
+// （本程式僅建構與部署於 Linux）。
+var chromeCandidates = []string{
+	"headless_shell", "headless-shell", "chromium", "chromium-browser",
+	"google-chrome", "google-chrome-stable", "google-chrome-beta",
+	"/usr/bin/google-chrome", "/usr/local/bin/chrome", "/snap/bin/chromium", "chrome",
+}
+
+type chromeProxy struct {
+	flag     string // 進入 --proxy-server 的位址，絕不包含帳密
+	username string
+	password string
+}
+
+// parseChromeProxy 把代理 URL 拆成「進命令列的位址」與「經 CDP 回覆的帳密」。
+func parseChromeProxy(raw string) (*chromeProxy, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if err := ValidateProxyURL(raw); err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("external: 代理位址格式錯誤: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "socks5h" {
+		scheme = "socks5"
+	}
+	p := &chromeProxy{flag: scheme + "://" + u.Host}
+	if u.User != nil {
+		p.username = u.User.Username()
+		p.password, _ = u.User.Password()
+		if strings.HasPrefix(scheme, "socks") && (p.username != "" || p.password != "") {
+			return nil, ErrChromeProxyAuthUnsupported
+		}
+	}
+	return p, nil
+}
+
+func (p *chromeProxy) needsAuth() bool {
+	return p != nil && (p.username != "" || p.password != "")
+}
+
+// chromeSession 為以本機 Chrome 程序實作的 BrowserSession。
+type chromeSession struct {
+	opts        BrowserOptions
+	proxy       *chromeProxy
+	dataDir     string
+	allocCtx    context.Context
+	allocCancel context.CancelFunc
+	rootCtx     context.Context
+	cancel      context.CancelFunc
+	version     string
+	release     func()
+	closed      atomic.Bool
+	closeOnce   sync.Once
+}
+
+// openChromeSession 啟動 Chrome 並回報版本。takeSlot 為 true 時先取得全域名額，Close 時歸還。
+func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (*chromeSession, error) {
+	proxy, err := parseChromeProxy(opt.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimSpace(opt.DataDir)
+	if base == "" {
+		base = os.TempDir()
+	}
+	dataDir, err := os.MkdirTemp(base, "tg-archive-chrome-")
+	if err != nil {
+		return nil, fmt.Errorf("external: 建立瀏覽器暫存目錄失敗: %w", err)
+	}
+	s := &chromeSession{opts: opt, proxy: proxy, dataDir: dataDir}
+	if takeSlot {
+		select {
+		case chromeSlot <- struct{}{}:
+			s.release = func() { <-chromeSlot }
+		case <-ctx.Done():
+			_ = os.RemoveAll(dataDir)
+			return nil, ctx.Err()
+		}
+	}
+
+	output := &cappedBuffer{limit: chromeStartupOutputLimit}
+	allocOpts := append(slices.Clone(chromedp.DefaultExecAllocatorOptions[:]),
+		// 以一般瀏覽器狀態載入頁面，不帶自動化旗標
+		chromedp.Flag("enable-automation", false),
+		chromedp.WindowSize(1280, 900),
+		// 受限的核心環境（LXC／OpenVZ 未啟用使用者命名空間）無法使用沙箱
+		chromedp.NoSandbox,
+		chromedp.DisableGPU,
+		chromedp.UserDataDir(dataDir),
+		chromedp.CombinedOutput(output),
+	)
+	if p := strings.TrimSpace(opt.ExecPath); p != "" {
+		allocOpts = append(allocOpts, chromedp.ExecPath(p))
+	}
+	if proxy != nil {
+		allocOpts = append(allocOpts, chromedp.ProxyServer(proxy.flag))
+	}
+
+	// 瀏覽器壽命由 Close 控制，不跟著單一下載的 context 取消
+	s.allocCtx, s.allocCancel = chromedp.NewExecAllocator(context.WithoutCancel(ctx), allocOpts...)
+	s.rootCtx, s.cancel = chromedp.NewContext(s.allocCtx)
+
+	type started struct {
+		version string
+		err     error
+	}
+	ready := make(chan started, 1)
+	go func() {
+		var st started
+		if ver, err := chromedp.CallBrowser(s.rootCtx, browser.GetVersion, cdp.Empty{}); err == nil {
+			st.version = ver.Product
+		} else {
+			st.err = err
+		}
+		ready <- st
+	}()
+	select {
+	case st := <-ready:
+		if st.err != nil {
+			_ = s.Close()
+			return nil, chromeStartError(opt.ExecPath, st.err, output.String())
+		}
+		s.version = st.version
+	case <-ctx.Done():
+		_ = s.Close()
+		// 等啟動程序收尾，避免它對已關閉的瀏覽器發出命令
+		<-ready
+		return nil, ctx.Err()
+	}
+	return s, nil
+}
+
+// chromeStartError 把啟動失敗轉成帶安裝提示的錯誤；瀏覽器輸出保留尾段供診斷（例如缺少共享庫）。
+func chromeStartError(execPath string, err error, output string) error {
+	reason := err.Error()
+	switch {
+	case errors.Is(err, exec.ErrNotFound):
+		reason = "找不到執行檔 " + DescribeChromePath(execPath)
+	case errors.Is(err, chromedp.ErrStartTimeout):
+		reason = "瀏覽器已啟動但未在時限內回應"
+	}
+	detail := "（" + reason + "）"
+	if tail := strings.TrimSpace(output); tail != "" {
+		detail += "；瀏覽器輸出：" + tail
+	}
+	return fmt.Errorf("%w%s。請安裝 Google Chrome 或 Chromium（Debian／Ubuntu：apt install chromium；"+
+		"或於「設定 → MediaFire」的 Chrome 路徑指定執行檔），或將下載引擎改為 http／auto",
+		ErrChromeNotAvailable, detail)
+}
+
+// Version 實作 BrowserSession。
+func (s *chromeSession) Version() string {
+	return s.version
+}
+
+// Close 實作 BrowserSession。
+func (s *chromeSession) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		// 先請瀏覽器自行退出，逾時或失敗再由取消 context 強制終止程序
+		cctx, cancel := context.WithTimeout(context.Background(), chromeCloseGrace)
+		_ = chromedp.Cancel(cctx)
+		cancel()
+		s.cancel()
+		s.allocCancel()
+		removeAllRetry(s.dataDir)
+		if s.release != nil {
+			s.release()
+		}
+	})
+	return nil
+}
+
+// WithPage 實作 BrowserSession。
+func (s *chromeSession) WithPage(ctx context.Context, pageURL string, readySelector string, fn func(p *BrowserPage) error) error {
+	if s.closed.Load() {
+		return ErrBrowserClosed
+	}
+	tabCtx, closeTab := chromedp.NewContext(s.rootCtx)
+	defer closeTab()
+
+	// 分頁的首次 Run 只建立分頁，不綁定瀏覽器壽命，因此可以套用逾時；
+	// 逾時必須從分頁 context 衍生，chromedp 靠 context 值找到目標分頁
+	openCtx, cancelOpen := context.WithTimeout(tabCtx, chromeTabOpenTimeout)
+	err := chromedp.Do(openCtx)
+	cancelOpen()
+	if err != nil {
+		return fmt.Errorf("external: 瀏覽器無法開啟分頁: %w", err)
+	}
+	p := s.newPage(tabCtx)
+	if s.proxy.needsAuth() {
+		if err := s.answerProxyAuth(tabCtx); err != nil {
+			return err
+		}
+	}
+
+	deadline := time.Now().Add(s.opts.readyTimeout())
+	var navErr error
+	if pageURL != "" {
+		navCtx, cancelNav := context.WithDeadline(ctx, deadline)
+		navErr = chromedp.Do(navCtx, chromedp.Navigate(pageURL))
+		cancelNav()
+		if navErr != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if navErr != nil && readySelector == "" {
+			return fmt.Errorf("external: 瀏覽器無法載入頁面: %w", navErr)
+		}
+		// 人機驗證頁常以指令稿重新導向而中斷導航，有就緒元素可等時不在此回報導航錯誤
+	}
+	if readySelector != "" {
+		if err := waitPageReady(ctx, tabCtx, p, readySelector, deadline); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w：等待 %s 出現超過 %s（%s）%s", ErrBrowserPageNotReady, readySelector,
+				s.opts.readyTimeout(), describePage(tabCtx, p), navNote(navErr))
+		}
+	}
+	return fn(p)
+}
+
+// newPage 以目前分頁建立 BrowserPage，並把各能力接到 CDP。
+func (s *chromeSession) newPage(tabCtx context.Context) *BrowserPage {
+	tgt := chromedp.FromContext(tabCtx).Target
+	var p *BrowserPage
+	p = &BrowserPage{
+		eval: func(ctx context.Context, expression string) ([]byte, error) {
+			return chromedp.Run(ctx, chromedp.Evaluate[[]byte](expression))
+		},
+		cookies: func(ctx context.Context, urls []string) ([]*network.Cookie, error) {
+			res, err := cdp.Call(ctx, tgt, network.GetCookies, network.GetCookiesParams{URLs: urls})
+			return res.Cookies, err
+		},
+		click: func(ctx context.Context, selector string) error {
+			return chromedp.Do(ctx, chromedp.Click(chromedp.CSS(selector)))
+		},
+		download: func(ctx context.Context, req BrowserDownload) (BrowserDownloadResult, error) {
+			return s.download(ctx, tabCtx, p, req)
+		},
+	}
+	if ua, err := chromedp.Run(tabCtx, chromedp.Evaluate[string]("navigator.userAgent")); err == nil {
+		p.userAgent = ua
+	}
+	return p
+}
+
+// answerProxyAuth 讓分頁對代理的認證挑戰自動回覆帳密。Chrome 的命令列不接受代理帳密，
+// 因此只以 --proxy-server 傳位址，認證改由 Fetch.authRequired 事件回覆。
+// 事件處理必須在獨立的 goroutine 進行：chromedp 的事件回呼內不可執行命令。
+func (s *chromeSession) answerProxyAuth(tabCtx context.Context) error {
+	if _, err := chromedp.Call(tabCtx, fetch.Enable, fetch.EnableParams{HandleAuthRequests: boolPtr(true)}); err != nil {
+		return fmt.Errorf("external: 瀏覽器無法啟用代理認證: %w", err)
+	}
+	tgt := chromedp.FromContext(tabCtx).Target
+	user, pass := s.proxy.username, s.proxy.password
+	// 啟用後每個請求都會被暫停，必須逐一放行
+	go func() {
+		for ev, err := range chromedp.Events(tabCtx, fetch.RequestPaused) {
+			if err != nil {
+				return
+			}
+			_, _ = cdp.Call(tabCtx, tgt, fetch.ContinueRequest, fetch.ContinueRequestParams{RequestID: ev.RequestID})
+		}
+	}()
+	go func() {
+		for ev, err := range chromedp.Events(tabCtx, fetch.AuthRequired) {
+			if err != nil {
+				return
+			}
+			resp := &fetch.AuthChallengeResponse{Response: fetch.AuthChallengeResponseResponseDefault}
+			// 只代答代理的挑戰；網站本身的 HTTP 認證維持瀏覽器預設行為
+			if ev.AuthChallenge != nil && ev.AuthChallenge.Source == fetch.AuthChallengeSourceProxy {
+				resp = &fetch.AuthChallengeResponse{
+					Response: fetch.AuthChallengeResponseResponseProvideCredentials,
+					Username: user,
+					Password: pass,
+				}
+			}
+			_, _ = cdp.Call(tabCtx, tgt, fetch.ContinueWithAuth, fetch.ContinueWithAuthParams{
+				RequestID:             ev.RequestID,
+				AuthChallengeResponse: resp,
+			})
+		}
+	}()
+	return nil
+}
+
+// downloadEvent 統一兩種下載事件，來源可能是瀏覽器層或分頁層的訂閱。
+type downloadEvent struct {
+	guid     string
+	filePath string
+	name     string
+	received int64
+	total    int64
+	state    browser.DownloadProgressState
+	begun    bool
+}
+
+// download 讓目前分頁建立一個下載並等到完成。Browser.downloadProgress 可能以瀏覽器層事件送出，
+// 也可能帶有分頁的 session ID，兩者的路由互斥，因此同時訂閱兩層以免漏接。
+// ctx 掌控本次操作的取消與逾時；tabCtx 決定事件訂閱隨分頁結束。
+func (s *chromeSession) download(ctx, tabCtx context.Context, p *BrowserPage, req BrowserDownload) (BrowserDownloadResult, error) {
+	if strings.TrimSpace(req.DestDir) == "" {
+		return BrowserDownloadResult{}, errors.New("external: 瀏覽器下載缺少目標目錄")
+	}
+	if req.URL == "" && req.ClickSelector == "" {
+		return BrowserDownloadResult{}, errors.New("external: 瀏覽器下載缺少觸發方式")
+	}
+	_, err := chromedp.Call(ctx, browser.SetDownloadBehavior, browser.SetDownloadBehaviorParams{
+		Behavior:      browser.SetDownloadBehaviorBehaviorAllow,
+		DownloadPath:  req.DestDir,
+		EventsEnabled: boolPtr(true),
+	})
+	if err != nil {
+		return BrowserDownloadResult{}, fmt.Errorf("external: 瀏覽器無法設定下載行為: %w", err)
+	}
+
+	// 訂閱必須早於觸發，事件才不會遺失
+	events := make(chan downloadEvent, 64)
+	listenCtx, stopListen := context.WithCancel(tabCtx)
+	defer stopListen()
+	go pumpDownloadEvents(listenCtx, events, chromedp.BrowserEvents(listenCtx, browser.DownloadProgress))
+	go pumpDownloadEvents(listenCtx, events, chromedp.BrowserEvents(listenCtx, browser.DownloadWillBegin))
+	go pumpDownloadEvents(listenCtx, events, chromedp.Events(listenCtx, browser.DownloadProgress))
+	go pumpDownloadEvents(listenCtx, events, chromedp.Events(listenCtx, browser.DownloadWillBegin))
+
+	// 導航到附檔回應會建立下載而不離開頁面；頁面若隨之導航，求值可能因執行環境銷毀而回錯，
+	// 屆時仍以是否出現下載事件判定成敗
+	triggerByURL := func() error {
+		_, err := chromedp.Run(ctx, chromedp.Evaluate[chromedp.Void]("location.assign("+jsString(req.URL)+")"))
+		return err
+	}
+	triggerByClick := func() error {
+		return p.click(ctx, req.ClickSelector)
+	}
+	trigger := triggerByURL
+	if req.URL == "" {
+		trigger = triggerByClick
+	}
+	triggerErr := trigger()
+
+	var (
+		guid     string
+		name     string
+		started  bool
+		fallback bool
+		last     = time.Now()
+		ticker   = time.NewTicker(time.Second)
+		grace    = time.NewTimer(chromeDownloadStartGrace)
+	)
+	defer ticker.Stop()
+	defer grace.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.cancelDownload(tabCtx, guid)
+			return BrowserDownloadResult{}, ctx.Err()
+
+		case ev := <-events:
+			// 只追蹤本次觸發的下載；頁面自行建立的其他下載予以忽略
+			if guid != "" && ev.guid != guid {
+				continue
+			}
+			switch {
+			case ev.begun:
+				guid, name = ev.guid, ev.name
+			case ev.state == browser.DownloadProgressStateCanceled:
+				s.cancelDownload(tabCtx, ev.guid)
+				return BrowserDownloadResult{}, ErrBrowserDownloadCanceled
+			case ev.state == browser.DownloadProgressStateCompleted:
+				return s.finishDownload(ev, name, req)
+			case ev.state == browser.DownloadProgressStateInProgress:
+				if guid == "" {
+					guid = ev.guid
+				}
+				started = true
+				last = time.Now()
+				if req.OnProgress != nil {
+					req.OnProgress(ev.received, ev.total)
+				}
+			}
+
+		case <-grace.C:
+			if started {
+				continue
+			}
+			// 以位址觸發卻沒有建立下載時，改以真實點擊頁面上的下載元素
+			if req.URL != "" && req.ClickSelector != "" && !fallback {
+				fallback = true
+				if err := triggerByClick(); err == nil {
+					grace.Reset(chromeDownloadStartGrace)
+					continue
+				} else {
+					triggerErr = err
+				}
+			}
+			return BrowserDownloadResult{}, fmt.Errorf("%w（%s）%s", ErrBrowserDownloadNotStarted,
+				describePage(ctx, p), causeNote(triggerErr))
+
+		case <-ticker.C:
+			if started && time.Since(last) > chromeDownloadStallLimit {
+				s.cancelDownload(tabCtx, guid)
+				return BrowserDownloadResult{}, fmt.Errorf("%w：%d 秒沒有進度", ErrBrowserDownloadStalled,
+					int(chromeDownloadStallLimit/time.Second))
+			}
+		}
+	}
+}
+
+// pumpDownloadEvents 把一個事件迭代器轉入共用通道；ctx 結束時一併結束訂閱。
+func pumpDownloadEvents[E any](ctx context.Context, out chan<- downloadEvent, seq iter.Seq2[E, error]) {
+	for ev, err := range seq {
+		if err != nil {
+			return
+		}
+		var de downloadEvent
+		switch e := any(ev).(type) {
+		case *browser.EventDownloadWillBegin:
+			de = downloadEvent{guid: e.GUID, name: e.SuggestedFilename, begun: true}
+		case *browser.EventDownloadProgress:
+			de = downloadEvent{
+				guid:     e.GUID,
+				filePath: e.FilePath,
+				received: int64(e.ReceivedBytes),
+				total:    int64(e.TotalBytes),
+				state:    e.State,
+			}
+		default:
+			continue
+		}
+		select {
+		case out <- de:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *chromeSession) finishDownload(ev downloadEvent, suggestedName string, req BrowserDownload) (BrowserDownloadResult, error) {
+	path := ev.filePath
+	if path == "" {
+		path = findCompletedDownload(req.DestDir)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return BrowserDownloadResult{}, fmt.Errorf("external: 瀏覽器回報下載完成但找不到檔案: %w", err)
+	}
+	if req.OnProgress != nil {
+		req.OnProgress(st.Size(), st.Size())
+	}
+	return BrowserDownloadResult{
+		Path:     path,
+		FileName: firstNonEmpty(sanitizeDirectName(suggestedName), sanitizeDirectName(filepath.Base(path))),
+		Bytes:    st.Size(),
+	}, nil
+}
+
+// cancelDownload 盡力中止進行中的下載；失敗不影響主流程。
+func (s *chromeSession) cancelDownload(tabCtx context.Context, guid string) {
+	if guid == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(tabCtx), 2*time.Second)
+	defer cancel()
+	_, _ = chromedp.CallBrowser(ctx, browser.CancelDownload, browser.CancelDownloadParams{GUID: guid})
+}
+
+// findCompletedDownload 在下載目錄中找出已完成的檔案：Chrome 未回報路徑，或該平台不保證提供路徑時使用。
+func findCompletedDownload(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	best, bestSize := "", int64(-1)
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil || e.IsDir() || strings.HasSuffix(e.Name(), ".crdownload") {
+			continue
+		}
+		if info.Size() > bestSize {
+			best, bestSize = filepath.Join(dir, e.Name()), info.Size()
+		}
+	}
+	return best
+}
+
+// BrowserPage 為工作階段中的一個分頁，僅能在 WithPage 的回呼內使用。
+type BrowserPage struct {
+	userAgent string
+	eval      func(ctx context.Context, expression string) ([]byte, error)
+	cookies   func(ctx context.Context, urls []string) ([]*network.Cookie, error)
+	click     func(ctx context.Context, selector string) error
+	download  func(ctx context.Context, req BrowserDownload) (BrowserDownloadResult, error)
+}
+
+// EvalJSON 在頁面執行運算式，並把 JSON 結果解碼到 out；運算式必須回傳可序列化的值。
+func (p *BrowserPage) EvalJSON(ctx context.Context, expression string, out any) error {
+	raw, err := p.eval(ctx, expression)
+	if err != nil {
+		return fmt.Errorf("external: 頁面腳本執行失敗: %w", err)
+	}
+	if len(raw) == 0 {
+		return errors.New("external: 頁面腳本未回傳結果")
+	}
+	return json.Unmarshal(raw, out)
+}
+
+// CookieHeader 回傳適用於這些位址的 Cookie，組成 HTTP 請求標頭格式；同名 Cookie 只保留一筆。
+func (p *BrowserPage) CookieHeader(ctx context.Context, urls ...string) (string, error) {
+	list, err := p.cookies(ctx, urls)
+	if err != nil {
+		return "", fmt.Errorf("external: 讀取頁面 Cookie 失敗: %w", err)
+	}
+	seen := make(map[string]bool, len(list))
+	var parts []string
+	for _, c := range list {
+		if c == nil || c.Name == "" || seen[c.Name] {
+			continue
+		}
+		seen[c.Name] = true
+		parts = append(parts, c.Name+"="+c.Value)
+	}
+	return strings.Join(parts, "; "), nil
+}
+
+// UserAgent 回傳頁面的 navigator.userAgent；取不到時為空字串。
+func (p *BrowserPage) UserAgent() string {
+	return p.userAgent
+}
+
+// Location 回報分頁目前的位址；頁面已關閉或仍在導航時回傳空字串。
+func (p *BrowserPage) Location(ctx context.Context) string {
+	var loc string
+	if err := p.EvalJSON(ctx, "location.href", &loc); err != nil {
+		return ""
+	}
+	return loc
+}
+
+// Click 以真實滑鼠事件點擊頁面上的元素。
+func (p *BrowserPage) Click(ctx context.Context, selector string) error {
+	if err := p.click(ctx, selector); err != nil {
+		return fmt.Errorf("external: 點擊頁面元素 %s 失敗: %w", selector, err)
+	}
+	return nil
+}
+
+// Download 讓瀏覽器下載 req 指定的檔案到 DestDir，並在完成後回報檔案資訊。
+func (p *BrowserPage) Download(ctx context.Context, req BrowserDownload) (BrowserDownloadResult, error) {
+	return p.download(ctx, req)
+}
+
+// waitPageReady 輪詢到就緒元素出現。輪詢由這端發起而不交給頁面內的指令稿，
+// 因此能跨越人機驗證通過後的重新導向；導航期間的求值失敗屬預期而予以忽略。
+func waitPageReady(ctx context.Context, tabCtx context.Context, p *BrowserPage, selector string, deadline time.Time) error {
+	expr := "!!document.querySelector(" + jsString(selector) + ")"
+	for {
+		var ok bool
+		if err := p.EvalJSON(ctx, expr, &ok); err == nil && ok {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := tabCtx.Err(); err != nil {
+			return fmt.Errorf("external: 瀏覽器工作階段已中止: %w", err)
+		}
+		if !time.Now().Before(deadline) {
+			return ErrBrowserPageNotReady
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(chromeReadyPollInterval):
+		}
+	}
+}
+
+// describePage 取得頁面標題與位址，供就緒逾時的錯誤訊息指出停在哪個畫面。
+func describePage(ctx context.Context, p *BrowserPage) string {
+	var info struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	}
+	if err := p.EvalJSON(ctx, "({title: document.title, url: location.href})", &info); err != nil {
+		return "無法讀取頁面狀態"
+	}
+	info.Title, info.URL = strings.TrimSpace(info.Title), strings.TrimSpace(info.URL)
+	switch {
+	case info.Title == "" && info.URL == "":
+		return "空白頁面"
+	case info.Title == "":
+		return "位址 " + info.URL
+	case info.URL == "":
+		return "標題 " + info.Title
+	}
+	return "標題 " + info.Title + "，位址 " + info.URL
+}
+
+func navNote(err error) string {
+	if err == nil {
+		return ""
+	}
+	return "；導航回報：" + err.Error()
+}
+
+func causeNote(err error) string {
+	if err == nil {
+		return ""
+	}
+	return "：" + err.Error()
+}
+
+// jsString 把字串轉成可內嵌於 JavaScript 的字面值。
+func jsString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// cappedBuffer 為執行緒安全且只保留尾段資料的緩衝區，用來收集瀏覽器啟動輸出以便診斷。
+type cappedBuffer struct {
+	mu    sync.Mutex
+	buf   []byte
+	limit int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > b.limit {
+		b.buf = b.buf[len(b.buf)-b.limit:]
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+// removeAllRetry 刪除目錄並重試：Chrome 的子程序可能在主程序退出後短暫持有檔案。
+func removeAllRetry(dir string) {
+	for range 10 {
+		if err := os.RemoveAll(dir); err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
