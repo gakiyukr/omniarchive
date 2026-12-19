@@ -55,7 +55,11 @@ func InspectWithPassword(ctx context.Context, sevenZipPath, archivePath, passwor
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return nil, classifyFailure(exitErr.ExitCode(), stderr.String())
+			errText := combineSevenZipError(stderr.String(), stdout.String())
+			if password != "" {
+				errText = strings.ReplaceAll(errText, password, "***")
+			}
+			return nil, classifyFailure(exitErr.ExitCode(), errText)
 		}
 		return nil, fmt.Errorf("archive: 7zz l -slt 失敗（%s）: %w", err, err)
 	}

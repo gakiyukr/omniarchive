@@ -100,7 +100,8 @@ func (x *Extractor) Extract(ctx context.Context, archivePath, extractDir string,
 
 	cmd := exec.CommandContext(ctx, x.SevenZipPath, args...)
 	cmd.Stdin = strings.NewReader("")
-	var stderr strings.Builder
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	exit := 0
 	if err := cmd.Run(); err != nil {
@@ -125,7 +126,7 @@ func (x *Extractor) Extract(ctx context.Context, archivePath, extractDir string,
 			return nil, &ExtractError{Kind: ErrKindCancelled, Exit: exit,
 				Message: ctxErr.Error(), Cause: ctxErr}
 		}
-		errText := stderr.String()
+		errText := combineSevenZipError(stderr.String(), stdout.String())
 		if password != "" {
 			errText = strings.ReplaceAll(errText, password, "***")
 		}
@@ -196,6 +197,35 @@ func summarize(text string, maxLen int) string {
 		summary = string([]rune(summary)[:maxLen]) + "…"
 	}
 	return summary
+}
+
+// combineSevenZipError 彙整 7z 失敗輸出：7z 25.x 常把 Missing volume、Unexpected end of archive
+// 等實際錯誤寫在 stdout 而非 stderr；stderr 為空時從 stdout 篩出錯誤行避免冒號後空白。
+func combineSevenZipError(stderrText, stdoutText string) string {
+	if s := strings.TrimSpace(stderrText); s != "" {
+		return s
+	}
+	var picked []string
+	for _, raw := range strings.Split(stdoutText, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		low := strings.ToLower(line)
+		if strings.Contains(low, "error") ||
+			strings.Contains(low, "missing volume") ||
+			strings.Contains(low, "cannot open") ||
+			strings.Contains(low, "can not open") ||
+			strings.Contains(low, "wrong password") ||
+			strings.Contains(low, "unexpected end") ||
+			strings.Contains(low, "sub items errors") {
+			picked = append(picked, line)
+		}
+	}
+	if len(picked) > 0 {
+		return strings.Join(picked, "\n")
+	}
+	return strings.TrimSpace(stdoutText)
 }
 
 // PostCheck 解壓後複查（架構 §7.6 第二層防護）：

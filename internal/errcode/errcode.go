@@ -509,7 +509,15 @@ func ClassifyMessage(msg string, phaseHint string) Code {
 		return ArcToolMissing
 	}
 	if strings.Contains(low, "archive:") || strings.Contains(raw, "解壓") {
-		if strings.Contains(low, "crc") || strings.Contains(raw, "損毀") || strings.Contains(raw, "格式不符") || strings.Contains(raw, "非壓縮") {
+		if strings.Contains(low, "crc") ||
+			strings.Contains(low, "missing volume") ||
+			strings.Contains(low, "unexpected end") ||
+			strings.Contains(low, "headers error") ||
+			strings.Contains(low, "data error") ||
+			strings.Contains(raw, "損毀") ||
+			strings.Contains(raw, "缺少分卷") ||
+			strings.Contains(raw, "格式不符") ||
+			strings.Contains(raw, "非壓縮") {
 			return ArcCorrupted
 		}
 		return ArcFailed
