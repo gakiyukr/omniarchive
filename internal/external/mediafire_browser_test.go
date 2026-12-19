@@ -706,6 +706,30 @@ func TestProbeChromeFailureIsActionableAndRedacted(t *testing.T) {
 	}
 }
 
+// 驗證類 Unix 系統上會為 Chrome 子行程準備獨立可寫的 HOME 與 XDG 目錄，避免 Crashpad 啟動失敗。
+func TestChromeSessionEnvForOS(t *testing.T) {
+	dir := t.TempDir()
+	env, err := chromeSessionEnvForOS("linux", dir)
+	if err != nil {
+		t.Fatalf("chromeSessionEnvForOS(linux) 失敗: %v", err)
+	}
+	joined := strings.Join(env, "\n")
+	for _, key := range []string{"HOME=", "XDG_CONFIG_HOME=", "XDG_CACHE_HOME=", "XDG_RUNTIME_DIR="} {
+		if !strings.Contains(joined, key) {
+			t.Fatalf("缺少必要環境變數 %s，得: %v", key, env)
+		}
+	}
+	for _, sub := range []string{"config", "cache", "runtime"} {
+		if st, err := os.Stat(filepath.Join(dir, sub)); err != nil || !st.IsDir() {
+			t.Fatalf("應預先建立 %s 目錄，err=%v", sub, err)
+		}
+	}
+	winEnv, err := chromeSessionEnvForOS("windows", dir)
+	if err != nil || len(winEnv) != 0 {
+		t.Fatalf("Windows 不應覆寫 XDG 環境變數，得 env=%v err=%v", winEnv, err)
+	}
+}
+
 // 惰性工作階段在第一次使用前不啟動瀏覽器；關閉後拒絕再使用。
 func TestLazyBrowserSessionLifecycle(t *testing.T) {
 	l := NewLazyBrowserSession(BrowserOptions{DataDir: t.TempDir()})

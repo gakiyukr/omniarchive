@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -362,6 +363,17 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 	if err != nil {
 		return nil, fmt.Errorf("external: 建立瀏覽器暫存目錄失敗: %w", err)
 	}
+	profileDir := filepath.Join(dataDir, "profile")
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		_ = os.RemoveAll(dataDir)
+		return nil, fmt.Errorf("external: 建立瀏覽器設定檔目錄失敗: %w", err)
+	}
+	envVars, err := chromeSessionEnvForOS(runtime.GOOS, dataDir)
+	if err != nil {
+		_ = os.RemoveAll(dataDir)
+		return nil, fmt.Errorf("external: 初始化瀏覽器執行環境失敗: %w", err)
+	}
+
 	s := &chromeSession{opts: opt, proxy: proxy, dataDir: dataDir}
 	if takeSlot {
 		select {
@@ -381,9 +393,12 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 		// 受限的核心環境（LXC／OpenVZ 未啟用使用者命名空間）無法使用沙箱
 		chromedp.NoSandbox,
 		chromedp.DisableGPU,
-		chromedp.UserDataDir(dataDir),
+		chromedp.UserDataDir(profileDir),
 		chromedp.CombinedOutput(output),
 	)
+	if len(envVars) > 0 {
+		allocOpts = append(allocOpts, chromedp.Env(envVars...))
+	}
 	if p := strings.TrimSpace(opt.ExecPath); p != "" {
 		allocOpts = append(allocOpts, chromedp.ExecPath(p))
 	}
@@ -423,6 +438,29 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 		return nil, ctx.Err()
 	}
 	return s, nil
+}
+
+// chromeSessionEnvForOS 在類 Unix 系統上為 Chrome 子行程建立獨立可寫的 HOME／XDG 目錄。
+// systemd 啟用 ProtectHome=yes 或服務帳號家目錄不可寫時，若未覆寫這些環境變數，
+// Chrome 無法初始化 Crashpad 資料庫而以「chrome_crashpad_handler: --database is required」退出。
+func chromeSessionEnvForOS(goos, dataDir string) ([]string, error) {
+	if goos == "windows" {
+		return nil, nil
+	}
+	configDir := filepath.Join(dataDir, "config")
+	cacheDir := filepath.Join(dataDir, "cache")
+	runtimeDir := filepath.Join(dataDir, "runtime")
+	for _, dir := range []string{configDir, cacheDir, runtimeDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	return []string{
+		"HOME=" + dataDir,
+		"XDG_CONFIG_HOME=" + configDir,
+		"XDG_CACHE_HOME=" + cacheDir,
+		"XDG_RUNTIME_DIR=" + runtimeDir,
+	}, nil
 }
 
 // chromeStartError 把啟動失敗轉成帶安裝提示的錯誤；瀏覽器輸出保留尾段供診斷（例如缺少共享庫）。
