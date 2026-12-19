@@ -391,6 +391,129 @@ func (d *ConfigDocument) Render() string {
 	return b.String()
 }
 
+// RemoteNameOf 從 rclone 目標字串（例如 "pikpak:archive/foo" 或 "R2:"）取出純 Remote 名稱。
+func RemoteNameOf(spec string) string {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(s, ':'); idx >= 0 {
+		return strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+// ExtractSectionsINI 僅擷取指定 Remote（以及其可能透過 remote/upstreams 引用的上游 Remote）
+// 的最小 INI 片段，專供中控下發單一任務執行工單給子節點，避免整份 rclone.conf 外洩。
+func (d *ConfigDocument) ExtractSectionsINI(names ...string) string {
+	if d == nil || len(names) == 0 {
+		return ""
+	}
+	byName := make(map[string]*iniSection, len(d.sections))
+	for _, sec := range d.sections {
+		byName[sec.name] = sec
+	}
+
+	included := make(map[string]bool)
+	queue := make([]string, 0, len(names))
+	for _, raw := range names {
+		n := RemoteNameOf(raw)
+		if n != "" && !included[n] {
+			if _, ok := byName[n]; ok {
+				included[n] = true
+				queue = append(queue, n)
+			}
+		}
+	}
+
+	// 遞歸納入包裝型 Remote（crypt / alias / compress / union / chunker）所引用的上游 Remote。
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		sec := byName[cur]
+		if sec == nil {
+			continue
+		}
+		for _, ln := range sec.lines {
+			if !ln.isKV {
+				continue
+			}
+			k := strings.ToLower(strings.TrimSpace(ln.key))
+			if k != "remote" && k != "upstreams" && k != "remotes" {
+				continue
+			}
+			for _, part := range splitUpstreamTokens(ln.value) {
+				// 支援 combine 的 alias=remote:path 語法與引號包裹之含空格 Remote 名稱
+				tok := strings.Trim(part, `"'`)
+				if eq := strings.IndexByte(tok, '='); eq > 0 {
+					colon := strings.IndexByte(tok, ':')
+					if colon < 0 || eq < colon {
+						tok = strings.TrimSpace(tok[eq+1:])
+					}
+				}
+				if !strings.Contains(tok, ":") {
+					continue
+				}
+				up := RemoteNameOf(tok)
+				if up != "" && !included[up] {
+					if _, ok := byName[up]; ok {
+						included[up] = true
+						queue = append(queue, up)
+					}
+				}
+			}
+		}
+	}
+
+	if len(included) == 0 {
+		return ""
+	}
+	sub := &ConfigDocument{}
+	for _, sec := range d.sections {
+		if included[sec.name] {
+			sub.sections = append(sub.sections, sec)
+		}
+	}
+	return sub.Render()
+}
+
+// splitUpstreamTokens 切分 rclone remote/upstreams 欄位，保留雙引號或單引號內含空白的 Remote 名稱。
+func splitUpstreamTokens(raw string) []string {
+	var (
+		out   []string
+		cur   strings.Builder
+		quote byte
+	)
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(ch)
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			flush()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	flush()
+	return out
+}
+
 // LoadConfigFile 讀取指定路徑的 rclone.conf；檔案不存在時回傳空文字與 exists=false。
 func LoadConfigFile(path string) (raw string, exists bool, err error) {
 	if strings.TrimSpace(path) == "" {

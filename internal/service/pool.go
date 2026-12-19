@@ -49,3 +49,33 @@ func (p *AccountPool) NextFetcher(ctx context.Context) (int64, telegram.Fetcher,
 	}
 	return 0, nil, fmt.Errorf("無可用賬號構建下載連線（共 %d 張啟用卡片）: %w", len(accs), lastErr)
 }
+
+// FetcherForAccount 取得指定本機啟用帳號的 Fetcher（若該帳號已綁定至遠端節點則直接回錯拒絕）。
+func (p *AccountPool) FetcherForAccount(ctx context.Context, accountID int64) (telegram.Fetcher, error) {
+	if accountID <= 0 {
+		return nil, fmt.Errorf("無效帳號 ID: %d", accountID)
+	}
+	mgr, err := p.svc.ManagerByID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	p.svc.MarkUsed(ctx, accountID)
+	return mgr, nil
+}
+
+// HasAnyAccount 回報帳號服務是否已接管帳號管理（true 時呼叫方禁止回退舊版 session.enc）。
+func (p *AccountPool) HasAnyAccount(ctx context.Context) bool {
+	if p == nil || p.svc == nil {
+		return false
+	}
+	has, err := p.svc.HasAnyAccount(ctx)
+	return err == nil && has
+}
+
+// IsLocalAccountActive 回報指定帳號是否仍為啟用且歸屬中控本機（供即時監聽巡檢使用，避免輪詢誤斷重連）。
+func (p *AccountPool) IsLocalAccountActive(ctx context.Context, accountID int64) bool {
+	if p == nil || p.svc == nil {
+		return false
+	}
+	return p.svc.IsLocalAccountActive(ctx, accountID)
+}

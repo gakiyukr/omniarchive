@@ -4,6 +4,7 @@ import {
   api,
   fmtTime,
   humanBytes,
+  NodesListResponse,
   PasswordRow,
   TaskDetail,
   TaskItem,
@@ -27,6 +28,7 @@ import {
   MEDIAFIRE_CHROME_MODE_LABELS,
   MEDIAFIRE_ENGINE_LABELS,
   mediaTypeLabel,
+  NODE_POLICY_LABELS,
   PASSWORD_MODE_LABELS,
   phaseLabel,
   PROXY_MODE_SHORT_LABELS,
@@ -45,9 +47,19 @@ function fmtConfigValue(
   key: string,
   v: unknown,
   proxyNames: Record<string, string>,
+  nodeNames: Record<string, string>,
 ): string {
   if (v === null || v === undefined || v === "") return "-";
   if (typeof v === "boolean") return v ? "是" : "否";
+  if (key === "node_policy" && typeof v === "string") {
+    return NODE_POLICY_LABELS[v] ?? v;
+  }
+  if (key === "target_node_id" && typeof v === "string") {
+    return v === "local" ? "中控本機" : (nodeNames[v] ?? v);
+  }
+  if (key === "target_account_id" && typeof v === "number") {
+    return v > 0 ? `#${v}` : "自動";
+  }
   if (key === "proxy_mode" && typeof v === "string") {
     return PROXY_MODE_SHORT_LABELS[v] ?? v;
   }
@@ -123,6 +135,7 @@ export default function TaskDetailModal({
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   const [metaPreview, setMetaPreview] = useState<{ name: string; raw: string } | null>(null);
   const [proxyNames, setProxyNames] = useState<Record<string, string>>({});
+  const [nodeNames, setNodeNames] = useState<Record<string, string>>({});
   const [passwords, setPasswords] = useState<PasswordRow[]>([]);
   const [retryPwOpen, setRetryPwOpen] = useState(false);
   const [retryPwValue, setRetryPwValue] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
@@ -149,6 +162,14 @@ export default function TaskDetailModal({
       .get<{ items: PasswordRow[] }>("/api/passwords")
       .then((res) => setPasswords(res.items ?? []))
       .catch(() => setPasswords([]));
+    api
+      .get<NodesListResponse>("/api/nodes")
+      .then((res) => {
+        const m: Record<string, string> = {};
+        for (const n of res.nodes ?? []) m[n.id] = n.name;
+        setNodeNames(m);
+      })
+      .catch(() => {});
   }, [taskId]);
 
   const fetchDetail = useCallback(async (id: number) => {
@@ -402,6 +423,14 @@ export default function TaskDetailModal({
               label="下載帳號"
               value={d.account_id ? `#${d.account_id}` : "預設"}
             />
+            <Info
+              label="執行節點"
+              value={
+                d.assigned_node_id
+                  ? nodeNames[d.assigned_node_id] ?? d.assigned_node_id
+                  : "中控本機"
+              }
+            />
             <Info label="重試次數" value={String(d.attempts)} />
             <Info label="建立時間" value={fmtTime(d.created_at)} />
             <Info label="開始時間" value={fmtTime(d.started_at ?? 0)} />
@@ -424,7 +453,7 @@ export default function TaskDetailModal({
                   <Info
                     key={k}
                     label={taskConfigLabel(k)}
-                    value={fmtConfigValue(k, v, proxyNames)}
+                    value={fmtConfigValue(k, v, proxyNames, nodeNames)}
                   />
                 ))}
               </div>

@@ -20,6 +20,7 @@ import (
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
 	"github.com/gakiyukr/tg-archive/internal/external"
+	"github.com/gakiyukr/tg-archive/internal/nodes"
 	"github.com/gakiyukr/tg-archive/internal/notify"
 	"github.com/gakiyukr/tg-archive/internal/plugins"
 	"github.com/gakiyukr/tg-archive/internal/rules"
@@ -55,6 +56,8 @@ type Server struct {
 	helperBots *service.HelperBotService
 	notifier   *notify.Service
 	botCtrl    *bot.Controller
+	// nodes 管理分散式子節點、租約與最小權限工單派發
+	nodes *nodes.Service
 	// taskSvc 為全 Server 共用（與 run 的 Scheduler 共用時可即時取消在途 Worker）；
 	// 不再每個請求新建 Service，否則 Pause/Cancel 的 activeRuns 註冊表互相看不到。
 	taskSvcMu sync.Mutex
@@ -118,6 +121,8 @@ func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySi
 	})
 	s.localFiles = service.NewLocalFileService(db, log,
 		cfg.Paths.Files, cfg.Paths.Downloads, cfg.Paths.Extract)
+	s.nodes = nodes.NewService(db, key, cfg, s.taskSvc, s.accounts,
+		service.NewPasswordService(db, key, log), log)
 	if err := s.ensureAdminPassword(); err != nil {
 		return nil, err
 	}
@@ -163,6 +168,13 @@ func (s *Server) SetTaskService(svc *tasks.Service) {
 	s.taskSvcMu.Lock()
 	s.taskSvc = svc
 	s.taskSvcMu.Unlock()
+}
+
+// SetNodeService 注入與 Scheduler 共用的分散式子節點服務。
+func (s *Server) SetNodeService(ns *nodes.Service) {
+	if ns != nil {
+		s.nodes = ns
+	}
 }
 
 // ensureAdminPassword 確保管理員密碼可用：
@@ -220,6 +232,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /api/telegram/accounts/{id}", s.requireAuthCSRF(s.handleAccountRemove))
 	mux.Handle("PUT /api/telegram/accounts/{id}/credentials", s.requireAuthCSRF(s.handleAccountCredentials))
 	mux.Handle("POST /api/telegram/accounts/{id}/sync-chats", s.requireAuthCSRF(s.handleAccountSyncChats))
+	mux.Handle("PUT /api/telegram/accounts/{id}/bind-node", s.requireAuthCSRF(s.handleAccountBindNode))
 	mux.Handle("PUT /api/telegram/credentials", s.requireAuthCSRF(s.handleTelegramCredentialsPut))
 	mux.Handle("POST /api/telegram/login/phone", s.requireAuthCSRF(s.handleTelegramLoginPhone))
 	mux.Handle("POST /api/telegram/login/qr", s.requireAuthCSRF(s.handleTelegramLoginQR))
@@ -338,6 +351,26 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/system/restart", s.requireAuthCSRF(s.handleSystemRestart))
 	mux.Handle("GET /api/system/update", s.requireAuth(s.handleSystemUpdateCheck))
 	mux.Handle("POST /api/system/update", s.requireAuthCSRF(s.handleSystemUpdateApply))
+
+	// 分散式子節點管理 API（管理員認證 + CSRF）
+	mux.Handle("GET /api/nodes", s.requireAuth(s.handleNodesList))
+	mux.Handle("PUT /api/nodes/local-worker", s.requireAuthCSRF(s.handleNodesLocalWorkerPut))
+	mux.Handle("POST /api/nodes/enroll-token", s.requireAuthCSRF(s.handleNodeEnrollTokenCreate))
+	mux.Handle("PUT /api/nodes/{id}", s.requireAuthCSRF(s.handleNodeUpdate))
+	mux.Handle("POST /api/nodes/{id}/drain", s.requireAuthCSRF(s.handleNodeDrain))
+	mux.Handle("POST /api/nodes/{id}/resume", s.requireAuthCSRF(s.handleNodeResume))
+	mux.Handle("POST /api/nodes/{id}/upgrade", s.requireAuthCSRF(s.handleNodeUpgrade))
+	mux.Handle("POST /api/nodes/{id}/install-chrome", s.requireAuthCSRF(s.handleNodeInstallChrome))
+	mux.Handle("DELETE /api/nodes/{id}", s.requireAuthCSRF(s.handleNodeDelete))
+	// 一鍵安裝腳本（憑一次性註冊權杖驗證，無需管理員 Cookie）
+	mux.HandleFunc("GET /api/nodes/install.sh", s.handleNodeInstallScript)
+
+	// 分散式子節點協議端點（獨立 Bearer 驗簽，與管理員會話完全隔離）
+	mux.HandleFunc("POST /api/agent/enroll", s.handleAgentEnroll)
+	mux.HandleFunc("POST /api/agent/heartbeat", s.handleAgentHeartbeat)
+	mux.HandleFunc("POST /api/agent/claim", s.handleAgentClaim)
+	mux.HandleFunc("POST /api/agent/tasks/{id}/progress", s.handleAgentTaskProgress)
+	mux.HandleFunc("POST /api/agent/tasks/{id}/complete", s.handleAgentTaskComplete)
 
 	// 靜態資源（embed 前端；SPA fallback）
 	mux.Handle("/", s.handleStatic())

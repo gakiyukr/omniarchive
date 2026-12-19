@@ -97,8 +97,11 @@ func (s *Server) handleTelegraphCreate(w http.ResponseWriter, r *http.Request) {
 			TargetRemote string `json:"target_remote"`
 			AutoUpload   *bool  `json:"auto_upload"`
 			KeepLocal    *bool  `json:"keep_local"`
-			ProxyMode    string `json:"proxy_mode"`
-			ProxyID      string `json:"proxy_id"`
+			ProxyMode    string   `json:"proxy_mode"`
+			ProxyID      string   `json:"proxy_id"`
+			NodePolicy   string   `json:"node_policy"`
+			TargetNodeID string   `json:"target_node_id"`
+			TargetTags   []string `json:"target_tags"`
 		} `json:"config"`
 	}
 	if err := readJSON(r, &req); err != nil {
@@ -107,6 +110,12 @@ func (s *Server) handleTelegraphCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if !tasks.ValidProxyMode(req.Config.ProxyMode) {
 		writeError(w, http.StatusBadRequest, "INVALID", "無效的代理模式（支援 direct / resolve_only / all）")
+		return
+	}
+	nodePolicy, targetNodeID, targetTags, err := s.validateNodeRouting(
+		r.Context(), req.Config.NodePolicy, req.Config.TargetNodeID, req.Config.TargetTags)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
 
@@ -160,6 +169,9 @@ func (s *Server) handleTelegraphCreate(w http.ResponseWriter, r *http.Request) {
 			DestName:     destName,
 			ProxyMode:    strings.TrimSpace(req.Config.ProxyMode),
 			ProxyID:      strings.TrimSpace(req.Config.ProxyID),
+			NodePolicy:   nodePolicy,
+			TargetNodeID: targetNodeID,
+			TargetTags:   targetTags,
 		},
 	})
 	if errors.Is(err, tasks.ErrDuplicate) {
@@ -171,5 +183,6 @@ func (s *Server) handleTelegraphCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
+	task.Config.ManualPasswordsEnc = ""
 	writeJSON(w, task)
 }

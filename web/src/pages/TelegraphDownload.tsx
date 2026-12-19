@@ -3,6 +3,12 @@ import { createPortal } from "react-dom";
 import { api } from "../api";
 import { Field, inputClass, primaryBtn } from "../components/Modal";
 import {
+  defaultNodeTarget,
+  NodeTargetField,
+  NodeTargetValue,
+  toNodePayload,
+} from "../components/NodeTargetField";
+import {
   ExternalProxyEntry,
   parseProxiesFromSettings,
   ProxyMode,
@@ -49,6 +55,7 @@ export default function TelegraphDownload({
   const [proxies, setProxies] = useState<ExternalProxyEntry[]>([]);
   const [proxyMode, setProxyMode] = useState<ProxyMode>("direct");
   const [proxyID, setProxyID] = useState("");
+  const [nodeTarget, setNodeTarget] = useState<NodeTargetValue>(defaultNodeTarget);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -115,6 +122,7 @@ export default function TelegraphDownload({
         dest_name: destName.trim(),
         proxy_mode: proxyMode,
         proxy_id: proxyMode === "direct" ? "" : proxyID,
+        ...toNodePayload(nodeTarget),
       };
       if (uploadChoice === "default") {
         // 預設位置：不帶 target_remote / auto_upload，由後端套用
@@ -250,6 +258,8 @@ export default function TelegraphDownload({
                   <p className="text-xs text-dim2">（無可用 Remote——請檢查 rclone 配置）</p>
                 )}
               </div>
+
+              <NodeTargetField value={nodeTarget} onChange={setNodeTarget} />
 
               <div className="flex items-center justify-between gap-3 border-t border-line pt-3">
                 <span className="text-xs text-dim">

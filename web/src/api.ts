@@ -89,6 +89,10 @@ export interface Task {
   upload_total_items: number;
   /** 本任務下載所用的賬號卡片 ID（0 = 單賬號模式或未分流）。 */
   account_id: number;
+  /** 承接此任務的子節點 ID（空 = 中控本機）。 */
+  assigned_node_id?: string;
+  /** 子節點租約截止時間（UTC 毫秒）。 */
+  lease_until?: number;
   error: string;
   attempts: number;
   created_at: number;
@@ -103,6 +107,8 @@ export interface Account {
   name?: string;
   username?: string;
   enabled: boolean;
+  /** 該帳號手動分配的唯一執行節點 ID（空 = 中控本機）。 */
+  bound_node_id?: string;
   has_own_credentials: boolean;
   last_used_at: number;
   created_at: number;
@@ -114,6 +120,59 @@ export interface TaskDetail extends Task {
   fingerprint?: string;
   started_at?: number;
   completed_at?: number;
+}
+
+export interface BoundAccountBrief {
+  id: number;
+  label: string;
+  phone?: string;
+  username?: string;
+  enabled: boolean;
+}
+
+export interface WorkerNode {
+  id: string;
+  name: string;
+  status: "online" | "offline" | "draining" | "disabled" | string;
+  version: string;
+  os_arch: string;
+  ip_addr: string;
+  tags: string[];
+  capabilities: string[];
+  max_concurrent: number;
+  running_count: number;
+  free_bytes: number;
+  total_bytes: number;
+  pending_command?: string;
+  last_error?: string;
+  last_heartbeat_at: number;
+  created_at: number;
+  updated_at: number;
+  bound_accounts: BoundAccountBrief[];
+}
+
+export interface NodesListResponse {
+  nodes: WorkerNode[];
+  local_worker_enabled: boolean;
+  server_version: string;
+  summary: {
+    total_nodes: number;
+    online_nodes: number;
+    total_slots: number;
+    running_count: number;
+    free_bytes: number;
+  };
+}
+
+export interface EnrollTokenResponse {
+  token: string;
+  node_name: string;
+  tags: string[];
+  max_concurrent: number;
+  expires_at: number;
+  master_url: string;
+  script_url: string;
+  install_command: string;
 }
 
 export interface ChatRow {

@@ -123,8 +123,12 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 			DestName         string   `json:"dest_name"`
 			Stream           bool    `json:"stream"`
 			SaveMetadata     bool    `json:"save_metadata"`
-			ConflictPolicy   string  `json:"conflict_policy"`
-			FilenameTemplate string  `json:"filename_template"`
+			ConflictPolicy   string   `json:"conflict_policy"`
+			FilenameTemplate string   `json:"filename_template"`
+			NodePolicy       string   `json:"node_policy"`
+			TargetNodeID     string   `json:"target_node_id"`
+			TargetTags       []string `json:"target_tags"`
+			TargetAccountID  int64    `json:"target_account_id"`
 		} `json:"config"`
 	}
 	if err := readJSON(r, &req); err != nil {
@@ -175,6 +179,41 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		keepLocal = *req.Config.KeepLocal
 	}
 
+	nodePolicy, targetNodeID, targetTags, err := s.validateNodeRouting(
+		r.Context(), req.Config.NodePolicy, req.Config.TargetNodeID, req.Config.TargetTags)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if req.Config.TargetAccountID > 0 && s.accounts != nil {
+		bound, berr := s.accounts.BoundNodeOf(r.Context(), req.Config.TargetAccountID)
+		if berr != nil {
+			writeError(w, http.StatusBadRequest, "INVALID", "指定的 Telegram 帳號不存在")
+			return
+		}
+		if bound != "" {
+			if nodePolicy == tasks.NodePolicyLocal || nodePolicy == tasks.NodePolicyTag ||
+				(nodePolicy == tasks.NodePolicyPin && targetNodeID != "" && targetNodeID != bound) {
+				writeError(w, http.StatusBadRequest, "INVALID",
+					fmt.Sprintf("指定的 Telegram 帳號 #%d 已分配給節點 %s，無法在所選節點或標籤策略下執行", req.Config.TargetAccountID, bound))
+				return
+			}
+			nodePolicy = tasks.NodePolicyPin
+			targetNodeID = bound
+			targetTags = nil
+		} else {
+			if nodePolicy == tasks.NodePolicyTag || (nodePolicy == tasks.NodePolicyPin && targetNodeID != "" && targetNodeID != "local") {
+				writeError(w, http.StatusBadRequest, "INVALID",
+					fmt.Sprintf("指定的 Telegram 帳號 #%d 歸屬中控本機，請先至「Telegram 帳號」頁將其分配給目標子節點", req.Config.TargetAccountID))
+				return
+			}
+			// 歸屬中控本機的帳號：即使純中控模式開啟或選自動均衡，也明確收斂為中控本機執行，防止任務卡死於 pending
+			nodePolicy = tasks.NodePolicyLocal
+			targetNodeID = ""
+			targetTags = nil
+		}
+	}
+
 	pwCfg, err := s.prepareTaskPasswords(r.Context(), req.Config.PasswordMode, req.Config.PasswordIDs, req.Config.ManualPasswords, req.Config.SaveToVault, req.Config.SaveLabel, req.Config.DestName)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
@@ -201,6 +240,10 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 			SaveMetadata:        req.Config.SaveMetadata,
 			ConflictPolicy:      req.Config.ConflictPolicy,
 			FilenameTemplate:    req.Config.FilenameTemplate,
+			NodePolicy:          nodePolicy,
+			TargetNodeID:        targetNodeID,
+			TargetTags:          targetTags,
+			TargetAccountID:     req.Config.TargetAccountID,
 		},
 	})
 	if errors.Is(err, tasks.ErrDuplicate) {
@@ -211,6 +254,7 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
+	task.Config.ManualPasswordsEnc = ""
 	writeJSON(w, task)
 }
 
@@ -252,6 +296,7 @@ func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 		return
 	}
+	task.Config.ManualPasswordsEnc = ""
 	writeJSON(w, task)
 }
 
@@ -567,7 +612,7 @@ func (s *Server) handlePasswordsList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 		return
 	}
-	// 永不返回明文/密文（僅 id/label/統計）
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, map[string]any{"items": list})
 }
 
@@ -952,6 +997,7 @@ func (s *Server) resolveProxyForMode(ctx context.Context, mode, proxyID string) 
 }
 
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, s.settingsView(r))
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -268,6 +270,11 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 		AudioFormat      string               `json:"audio_format"`
 		YtdlpArgs        []string             `json:"ytdlp_args"`
 		Headers          map[string]string    `json:"headers"`
+		NodePolicy       string               `json:"node_policy"`
+		TargetNodeID     string               `json:"target_node_id"`
+		TargetTags       []string             `json:"target_tags"`
+		// SplitTasks 為 true 且傳入多筆連結時，自動拆分為多個獨立任務以便分散至多台子節點並行執行。
+		SplitTasks bool `json:"split_tasks"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
@@ -275,6 +282,12 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	}
 	if !tasks.ValidProxyMode(req.ProxyMode) {
 		writeError(w, http.StatusBadRequest, "INVALID", "無效的代理模式（支援 direct / resolve_only / all）")
+		return
+	}
+	nodePolicy, targetNodeID, targetTags, err := s.validateNodeRouting(
+		r.Context(), req.NodePolicy, req.TargetNodeID, req.TargetTags)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
 	extProxy, err := s.resolveProxyForMode(r.Context(), req.ProxyMode, req.ProxyID)
@@ -349,43 +362,113 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	if req.KeepLocal != nil {
 		keepLocal = *req.KeepLocal
 	}
+	// 先過濾並預檢 URLs 與基本欄位，全部合法後再呼叫 prepareTaskPasswords（避免無效請求提前寫入密碼庫）
+	cleanedURLs := make([]tasks.ExternalItem, 0, len(req.URLs))
+	for _, it := range req.URLs {
+		u := strings.TrimSpace(it.URL)
+		if u == "" {
+			continue
+		}
+		cleanedURLs = append(cleanedURLs, tasks.ExternalItem{URL: u, FileName: strings.TrimSpace(it.FileName)})
+	}
+	if len(cleanedURLs) == 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "請提供至少一個有效的下載連結")
+		return
+	}
+	if strings.TrimSpace(req.DestName) == "" {
+		writeError(w, http.StatusBadRequest, "INVALID", "請填寫保存資料夾名（dest_name）")
+		return
+	}
+	req.URLs = cleanedURLs
+
 	pwCfg, err := s.prepareTaskPasswords(r.Context(), req.PasswordMode, req.PasswordIDs, req.ManualPasswords, req.SaveToVault, req.SaveLabel, req.DestName)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
+	baseCfg := tasks.Config{
+		DestName:            req.DestName,
+		TargetRemote:        targetRemote,
+		AutoUpload:          autoUpload,
+		KeepLocal:           keepLocal,
+		Extract:             req.Extract,
+		PasswordMode:        pwCfg.mode,
+		PasswordIDs:         pwCfg.ids,
+		ManualPasswordsEnc:  pwCfg.manualEnc,
+		ManualPasswordCount: pwCfg.manualCount,
+		SaveMetadata:        req.SaveMetadata,
+		ConflictPolicy:      req.ConflictPolicy,
+		FilenameTemplate:    req.FilenameTemplate,
+		ProxyMode:           strings.TrimSpace(req.ProxyMode),
+		ProxyID:             strings.TrimSpace(req.ProxyID),
+		MediaFireEngine:     external.NormalizeMediaFireEngine(mfEngine),
+		MediaFireChromeMode: mfChromeMode,
+		YtdlpFormat:         req.YtdlpFormat,
+		ExtractAudio:        req.ExtractAudio,
+		AudioFormat:         req.AudioFormat,
+		YtdlpArgs:           req.YtdlpArgs,
+		Headers:             req.Headers,
+		NodePolicy:          nodePolicy,
+		TargetNodeID:        targetNodeID,
+		TargetTags:          targetTags,
+	}
+
+	// 大批量拆單模式：多筆連結自動拆成多個獨立任務，讓多台子節點依併發槽位並行領取；
+	// 同時以 usedNames 保證每筆子任務的 DestName 唯一不撞名。
+	if req.SplitTasks && len(req.URLs) > 1 {
+		created := make([]*tasks.Task, 0, len(req.URLs))
+		usedNames := make(map[string]int, len(req.URLs))
+		cleanRoot := strings.TrimSpace(req.DestName)
+		for idx, item := range req.URLs {
+			cfg := baseCfg
+			candName := fmt.Sprintf("%s_%02d", cleanRoot, idx+1)
+			if item.FileName != "" {
+				base := strings.TrimSuffix(item.FileName, filepath.Ext(item.FileName))
+				if base != "" {
+					candName = cleanRoot + "_" + base
+				}
+			}
+			key := strings.ToLower(candName)
+			usedNames[key]++
+			if usedNames[key] > 1 {
+				candName = fmt.Sprintf("%s_%02d", candName, usedNames[key])
+			}
+			cfg.DestName = candName
+			title := strings.TrimSpace(req.Title)
+			if title != "" {
+				title = fmt.Sprintf("%s [%d/%d]", title, idx+1, len(req.URLs))
+			}
+			t, err := s.taskService().CreateExternal(r.Context(), tasks.CreateExternalParams{
+				Type:   tasks.TaskType(req.Type),
+				Title:  title,
+				URLs:   []tasks.ExternalItem{item},
+				Config: cfg,
+			})
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+				return
+			}
+			t.Config.ManualPasswordsEnc = ""
+			created = append(created, t)
+		}
+		writeJSON(w, map[string]any{
+			"tasks": created,
+			"count": len(created),
+		})
+		return
+	}
+
 	t, err := s.taskService().CreateExternal(r.Context(), tasks.CreateExternalParams{
-		Type:  tasks.TaskType(req.Type),
-		Title: req.Title,
-		URLs:  req.URLs,
-		Config: tasks.Config{
-			DestName:            req.DestName,
-			TargetRemote:        targetRemote,
-			AutoUpload:          autoUpload,
-			KeepLocal:           keepLocal,
-			Extract:             req.Extract,
-			PasswordMode:        pwCfg.mode,
-			PasswordIDs:         pwCfg.ids,
-			ManualPasswordsEnc:  pwCfg.manualEnc,
-			ManualPasswordCount: pwCfg.manualCount,
-			SaveMetadata:        req.SaveMetadata,
-			ConflictPolicy:   req.ConflictPolicy,
-			FilenameTemplate: req.FilenameTemplate,
-			ProxyMode:           strings.TrimSpace(req.ProxyMode),
-			ProxyID:             strings.TrimSpace(req.ProxyID),
-			MediaFireEngine:     external.NormalizeMediaFireEngine(mfEngine),
-			MediaFireChromeMode: mfChromeMode,
-			YtdlpFormat:         req.YtdlpFormat,
-			ExtractAudio:     req.ExtractAudio,
-			AudioFormat:      req.AudioFormat,
-			YtdlpArgs:        req.YtdlpArgs,
-			Headers:          req.Headers,
-		},
+		Type:   tasks.TaskType(req.Type),
+		Title:  req.Title,
+		URLs:   req.URLs,
+		Config: baseCfg,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
+	t.Config.ManualPasswordsEnc = ""
 	writeJSON(w, t)
 }
 

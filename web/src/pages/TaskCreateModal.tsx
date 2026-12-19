@@ -82,16 +82,16 @@ export default function TaskCreateModal({
         ) : source === "mediafire" ? (
           <MediaFireDownload
             footerSlot={footerSlot}
-            onCreated={() => {
-              onCreated("MediaFire 下載任務已建立，調度器將自動執行。");
+            onCreated={(msg) => {
+              onCreated(msg || "MediaFire 下載任務已建立，調度器將自動執行。");
               onClose();
             }}
           />
         ) : (
           <ExternalDownload
             footerSlot={footerSlot}
-            onCreated={() => {
-              onCreated("外部下載任務已建立，調度器將自動執行。");
+            onCreated={(msg) => {
+              onCreated(msg || "外部下載任務已建立，調度器將自動執行。");
               onClose();
             }}
           />

@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gakiyukr/tg-archive/internal/bot"
+	"github.com/gakiyukr/tg-archive/internal/nodes"
 	"github.com/gakiyukr/tg-archive/internal/notify"
 	"github.com/gakiyukr/tg-archive/internal/plugins"
 	"github.com/gakiyukr/tg-archive/internal/rules"
@@ -73,6 +74,7 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 			pluginsSvc := plugins.NewService(app.DB, app.Log)
 			helperBotsSvc := service.NewHelperBotService(app.DB, app.Key)
 			notifierSvc := notify.NewService(app.DB, app.Key, app.Log)
+			nodesSvc := nodes.NewService(app.DB, app.Key, app.Cfg, svc, accSvc, pwSvc, app.Log)
 
 			// 掛載任務狀態轉移事件 → Webhook / Exec Hook / Telegram Bot 通知
 			svc.SetTransitionHook(func(t *tasks.Task, to tasks.Status, errMsg string) {
@@ -124,14 +126,21 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				Interval:        5 * time.Second,
 				EventsRetention: time.Duration(app.Cfg.Limits.EventsRetentionDays) * 24 * time.Hour,
 				Log:             app.Log,
-				// 動態憑證或任一啟用賬號卡片皆可提供 MTProto 連線。
+				// 僅檢查歸屬中控本機的啟用帳號（已分配給遠端節點的帳號絕不計入中控本機能力）。
+				// 一旦系統已建立過帳號卡片，絕不回退舊版 session.enc。
 				CanFetch: func(ctx context.Context) bool {
-					if _, err := credStore.GetTelegramCredentials(ctx); err == nil {
+					if n, err := accSvc.CountLocalEnabled(ctx); err == nil && n > 0 {
 						return true
 					}
-					n, err := accSvc.CountEnabled(ctx)
-					return err == nil && n > 0
+					if hasAny, err := accSvc.HasAnyAccount(ctx); err == nil && hasAny {
+						return false
+					}
+					_, credErr := credStore.GetTelegramCredentials(ctx)
+					return credErr == nil
 				},
+				LocalWorkerEnabled: nodesSvc.LocalWorkerEnabled,
+				ReclaimLeases:      nodesSvc.ReclaimExpiredLeases,
+				CanRunLocally:      nodesSvc.CanTaskRunLocally,
 			})
 
 			// SIGINT/SIGTERM 或 Web 請求重啟 → 優雅停止（在跑任務保存進度）
@@ -165,6 +174,9 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 						}
 					}
 					if mgr == nil {
+						if accountPool.HasAnyAccount(lctx) {
+							return nil, fmt.Errorf("中控本機目前無可用的啟用 Telegram 帳號（請確認是否有帳號歸屬中控本機且已啟用）")
+						}
 						var err error
 						mgr, err = dynFetcher.manager(lctx)
 						if err != nil {
@@ -185,6 +197,7 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 					return err
 				}
 				webServer.SetTaskService(svc)
+				webServer.SetNodeService(nodesSvc)
 				webServer.SetMonitorService(monitorSvc)
 				webServer.SetAutomationServices(rulesSvc, pluginsSvc, helperBotsSvc, notifierSvc, botCtrl)
 				webServer.SetRestartHook(func() {

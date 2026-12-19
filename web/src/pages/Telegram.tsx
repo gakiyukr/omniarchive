@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
-import { Account, api, ChatRow, fmtTime } from "../api";
+import { CustomSelect } from "../components/ui/select";
+import { Account, api, ChatRow, fmtTime, NodesListResponse, WorkerNode } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import { notify } from "../components/toast-provider";
-import { peerTypeLabel } from "../lib/labels";
+import { LOGIN_STATE_LABELS, peerTypeLabel, statusLabel } from "../lib/labels";
 import HelperBotsSection from "./HelperBotsSection";
 
 // Telegram 頁：賬號卡片（多賬號管理）→「+ 新增賬號」登入（手機號+SMS+2FA
@@ -39,6 +40,7 @@ const STATE_TONES: Record<string, string> = {
 export default function TelegramPage() {
   const [status, setStatus] = useState<TelegramStatus | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [nodes, setNodes] = useState<WorkerNode[]>([]);
   const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
   const [editingCreds, setEditingCreds] = useState(false);
@@ -61,10 +63,20 @@ export default function TelegramPage() {
     }
   }, []);
 
+  const loadNodes = useCallback(async () => {
+    try {
+      const d = await api.get<NodesListResponse>("/api/nodes");
+      setNodes(d.nodes ?? []);
+    } catch {
+      // 節點清單載入失敗不阻斷 Telegram 頁顯示
+    }
+  }, []);
+
   const reload = useCallback(() => {
     loadStatus();
     loadAccounts();
-  }, [loadStatus, loadAccounts]);
+    loadNodes();
+  }, [loadStatus, loadAccounts, loadNodes]);
 
   const handleFlowChange = useCallback((nextFlow: LoginFlow | null) => {
     setStatus((prev) => (prev ? { ...prev, login_flow: nextFlow } : prev));
@@ -127,7 +139,7 @@ export default function TelegramPage() {
                 賬號（{accounts.filter((a) => a.enabled).length}/{accounts.length} 啟用）
               </h2>
               <p className="mt-0.5 text-xs text-dim">
-                下載任務自動在啟用的賬號間逐任務輪詢分流，攤平 API 調用量避免封號。
+                下載任務自動在啟用的賬號間逐任務輪詢分流，攤平 API 調用量避免封號；每個帳號可手動分配給唯一子節點（一個號僅屬一個節點，徹底避免多端連線衝突）。
               </p>
             </div>
             <Button
@@ -142,7 +154,7 @@ export default function TelegramPage() {
           {/* 賬號卡片網格 */}
           <div className="grid gap-3 sm:grid-cols-2">
             {accounts.map((a) => (
-              <AccountCard key={a.id} account={a} onChanged={reload} />
+              <AccountCard key={a.id} account={a} nodes={nodes} onChanged={reload} />
             ))}
           </div>
           {accounts.length === 0 && !adding && (
@@ -176,15 +188,41 @@ export default function TelegramPage() {
 
 function AccountCard({
   account,
+  nodes,
   onChanged,
 }: {
   account: Account;
+  nodes: WorkerNode[];
   onChanged: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [showCreds, setShowCreds] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+
+  const boundNode = nodes.find((n) => n.id === account.bound_node_id);
+  const isRemoteBound = Boolean(account.bound_node_id);
+
+  const bindNode = async (nextNodeID: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      await api.put(`/api/telegram/accounts/${account.id}/bind-node`, {
+        node_id: nextNodeID === "local" ? "" : nextNodeID,
+      });
+      const targetName =
+        nextNodeID === "local" || !nextNodeID
+          ? "中控本機"
+          : (nodes.find((n) => n.id === nextNodeID)?.name ?? nextNodeID);
+      notify.success(`已將帳號「${account.label}」分配至「${targetName}」`);
+      onChanged();
+    } catch (e: any) {
+      setError(e.message);
+      notify.error(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const toggle = async () => {
     setBusy(true);
@@ -266,6 +304,41 @@ function AccountCard({
           : " · 尚未用於下載"}
       </p>
 
+      {/* 手動節點歸屬（一個帳號僅能分配給一個節點，防多端 AUTH_KEY_DUPLICATED） */}
+      <div className="space-y-1 rounded-lg border border-line bg-panel2/50 p-2.5">
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <span className="font-medium text-soft">歸屬執行節點</span>
+          <span className="text-[11px] text-dim">
+            {isRemoteBound
+              ? `獨佔子節點：${boundNode?.name ?? account.bound_node_id}`
+              : "中控本機"}
+          </span>
+        </div>
+        {nodes.length > 0 ? (
+          <CustomSelect
+            value={account.bound_node_id || "local"}
+            onValueChange={bindNode}
+            disabled={busy}
+            options={[
+              { value: "local", label: "中控本機（預設）" },
+              ...nodes.map((n) => ({
+                value: n.id,
+                label: `子節點：${n.name}（${statusLabel(n.status)}）`,
+              })),
+            ]}
+          />
+        ) : (
+          <p className="text-[11px] text-dim">
+            目前歸屬中控本機；至「子節點集群」新增子節點後，即可手動將此帳號專屬指派給特定子節點。
+          </p>
+        )}
+        {isRemoteBound && (
+          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+            已指派給子節點後，中控本機不再連線此帳號，確保單一 Session 不衝突。
+          </p>
+        )}
+      </div>
+
       {error && <p className="text-xs text-red-400">{error}</p>}
 
       <div className="flex flex-wrap gap-1.5 pt-1">
@@ -280,10 +353,10 @@ function AccountCard({
         <Button
           size="sm"
           variant="secondary"
-          isDisabled={busy}
+          isDisabled={busy || isRemoteBound}
           onPress={syncChats}
         >
-          同步聊天
+          {isRemoteBound ? "同步聊天（子節點獨佔）" : "同步聊天"}
         </Button>
         <Button
           size="sm"
@@ -615,7 +688,7 @@ function LoginWizard({
       {flow && (
         <div className="space-y-3 rounded-md border border-line p-3">
           <p className={`text-sm font-medium ${STATE_TONES[flow.state] ?? ""}`}>
-            {flow.kind === "phone" ? "手機號登入" : "掃碼登入"} — {flow.state}
+            {flow.kind === "phone" ? "手機號登入" : "掃碼登入"} — {LOGIN_STATE_LABELS[flow.state] ?? flow.state}
           </p>
           {flow.code_hint && (
             <p className="text-xs text-dim">{flow.code_hint}</p>

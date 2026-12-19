@@ -8,6 +8,12 @@ import {
   ExtractPasswordPicker,
   PasswordPickerValue,
 } from "../components/ExtractPasswordPicker";
+import {
+  defaultNodeTarget,
+  NodeTargetField,
+  NodeTargetValue,
+  toNodePayload,
+} from "../components/NodeTargetField";
 import { Field } from "../components/Modal";
 import {
   ExternalProxyEntry,
@@ -28,7 +34,7 @@ export default function ExternalDownload({
   onCreated,
   footerSlot,
 }: {
-  onCreated: () => void;
+  onCreated: (message?: string) => void;
   footerSlot?: HTMLElement | null;
 }) {
   const [kind, setKind] = useState<ExtKind>("ytdlp");
@@ -49,6 +55,8 @@ export default function ExternalDownload({
   const [proxyID, setProxyID] = useState("");
   const [passwords, setPasswords] = useState<PasswordRow[]>([]);
   const [pwPicker, setPwPicker] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
+  const [nodeTarget, setNodeTarget] = useState<NodeTargetValue>(defaultNodeTarget);
+  const [splitTasks, setSplitTasks] = useState(false);
 
   useEffect(() => {
     api
@@ -136,7 +144,7 @@ export default function ExternalDownload({
     setBusy(true);
     try {
       const pw = extract ? buildPasswordPayload(pwPicker) : null;
-      await api.post("/api/external/tasks", {
+      const res = await api.post<{ count?: number }>("/api/external/tasks", {
         type: kind,
         dest_name: destName.trim(),
         urls,
@@ -155,9 +163,14 @@ export default function ExternalDownload({
         extract_audio: kind === "ytdlp" && extractAudio,
         audio_format: kind === "ytdlp" && extractAudio ? audioFormat : "",
         headers: kind === "direct_link" ? customHeaders : undefined,
+        ...toNodePayload(nodeTarget),
+        ...(splitTasks && urls.length > 1 ? { split_tasks: true } : {}),
       });
-      notify.success("外部下載任務已建立");
-      onCreated();
+      const msg =
+        res?.count && res.count > 1
+          ? `已批量拆分建立 ${res.count} 筆外部下載任務，將自動分派至可用節點。`
+          : "外部下載任務已建立，調度器將自動執行。";
+      onCreated(msg);
     } catch (e: any) {
       notify.error(e.message);
     } finally {
@@ -275,7 +288,16 @@ export default function ExternalDownload({
           />
           <span>若為壓縮包自動解壓</span>
         </label>
+        <label className="flex cursor-pointer items-center gap-2">
+          <Checkbox
+            checked={splitTasks}
+            onCheckedChange={(c) => setSplitTasks(c)}
+          />
+          <span>多條連結拆分為獨立任務（利於多子節點並行）</span>
+        </label>
       </div>
+
+      <NodeTargetField value={nodeTarget} onChange={setNodeTarget} />
 
       {extract && (
         <ExtractPasswordPicker

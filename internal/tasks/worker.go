@@ -272,10 +272,40 @@ func (w *Worker) RunTask(ctx context.Context, taskID int64) error {
 	}
 }
 
-// taskFetcher 決定本任務的下載賬號：多賬號池輪詢選定並記錄到任務；
-// 無池或無可用賬號時回退默認 mgr（單賬號模式）。兩者都沒有時回錯，
-// 由 RunTask 回退 PENDING 並寫入明確原因，而非回傳 nil 造成 panic。
+// targetedAccountPool 為選配介面：支援按指定帳號 ID 取得本機 MTProto Fetcher，
+// 以及確認系統是否已啟用帳號卡片管理（啟用後禁止回退舊版 session.enc）。
+type targetedAccountPool interface {
+	FetcherForAccount(ctx context.Context, accountID int64) (telegram.Fetcher, error)
+}
+
+type accountPoolGuard interface {
+	HasAnyAccount(ctx context.Context) bool
+}
+
+// taskFetcher 決定本任務的下載賬號：
+//   - 若任務配置指定了 TargetAccountID：向本機池精準取得該帳號（若已綁定遠端節點則直接報錯拒絕）；
+//   - 否則由多賬號池輪詢選定並記錄到任務；
+//   - 若系統已啟用帳號卡片管理，無本機可用卡時直接報錯，絕不回退舊版單一 session.enc（防與子節點衝突）。
 func (w *Worker) taskFetcher(ctx context.Context, taskID int64) (int64, telegram.Fetcher, error) {
+	var targetAccountID int64
+	if t, err := w.svc.Get(ctx, taskID); err == nil {
+		targetAccountID = t.Config.TargetAccountID
+		// 子節點模式（無本地帳號池，但已由中控綁定單一專屬帳號並透過 w.mgr 注入）直接沿用該帳號 ID。
+		if w.accounts == nil && w.mgr != nil && t.AccountID > 0 {
+			return t.AccountID, w.mgr, nil
+		}
+	}
+	if targetAccountID > 0 && w.accounts != nil {
+		if tp, ok := w.accounts.(targetedAccountPool); ok {
+			f, err := tp.FetcherForAccount(ctx, targetAccountID)
+			if err != nil {
+				return 0, nil, fmt.Errorf("telegram: 指定的帳號 #%d 不可在本機使用: %w", targetAccountID, err)
+			}
+			_ = w.svc.SetAccount(ctx, taskID, targetAccountID)
+			w.log.Info("任務使用指定帳號", "task_id", taskID, "account_id", targetAccountID)
+			return targetAccountID, f, nil
+		}
+	}
 	if w.accounts != nil {
 		accID, f, err := w.accounts.NextFetcher(ctx)
 		if err == nil && accID > 0 && f != nil {
@@ -286,7 +316,10 @@ func (w *Worker) taskFetcher(ctx context.Context, taskID int64) (int64, telegram
 			return accID, f, nil
 		}
 		if err != nil {
-			w.log.Warn("賬號分流失敗，回退默認賬號", "task_id", taskID, "error", err)
+			w.log.Warn("賬號分流失敗", "task_id", taskID, "error", err)
+		}
+		if guard, ok := w.accounts.(accountPoolGuard); ok && guard.HasAnyAccount(ctx) {
+			return 0, nil, fmt.Errorf("telegram: 中控本機無可用的啟用帳號（已分配給子節點的帳號不可在中控本機連線）")
 		}
 	}
 	if w.mgr != nil {

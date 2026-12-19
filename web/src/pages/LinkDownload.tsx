@@ -9,6 +9,12 @@ import {
 } from "../components/ExtractPasswordPicker";
 import { Field, inputClass, primaryBtn } from "../components/Modal";
 import {
+  defaultNodeTarget,
+  NodeTargetField,
+  NodeTargetValue,
+  toNodePayload,
+} from "../components/NodeTargetField";
+import {
   ExternalProxyEntry,
   parseProxiesFromSettings,
   ProxyMode,
@@ -16,7 +22,7 @@ import {
 } from "../components/ProxyModeField";
 import { Checkbox } from "../components/ui/checkbox";
 import { CustomSelect } from "../components/ui/select";
-import { mediaTypeLabel } from "../lib/labels";
+import { mediaTypeLabel, peerTypeLabel } from "../lib/labels";
 
 // 連結下載表單（由「新增任務」彈窗承載）：貼 t.me 連結 → 解析 → 由使用者
 // 手動勾選要下載的內容（訊息媒體 / 評論區 / 兩者 / 壓縮文件），程式不自行
@@ -102,13 +108,13 @@ function formatForwardSource(f: ForwardedInfo): string {
   } else if (f.username) {
     label = `@${f.username}`;
   } else if (f.channel_id) {
-    label = `channel:${f.channel_id}`;
+    label = `${peerTypeLabel("channel")} #${f.channel_id}`;
   } else if (f.chat_id) {
-    label = `chat:${f.chat_id}`;
+    label = `${peerTypeLabel("chat")} #${f.chat_id}`;
   } else if (f.user_id) {
-    label = `user:${f.user_id}`;
+    label = `${peerTypeLabel("user")} #${f.user_id}`;
   } else {
-    label = f.from_name || "unknown";
+    label = f.from_name || "未知來源";
   }
   return f.channel_post ? `${label} #${f.channel_post}` : label;
 }
@@ -178,6 +184,7 @@ export default function LinkDownload({
 }) {
   const [link, setLink] = useState("");
   const [result, setResult] = useState<LinkScanResult | null>(null);
+  const [nodeTarget, setNodeTarget] = useState<NodeTargetValue>(defaultNodeTarget);
   const [choice, setChoice] = useState<Choice | null>(null);
   const [commentStats, setCommentStats] = useState<ScanCommentsResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -297,6 +304,7 @@ export default function LinkDownload({
     if (filenameTemplate.trim()) {
       cfg.filename_template = filenameTemplate.trim();
     }
+    Object.assign(cfg, toNodePayload(nodeTarget));
     return cfg;
   };
 
@@ -569,6 +577,8 @@ export default function LinkDownload({
         extract: withExtract,
         proxy_mode: mfProxyMode,
         proxy_id: mfProxyMode === "direct" ? "" : mfProxyID,
+        ...(mfProxyMode === "resolve_only" ? { mediafire_chrome_mode: "hybrid" } : {}),
+        ...toNodePayload(nodeTarget),
       };
       if (uploadChoice === "none") {
         body.auto_upload = false;
@@ -1021,11 +1031,17 @@ export default function LinkDownload({
             </div>
           </details>
 
+          <NodeTargetField
+            value={nodeTarget}
+            onChange={setNodeTarget}
+            showAccountPicker
+          />
+
           {commentStats && (
             <p className="text-xs text-soft">
               評論區統計：{commentStats.total} 條評論，媒體 {commentStats.with_media} 個
               （{Object.entries(commentStats.by_kind)
-                .map(([k, v]) => `${k}×${v}`)
+                .map(([k, v]) => `${mediaTypeLabel(k)}×${v}`)
                 .join("、") || "無"}）
             </p>
           )}

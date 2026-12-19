@@ -119,11 +119,40 @@ func (s *Server) handleAccountSyncChats(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, map[string]any{"ok": true, "synced": n})
 }
 
+// handleAccountBindNode 手動將指定 Telegram 帳號分配給唯一執行節點（空字串或 "local" 表示歸還中控本機）。
+// 每個帳號僅能歸屬一個節點，分配給子節點後中控本機將自動避開此帳號，徹底避免 AUTH_KEY_DUPLICATED 衝突。
+func (s *Server) handleAccountBindNode(w http.ResponseWriter, r *http.Request) {
+	id, err := accountPathID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效賬號 ID")
+		return
+	}
+	var req struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	if err := s.accounts.SetBoundNode(r.Context(), id, req.NodeID); err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	acc, err := s.accounts.Get(r.Context(), id)
+	if err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "account": acc})
+}
+
 // writeAccountError 將賬號服務錯誤映射為 HTTP 狀態碼。
 func writeAccountError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrAccountNotFound):
 		writeError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+	case errors.Is(err, service.ErrAccountBusy), errors.Is(err, service.ErrAccountBoundRemote):
+		writeError(w, http.StatusConflict, "CONFLICT", err.Error())
 	case errors.Is(err, service.ErrCredentialsNotSet):
 		writeError(w, http.StatusBadRequest, "NO_CREDENTIALS", err.Error())
 	default:

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { Plus, RefreshCw, Trash2 } from "lucide-react";
-import { api, fmtTime, humanBytes, Stats, Task } from "../api";
+import { api, fmtTime, humanBytes, NodesListResponse, Stats, Task } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import { Table } from "../components/table-lazy";
@@ -21,6 +21,7 @@ const FILTERS: { value: string; label: string }[] = [
 
 export default function TasksPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [nodeNames, setNodeNames] = useState<Record<string, string>>({});
   const [stats, setStats] = useState<Stats | null>(null);
   const [statusFilter, setStatusFilter] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
@@ -64,6 +65,17 @@ export default function TasksPage() {
     const timer = setInterval(loadStats, 3000);
     return () => clearInterval(timer);
   }, [loadStats]);
+
+  useEffect(() => {
+    api
+      .get<NodesListResponse>("/api/nodes")
+      .then((res) => {
+        const m: Record<string, string> = {};
+        for (const n of res.nodes ?? []) m[n.id] = n.name;
+        setNodeNames(m);
+      })
+      .catch(() => {});
+  }, []);
 
   const confirmPurge = async () => {
     if (!purgeTarget) return;
@@ -238,7 +250,12 @@ export default function TasksPage() {
                             </div>
                           </Table.Cell>
                           <Table.Cell className="text-soft">
-                            {taskTypeLabel(t.type)}
+                            <div>{taskTypeLabel(t.type)}</div>
+                            {t.assigned_node_id && (
+                              <span className="mt-0.5 inline-block rounded border border-line bg-panel2 px-1.5 py-0.5 text-[10px] text-dim">
+                                節點：{nodeNames[t.assigned_node_id] ?? t.assigned_node_id}
+                              </span>
+                            )}
                           </Table.Cell>
                           <Table.Cell>
                             <div className="flex items-center gap-2">

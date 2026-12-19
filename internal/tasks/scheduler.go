@@ -2,7 +2,9 @@ package tasks
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +36,13 @@ type Scheduler struct {
 	// Telegraph / 純上傳任務，需要 MTProto 的任務保持 PENDING 待命，
 	// 而不是被領取後立刻標 failed（填入憑證/restart 後即可自動執行）。
 	canFetch func(context.Context) bool
+	// localWorkerEnabled 控制中控本機是否領取任務（false = 純中控模式，僅派單給子節點）。
+	// nil 表示預設啟用本機執行（向後相容）。
+	localWorkerEnabled func(context.Context) bool
+	// reclaimLeases 定時檢查離線子節點並回收過期任務租約（nil = 停用）。
+	reclaimLeases func(context.Context)
+	// canRunLocally 額外檢查指定任務是否允許在中控本機執行（例如驗證指定 TG 帳號是否綁定在遠端節點）。
+	canRunLocally func(context.Context, TaskType, Config) bool
 }
 
 // SchedulerOptions 為調度器構建參數。
@@ -45,6 +54,12 @@ type SchedulerOptions struct {
 	Log             *slog.Logger
 	// CanFetch 報告是否有 MTProto 連線來源；nil = 一律可用。
 	CanFetch func(context.Context) bool
+	// LocalWorkerEnabled 動態回傳中控本機是否領取任務（false = 純中控模式）。
+	LocalWorkerEnabled func(context.Context) bool
+	// ReclaimLeases 定時回收失聯子節點的過期任務租約。
+	ReclaimLeases func(context.Context)
+	// CanRunLocally 判斷指定任務是否允許由中控本機執行。
+	CanRunLocally func(context.Context, TaskType, Config) bool
 }
 
 // NewScheduler 建立調度器。
@@ -59,15 +74,18 @@ func NewScheduler(mgr *telegram.Manager, svc *Service, opt SchedulerOptions) *Sc
 		opt.Log = slog.Default()
 	}
 	return &Scheduler{
-		mgr:             mgr,
-		svc:             svc,
-		worker:          opt.Worker,
-		log:             opt.Log,
-		interval:        opt.Interval,
-		maxConcurrent:   opt.MaxConcurrent,
-		inFlight:        make(map[int64]bool),
-		eventsRetention: opt.EventsRetention,
-		canFetch:        opt.CanFetch,
+		mgr:                mgr,
+		svc:                svc,
+		worker:             opt.Worker,
+		log:                opt.Log,
+		interval:           opt.Interval,
+		maxConcurrent:      opt.MaxConcurrent,
+		inFlight:           make(map[int64]bool),
+		eventsRetention:    opt.EventsRetention,
+		canFetch:           opt.CanFetch,
+		localWorkerEnabled: opt.LocalWorkerEnabled,
+		reclaimLeases:      opt.ReclaimLeases,
+		canRunLocally:      opt.CanRunLocally,
 	}
 }
 
@@ -94,6 +112,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 
+	leaseTicker := time.NewTicker(15 * time.Second)
+	defer leaseTicker.Stop()
+
 	s.log.Info("調度器啟動", "max_concurrent", s.maxConcurrent, "interval", s.interval)
 	for {
 		select {
@@ -105,6 +126,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case <-cleanupTicker.C:
 			if s.eventsRetention > 0 {
 				s.cleanEvents(ctx)
+			}
+		case <-leaseTicker.C:
+			if s.reclaimLeases != nil {
+				s.reclaimLeases(ctx)
 			}
 		case <-ticker.C:
 			s.dispatch(ctx, slots)
@@ -120,6 +145,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 //   - 兩者皆無 → 保持 PENDING 待命，填入憑證／新增卡片後即可自動執行，
 //     不會被領取後立刻標 failed。
 func (s *Scheduler) dispatch(ctx context.Context, slots chan struct{}) {
+	localEnabled := true
+	if s.localWorkerEnabled != nil {
+		localEnabled = s.localWorkerEnabled(ctx)
+	}
 	canFetch := true
 	if s.canFetch != nil {
 		canFetch = s.canFetch(ctx)
@@ -131,7 +160,7 @@ func (s *Scheduler) dispatch(ctx context.Context, slots chan struct{}) {
 			return // 全部槽位忙碌
 		}
 
-		taskID, ok := s.acquireNextPending(ctx, canFetch)
+		taskID, ok := s.acquireNextPending(ctx, canFetch, localEnabled)
 		if !ok {
 			<-slots // 無任務可領，歸還槽位
 			return
@@ -170,16 +199,16 @@ func (s *Scheduler) convergeFailedTask(ctx context.Context, taskID int64, runErr
 
 // acquireNextPending 取出最舊且尚未被派發的 PENDING 任務 id 並標記為在途。
 // 先不持鎖查候選，再鎖內篩選與登記，避免持鎖執行資料庫查詢。
-func (s *Scheduler) acquireNextPending(ctx context.Context, canFetch bool) (int64, bool) {
+func (s *Scheduler) acquireNextPending(ctx context.Context, canFetch, localEnabled bool) (int64, bool) {
 	s.inFlightMu.Lock()
 	inFlightCount := len(s.inFlight)
 	s.inFlightMu.Unlock()
 
-	limit := s.maxConcurrent + inFlightCount + 8
-	if limit < 16 {
-		limit = 16
+	limit := s.maxConcurrent + inFlightCount + 16
+	if limit < 32 {
+		limit = 32
 	}
-	candidates := s.pendingCandidates(ctx, canFetch, limit)
+	candidates := s.pendingCandidates(ctx, canFetch, localEnabled, limit)
 	if len(candidates) == 0 {
 		return 0, false
 	}
@@ -205,25 +234,67 @@ func (s *Scheduler) releaseInFlight(id int64) {
 	s.inFlightMu.Unlock()
 }
 
-// pendingCandidates 取最舊的一批 PENDING 任務 id。
-// canFetch=false 時只取不需要 MTProto 的任務（telegraph 圖片 / 純上傳），
-// 需要 MTProto 的任務保持在 PENDING 待命。
-func (s *Scheduler) pendingCandidates(ctx context.Context, canFetch bool, limit int) []int64 {
-	query := "SELECT id FROM tasks WHERE status = 'pending'"
-	if !canFetch {
-		query += " AND type IN ('telegraph','upload','transfer','ytdlp','direct_link','aria2')"
-	}
-	query += " ORDER BY created_at LIMIT ?"
-	rows, err := s.svc.db.QueryContext(ctx, query, limit)
+// pendingCandidates 取最舊的一批允許在中控本機執行的 PENDING 任務 id。
+// - 純中控模式（localEnabled=false）僅領取必須在本機執行的任務（local_process 或明確指定 node_policy=local）；
+// - 指定給遠端節點（pin!=local）或指定子節點標籤（tag）的任務，本機絕不領取；
+// - canFetch=false 時只取不需要 MTProto 的任務（含 mediafire 與 local_process）。
+func (s *Scheduler) pendingCandidates(ctx context.Context, canFetch, localEnabled bool, limit int) []int64 {
+	rows, err := s.svc.db.QueryContext(ctx,
+		`SELECT id, type, COALESCE(config,'{}') FROM tasks
+		 WHERE status = 'pending' AND COALESCE(assigned_node_id,'') = ''
+		 ORDER BY created_at LIMIT ?`, limit*2)
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
-	var ids []int64
+	type rawRow struct {
+		id  int64
+		tt  TaskType
+		cfg Config
+	}
+	var scanned []rawRow
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err == nil {
-			ids = append(ids, id)
+		var (
+			id      int64
+			typeStr string
+			cfgJSON string
+		)
+		if err := rows.Scan(&id, &typeStr, &cfgJSON); err != nil {
+			continue
+		}
+		var cfg Config
+		_ = json.Unmarshal([]byte(cfgJSON), &cfg)
+		scanned = append(scanned, rawRow{id: id, tt: TaskType(typeStr), cfg: cfg})
+	}
+	// SQLite 單連線池：必須在呼叫任何二次查詢回呼（如 canRunLocally）前先關閉結果集，杜絕連線池死鎖！
+	_ = rows.Close()
+
+	var ids []int64
+	for _, r := range scanned {
+		if !canFetch && !IsNonMTProtoTask(r.tt) {
+			continue
+		}
+		policy := strings.ToLower(strings.TrimSpace(r.cfg.NodePolicy))
+		targetNode := strings.TrimSpace(r.cfg.TargetNodeID)
+
+		// local_process 與 upload 的檔案位於中控本機磁碟，一律由中控本機執行
+		if r.tt != TypeLocalProcess && r.tt != TypeUpload {
+			if policy == NodePolicyPin && targetNode != "" && targetNode != "local" {
+				continue
+			}
+			if policy == NodePolicyTag && len(r.cfg.TargetTags) > 0 {
+				continue
+			}
+			// 純中控模式：僅接明確指定中控本機（local / pin=local）的任務，其餘全交給子節點
+			if !localEnabled && policy != NodePolicyLocal && !(policy == NodePolicyPin && targetNode == "local") {
+				continue
+			}
+		}
+		if s.canRunLocally != nil && !s.canRunLocally(ctx, r.tt, r.cfg) {
+			continue
+		}
+		ids = append(ids, r.id)
+		if len(ids) >= limit {
+			break
 		}
 	}
 	return ids

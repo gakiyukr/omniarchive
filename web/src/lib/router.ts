@@ -10,6 +10,7 @@ export type Page =
   | "uploads"
   | "automation"
   | "localfiles"
+  | "nodes"
   | "settings"
   | "system"
   | "logs";
@@ -23,6 +24,7 @@ export const PAGE_PATHS: Record<Page, string> = {
   uploads: "/uploads",
   automation: "/automation",
   localfiles: "/local-files",
+  nodes: "/nodes",
   settings: "/settings",
   system: "/system",
   logs: "/logs",
@@ -37,6 +39,7 @@ export const PAGE_TITLES: Record<Page, string> = {
   uploads: "上傳與儲存",
   automation: "自動化與插件",
   localfiles: "本地檔案",
+  nodes: "子節點集群",
   settings: "設定",
   system: "系統",
   logs: "日誌",
@@ -61,6 +64,7 @@ const SEGMENT_TO_PAGE: Record<string, Page> = {
   automation: "automation",
   "local-files": "localfiles",
   localfiles: "localfiles",
+  nodes: "nodes",
   settings: "settings",
   system: "system",
   logs: "logs",

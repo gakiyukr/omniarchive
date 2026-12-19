@@ -47,6 +47,9 @@ export const STATUS_LABELS: Record<string, string> = {
   uploaded: "已上傳",
   enabled: "啟用中",
   disabled: "已停用",
+  online: "在線",
+  offline: "離線",
+  draining: "排空中",
 };
 
 export const LOG_LEVEL_LABELS: Record<string, string> = {
@@ -84,6 +87,10 @@ export const TASK_CONFIG_LABELS: Record<string, string> = {
   audio_format: "音訊格式",
   ytdlp_args: "額外參數",
   headers: "自訂請求標頭",
+  node_policy: "執行節點策略",
+  target_node_id: "指定執行節點",
+  target_tags: "目標節點標籤",
+  target_account_id: "指定執行帳號",
 };
 
 export const MEDIA_TYPE_LABELS: Record<string, string> = {
@@ -142,6 +149,38 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
   upload_adaptive: "上傳參數自動適配",
   mediafire_stage: "MediaFire 下載階段",
   chrome_install: "Chrome 模組安裝",
+  NODE_CLAIMED: "子節點領單",
+  AGENT_INIT_FAILED: "子節點初始化失敗",
+};
+
+export const NODE_POLICY_LABELS: Record<string, string> = {
+  auto: "自動均衡（所有可用節點）",
+  local: "僅中控本機執行",
+  pin: "指定子節點執行",
+  tag: "依節點標籤匹配",
+};
+
+export const NODE_CAPABILITY_LABELS: Record<string, string> = {
+  http: "HTTP",
+  rclone: "Rclone",
+  "7z": "7-Zip",
+  ytdlp: "yt-dlp",
+  chrome: "Chrome",
+};
+
+export const LOGIN_STATE_LABELS: Record<string, string> = {
+  awaiting_code: "等待輸入驗證碼",
+  awaiting_password: "等待輸入二階段密碼",
+  qr_pending: "等待手機掃描二維碼",
+  authorized: "授權成功",
+  failed: "登入失敗",
+};
+
+export const RCLONE_ACTION_LABELS: Record<string, string> = {
+  create: "新增遠端",
+  update: "更新遠端",
+  delete: "刪除遠端",
+  save_raw: "儲存原始配置",
 };
 
 export const PROXY_MODE_SHORT_LABELS: Record<string, string> = {

@@ -24,6 +24,10 @@ func (s *Server) telegramScanManager(ctx context.Context) (int64, *telegram.Mana
 		if mgr != nil {
 			return accID, mgr, nil
 		}
+		// 一旦系統已建立過帳號卡片（含已綁定子節點或停用），禁止回退讀取舊版 session.enc，避免 AUTH_KEY_DUPLICATED
+		if hasAny, herr := s.accounts.HasAnyAccount(ctx); herr == nil && hasAny {
+			return 0, nil, errors.New("中控本機目前無可用的啟用 Telegram 帳號（請確認是否有帳號歸屬中控本機且已啟用）")
+		}
 	}
 	creds, err := s.credStore.GetTelegramCredentials(ctx)
 	if err != nil {
@@ -167,6 +171,10 @@ func (s *Server) handleTelegramLogout(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeJSON(w, map[string]any{"ok": true})
+			return
+		}
+		if hasAny, herr := s.accounts.HasAnyAccount(r.Context()); herr == nil && hasAny {
+			writeError(w, http.StatusBadRequest, "NO_LOCAL_ACCOUNT", "中控本機目前無啟用的帳號可登出（遠端節點帳號請於帳號卡片直接移除）")
 			return
 		}
 	}

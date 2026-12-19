@@ -19,6 +19,7 @@ const Dashboard = lazy(() => import("./pages/Dashboard"));
 const LocalFiles = lazy(() => import("./pages/LocalFiles"));
 const Logs = lazy(() => import("./pages/Logs"));
 const MonitorsPage = lazy(() => import("./pages/Monitors"));
+const NodesPage = lazy(() => import("./pages/Nodes"));
 const SettingsPage = lazy(() => import("./pages/Settings"));
 const SystemPage = lazy(() => import("./pages/System"));
 const TasksPage = lazy(() => import("./pages/Tasks"));
@@ -137,6 +138,7 @@ export default function App() {
               {page === "uploads" && <Uploads />}
               {page === "automation" && <Automation />}
               {page === "localfiles" && <LocalFiles />}
+              {page === "nodes" && <NodesPage />}
               {page === "settings" && <SettingsPage />}
               {page === "system" && <SystemPage />}
               {page === "logs" && <Logs />}

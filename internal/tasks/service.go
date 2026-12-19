@@ -72,6 +72,24 @@ func ValidProxyMode(mode string) bool {
 	}
 }
 
+// NodePolicy 定義分散式任務的目標節點路由策略。
+const (
+	NodePolicyAuto  = "auto"  // 自動均衡（中控本機與在線子節點皆可領取）
+	NodePolicyLocal = "local" // 僅由中控本機執行
+	NodePolicyPin   = "pin"   // 指定由 TargetNodeID 執行
+	NodePolicyTag   = "tag"   // 僅由具備全部 TargetTags 的子節點執行
+)
+
+// ValidNodePolicy 校驗任務節點路由策略是否合法（空值視為 auto）。
+func ValidNodePolicy(policy string) bool {
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "", NodePolicyAuto, NodePolicyLocal, NodePolicyPin, NodePolicyTag:
+		return true
+	default:
+		return false
+	}
+}
+
 // Config 為任務參數（序列化於 tasks.config JSON 欄位）。
 type Config struct {
 	TargetRemote string `json:"target_remote,omitempty"` // 空 = 僅下載不上傳（M5 起使用）
@@ -124,6 +142,14 @@ type Config struct {
 	AudioFormat  string            `json:"audio_format,omitempty"`
 	YtdlpArgs    []string          `json:"ytdlp_args,omitempty"`
 	Headers      map[string]string `json:"headers,omitempty"`
+
+	// 分散式子節點調度路由（空值向後相容單機自動模式）
+	// NodePolicy: ""|"auto"（自動均衡）| "local"（僅中控本機）| "pin"（指定 TargetNodeID）| "tag"（依 TargetTags）
+	// TargetAccountID: Telegram 任務可選指定執行帳號；若該帳號綁定至特定子節點，調度器將強制交由該節點執行
+	NodePolicy      string   `json:"node_policy,omitempty"`
+	TargetNodeID    string   `json:"target_node_id,omitempty"`
+	TargetTags      []string `json:"target_tags,omitempty"`
+	TargetAccountID int64    `json:"target_account_id,omitempty"`
 }
 
 type activeRun struct {
@@ -212,7 +238,11 @@ type Task struct {
 	UploadedItems    int    `json:"uploaded_items"`
 	UploadTotalItems int    `json:"upload_total_items"`
 	AccountID        int64  `json:"account_id"` // 本任務下載所用的賬號（0 = 單賬號模式）
-	Error            string `json:"error"`
+	// AssignedNodeID 為目前承接此任務的子節點 ID（空字串 = 中控本機）。
+	AssignedNodeID string `json:"assigned_node_id,omitempty"`
+	// LeaseUntil 為子節點持有此任務的租約截止時間（UTC 毫秒；0 = 本機或未租用）。
+	LeaseUntil  int64  `json:"lease_until,omitempty"`
+	Error       string `json:"error"`
 	Attempts         int    `json:"attempts"`
 	CreatedAt        int64  `json:"created_at"`
 	StartedAt        int64  `json:"started_at"`
@@ -562,7 +592,7 @@ func (s *Service) Get(ctx context.Context, id int64) (*Task, error) {
 		id, type, COALESCE(peer_type,''), COALESCE(peer_id,0), title, status, COALESCE(phase,''),
 		config, COALESCE(fingerprint,''),
 		total_items, done_items, failed_items, total_bytes, done_bytes,
-		COALESCE(account_id,0),
+		COALESCE(account_id,0), COALESCE(assigned_node_id,''), COALESCE(lease_until,0),
 		COALESCE(error,''), attempts, created_at, COALESCE(started_at,0), COALESCE(completed_at,0)
 		FROM tasks WHERE id = ?`, id)
 
@@ -576,7 +606,7 @@ func (s *Service) Get(ctx context.Context, id int64) (*Task, error) {
 	err = row.Scan(&t.ID, &typeStr, &t.PeerType, &t.PeerID, &t.Title, &statusStr, &t.Phase,
 		&cfgJSON, &t.Fingerprint,
 		&t.TotalItems, &t.DoneItems, &t.FailedItems, &t.TotalBytes, &t.DoneBytes,
-		&t.AccountID,
+		&t.AccountID, &t.AssignedNodeID, &t.LeaseUntil,
 		&t.Error, &t.Attempts, &t.CreatedAt, &t.StartedAt, &t.CompletedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -617,7 +647,7 @@ func (s *Service) List(ctx context.Context, status, taskType string) ([]Task, er
 	q := `SELECT
 		id, type, COALESCE(peer_type,''), COALESCE(peer_id,0), title, status, COALESCE(phase,''),
 		total_items, done_items, failed_items, total_bytes, done_bytes,
-		COALESCE(account_id,0),
+		COALESCE(account_id,0), COALESCE(assigned_node_id,''), COALESCE(lease_until,0),
 		COALESCE(error,''), attempts, created_at, COALESCE(started_at,0), COALESCE(completed_at,0)
 		FROM tasks`
 	if len(where) > 0 {
@@ -640,7 +670,7 @@ func (s *Service) List(ctx context.Context, status, taskType string) ([]Task, er
 		)
 		if err := rows.Scan(&t.ID, &typeStr, &t.PeerType, &t.PeerID, &t.Title, &statusStr, &t.Phase,
 			&t.TotalItems, &t.DoneItems, &t.FailedItems, &t.TotalBytes, &t.DoneBytes,
-			&t.AccountID,
+			&t.AccountID, &t.AssignedNodeID, &t.LeaseUntil,
 			&t.Error, &t.Attempts, &t.CreatedAt, &t.StartedAt, &t.CompletedAt); err != nil {
 			return nil, err
 		}
@@ -848,7 +878,7 @@ func (s *Service) Claim(ctx context.Context, id int64) (Status, bool, error) {
 		res, err := s.db.ExecContext(ctx, `UPDATE tasks SET
 			status = 'uploading', phase = 'uploading',
 			started_at = COALESCE(NULLIF(started_at, 0), ?), updated_at = ?
-			WHERE id = ? AND status = 'pending'`,
+			WHERE id = ? AND status = 'pending' AND COALESCE(assigned_node_id,'') = ''`,
 			now, now, id)
 		if err != nil {
 			return "", false, err
@@ -873,7 +903,7 @@ func (s *Service) Claim(ctx context.Context, id int64) (Status, bool, error) {
 		status = ?, phase = ?, started_at = COALESCE(NULLIF(started_at, 0), ?),
 		completed_at = CASE WHEN ? = 'completed' THEN ? ELSE completed_at END,
 		updated_at = ?
-		WHERE id = ? AND status = 'pending'`,
+		WHERE id = ? AND status = 'pending' AND COALESCE(assigned_node_id,'') = ''`,
 		string(start), phase, now, string(start), now, now, id)
 	if err != nil {
 		return "", false, fmt.Errorf("領取任務失敗: %w", err)
@@ -912,9 +942,32 @@ func (s *Service) Resume(ctx context.Context, id int64) error {
 	if t.Status != StatusPaused {
 		return fmt.Errorf("%w: 僅暫停中的任務可恢復（當前 %s）", ErrInvalidTransition, t.Status)
 	}
-	// 限定來源 paused：即使 Get 後狀態被並發改為 cancelled（→pending 對
-	// Retry 合法），也不可被 Resume 誤恢復已取消任務。
-	return s.transition(ctx, id, StatusPaused, StatusPending, "")
+	// 若曾派發給子節點，必須清空 assigned_node_id / lease_until 才能重新被調度領取；
+	// 當 keep_local=true 且原屬特定子節點時，自動 pin 回原節點避免產物散落不同機器。
+	cfg := t.Config
+	if t.AssignedNodeID != "" && cfg.KeepLocal {
+		cfg.NodePolicy = NodePolicyPin
+		cfg.TargetNodeID = t.AssignedNodeID
+	}
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET
+		status = 'pending', phase = '', error = '', config = ?,
+		assigned_node_id = '', lease_until = 0, updated_at = ?
+		WHERE id = ? AND status = 'paused'`, string(cfgJSON), now, id)
+	if err != nil {
+		return fmt.Errorf("恢復任務失敗: %w", err)
+	}
+	if n, nerr := res.RowsAffected(); nerr != nil {
+		return nerr
+	} else if n != 1 {
+		return fmt.Errorf("%w: 任務狀態已變更，無法恢復", ErrInvalidTransition)
+	}
+	s.recordEvent(ctx, id, StatusPending, "")
+	return nil
 }
 
 // Cancel 取消任務（活動或暫停狀態允許），並立即中斷在途 Worker。
@@ -1004,7 +1057,8 @@ func (s *Service) RetryWithOptions(ctx context.Context, id int64, opt RetryOptio
 	case StatusCompleted:
 		var n int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_items
-			WHERE task_id = ? AND status = 'skipped' AND skip_reason = 'password_candidates_exhausted'`,
+			WHERE task_id = ?
+			  AND (status = 'failed_ex' OR (status = 'skipped' AND skip_reason = 'password_candidates_exhausted'))`,
 			id).Scan(&n); err != nil {
 			return fmt.Errorf("查詢可重試解壓項目失敗: %w", err)
 		}
@@ -1064,6 +1118,7 @@ func (s *Service) RetryWithOptions(ctx context.Context, id int64, opt RetryOptio
 
 		res, err := tx.ExecContext(ctx, `UPDATE tasks SET
 			status = 'pending', phase = '', error = '', config = ?,
+			assigned_node_id = '', lease_until = 0,
 			attempts = attempts + 1, updated_at = ?
 			WHERE id = ? AND `+taskStatusCond, string(cfgJSON), now, id)
 		if err != nil {
@@ -1130,7 +1185,7 @@ func (s *Service) RetryUploadItem(ctx context.Context, uploadID int64) error {
 			return ErrNotFound
 		}
 		res, err = tx.ExecContext(ctx,
-			"UPDATE tasks SET status = 'pending', phase = '', error = '', config = ?, updated_at = ? WHERE id = ? AND status IN ('failed','cancelled')",
+			"UPDATE tasks SET status = 'pending', phase = '', error = '', config = ?, assigned_node_id = '', lease_until = 0, updated_at = ? WHERE id = ? AND status IN ('failed','cancelled')",
 			string(cfgJSON), now, taskID)
 		if err != nil {
 			return err
@@ -1171,8 +1226,9 @@ func (s *Service) RefreshCounters(ctx context.Context, id int64) error {
 }
 
 // RecoverForRestart 程序重啟恢復（架構 §6.4）：
-// 1. 活動狀態任務 → PENDING（領取時依項目位置聚合推斷起始階段）；
-// 2. crash 殘留的中途項目（downloading/extracting/uploading）→ 對應 failed_*。
+// 1. 僅恢復本機執行的活動狀態任務（COALESCE(assigned_node_id,'') = ''）→ PENDING；
+//    已派發給遠端在線子節點的任務由租約與心跳管理，不因中控重啟而被誤殺。
+// 2. 本機 crash 殘留的中途項目（downloading/extracting/uploading）→ 對應 failed_*。
 func (s *Service) RecoverForRestart(ctx context.Context) (int, error) {
 	now := time.Now().UnixMilli()
 	err := s.db.WithTx(func(tx *sql.Tx) error {
@@ -1188,14 +1244,16 @@ func (s *Service) RecoverForRestart(ctx context.Context) (int, error) {
 				ELSE error
 			END,
 			updated_at = ?
-			WHERE status IN ('downloading','extracting','uploading')`, now); err != nil {
+			WHERE status IN ('downloading','extracting','uploading')
+			  AND task_id IN (SELECT id FROM tasks WHERE COALESCE(assigned_node_id,'') = '')`, now); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE uploads SET
 			status = 'failed',
 			error = 'recovered after restart',
 			updated_at = ?
-			WHERE status = 'uploading'`, now); err != nil {
+			WHERE status = 'uploading'
+			  AND task_id IN (SELECT id FROM tasks WHERE COALESCE(assigned_node_id,'') = '')`, now); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE tasks SET
@@ -1203,7 +1261,8 @@ func (s *Service) RecoverForRestart(ctx context.Context) (int, error) {
 			error = CASE WHEN status IN ('scanning','downloading','extracting','uploading')
 				THEN 'recovered after restart' ELSE error END,
 			updated_at = ?
-			WHERE status IN ('scanning','downloading','extracting','uploading')`, now)
+			WHERE status IN ('scanning','downloading','extracting','uploading')
+			  AND COALESCE(assigned_node_id,'') = ''`, now)
 		return err
 	})
 	if err != nil {

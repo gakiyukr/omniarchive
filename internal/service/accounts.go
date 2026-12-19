@@ -23,6 +23,12 @@ import (
 // ErrAccountNotFound 表示賬號卡片不存在。
 var ErrAccountNotFound = errors.New("賬號不存在")
 
+// ErrAccountBoundRemote 表示賬號已分配給遠端節點，中控本機不可直接建立 MTProto 連線。
+var ErrAccountBoundRemote = errors.New("此帳號已分配給遠端節點，為避免 Telegram 多端連線衝突，中控本機不可直接連線")
+
+// ErrAccountBusy 表示賬號正有進行中的下載任務，禁止在途切換歸屬節點以防雙端 auth_key 衝突。
+var ErrAccountBusy = errors.New("此帳號目前有進行中的下載任務，請先暫停或等待任務結束後再調整歸屬節點")
+
 // Account 為賬號卡片視圖（session 檔路徑不對外暴露）。
 type Account struct {
 	ID       int64  `json:"id"`
@@ -32,10 +38,22 @@ type Account struct {
 	Name     string `json:"name,omitempty"`
 	Username string `json:"username,omitempty"`
 	Enabled  bool   `json:"enabled"`
+	// BoundNodeID 為此帳號手動分配的唯一執行節點 ID；空字串表示歸屬中控本機。
+	// 單值約束確保一個帳號同一時間最多僅能由一個節點連線，從根源杜絕 AUTH_KEY_DUPLICATED。
+	BoundNodeID string `json:"bound_node_id,omitempty"`
 	// HasOwnCredentials 表示賬號單獨設置了 API ID/Hash（否則共用全局憑證）。
 	HasOwnCredentials bool  `json:"has_own_credentials"`
 	LastUsedAt        int64 `json:"last_used_at"`
 	CreatedAt         int64 `json:"created_at"`
+}
+
+// ExportedAccount 封裝隨工單下發給唯一綁定子節點的 Telegram 憑證與 Session（僅經 HTTPS 傳輸）。
+type ExportedAccount struct {
+	AccountID   int64        `json:"account_id"`
+	Label       string       `json:"label"`
+	APIID       int          `json:"api_id"`
+	APIHash     string       `json:"api_hash"`
+	SessionData session.Data `json:"session_data"`
 }
 
 // accountRow 為含 session 路徑的內部記錄。
@@ -194,9 +212,10 @@ func (s *AccountService) List(ctx context.Context) ([]Account, error) {
 	return out, rows.Err()
 }
 
-// EnabledAccounts 回傳啟用中的卡片（分流池成員；內部含 session 路徑）。
+// EnabledAccounts 回傳歸屬「中控本機」且啟用中的卡片（本機分流池與主帳號成員；
+// 已手動分配給遠端節點的帳號會自動排除，從根源避免中控與子節點同時連線同一個 auth_key）。
 func (s *AccountService) EnabledAccounts(ctx context.Context) ([]accountRow, error) {
-	rows, err := s.db.QueryContext(ctx, accountSelect+` WHERE enabled = 1 ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, accountSelect+` WHERE enabled = 1 AND COALESCE(bound_node_id,'') = '' ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -210,6 +229,163 @@ func (s *AccountService) EnabledAccounts(ctx context.Context) ([]accountRow, err
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// BoundEnabledAccounts 回傳手動分配給指定子節點且啟用中的卡片清單。
+func (s *AccountService) BoundEnabledAccounts(ctx context.Context, nodeID string) ([]Account, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, accountSelect+` WHERE enabled = 1 AND bound_node_id = ? ORDER BY id`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Account
+	for rows.Next() {
+		var r accountRow
+		if err := scanAccount(rows, &r); err != nil {
+			return nil, err
+		}
+		out = append(out, r.Account)
+	}
+	return out, rows.Err()
+}
+
+// SetBoundNode 將指定帳號手動分配給唯一節點（nodeID 為空代表歸還中控本機）。
+// 由於 bound_node_id 為單值欄位，一個帳號同一時間只能屬於一個節點，指派至新節點會自動從原節點移出。
+// 若該帳號目前有進行中的活動任務，將拒絕切換以避免原節點與新節點並發連線觸發 AUTH_KEY_DUPLICATED。
+func (s *AccountService) SetBoundNode(ctx context.Context, accountID int64, nodeID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "local" {
+		nodeID = ""
+	}
+	curBound, err := s.BoundNodeOf(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if curBound == nodeID {
+		return nil
+	}
+	var activeTasks int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM tasks
+		 WHERE account_id = ? AND status IN ('scanning','downloading','extracting','uploading')`,
+		accountID).Scan(&activeTasks); err != nil {
+		return fmt.Errorf("檢查帳號在途任務失敗: %w", err)
+	}
+	if activeTasks > 0 {
+		return ErrAccountBusy
+	}
+	if nodeID != "" {
+		var exists int
+		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM nodes WHERE id = ?", nodeID).Scan(&exists); err != nil {
+			return fmt.Errorf("檢查目標節點失敗: %w", err)
+		}
+		if exists == 0 {
+			return errors.New("目標子節點不存在")
+		}
+	}
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE accounts SET bound_node_id = ?, updated_at = ? WHERE id = ?",
+		nodeID, time.Now().UnixMilli(), accountID)
+	if err != nil {
+		return err
+	}
+	return ensureAccountRow(res)
+}
+
+// HasAnyAccount 回報系統是否已建立過任何帳號卡片（或曾由舊版單 session 遷移過）。
+// 一旦回傳 true，中控各入口（監聽、Bot、Web 掃描、Worker）一律禁止回退連線舊版 session.enc，
+// 防止已分配給子節點或停用的帳號被中控透過殘留舊檔意外並發連線。
+func (s *AccountService) HasAnyAccount(ctx context.Context) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM accounts").Scan(&n); err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
+	var migrated string
+	if err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = 'legacy_session_migrated'").Scan(&migrated); err == nil && migrated != "" {
+		return true, nil
+	}
+	return false, nil
+}
+
+// IsLocalAccountActive 回報指定帳號目前是否仍為「啟用且歸屬中控本機」。
+func (s *AccountService) IsLocalAccountActive(ctx context.Context, accountID int64) bool {
+	if accountID <= 0 {
+		return false
+	}
+	var enabled int
+	var bound string
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT enabled, COALESCE(bound_node_id,'') FROM accounts WHERE id = ?", accountID).
+		Scan(&enabled, &bound); err != nil {
+		return false
+	}
+	return enabled != 0 && bound == ""
+}
+
+// UnbindNode 解除某個子節點名下的全部帳號綁定（節點吊銷／刪除時呼叫，將帳號歸還中控本機）。
+func (s *AccountService) UnbindNode(ctx context.Context, nodeID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE accounts SET bound_node_id = '', updated_at = ? WHERE bound_node_id = ?",
+		time.Now().UnixMilli(), nodeID)
+	return err
+}
+
+// BoundNodeOf 查詢指定帳號目前的歸屬節點 ID（空字串＝中控本機）。
+func (s *AccountService) BoundNodeOf(ctx context.Context, accountID int64) (string, error) {
+	var nodeID string
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COALESCE(bound_node_id,'') FROM accounts WHERE id = ?", accountID).Scan(&nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrAccountNotFound
+	}
+	return nodeID, err
+}
+
+// ExportForNode 嚴格驗證帳號已啟用且唯一綁定於指定 nodeID 後，導出其 Session 與 API 憑證供工單下發。
+func (s *AccountService) ExportForNode(ctx context.Context, accountID int64, nodeID string) (*ExportedAccount, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, errors.New("無效的節點 ID")
+	}
+	row, err := s.queryRow(ctx, "WHERE id = ?", accountID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAccountNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !row.Enabled {
+		return nil, errors.New("帳號已停用")
+	}
+	if row.BoundNodeID != nodeID {
+		return nil, errors.New("帳號未綁定至此節點，拒絕導出憑證")
+	}
+	creds, err := s.credentialsFor(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	data, err := telegram.LoadSessionData(telegram.NewEncryptedStorage(row.SessionPath, s.key))
+	if err != nil {
+		return nil, fmt.Errorf("讀取帳號 session 失敗: %w", err)
+	}
+	return &ExportedAccount{
+		AccountID:   row.ID,
+		Label:       row.Label,
+		APIID:       creds.APIID,
+		APIHash:     creds.APIHash,
+		SessionData: data,
+	}, nil
 }
 
 // SetEnabled 啟用/停用卡片（停用僅退出分流池，session 與資料保留）。
@@ -234,16 +410,18 @@ func (s *AccountService) Remove(ctx context.Context, id int64) error {
 		return err
 	}
 
-	// 盡力登出（session 可能已失效；10 秒逾時不阻擋刪除）
-	if mgr, merr := s.ManagerFor(ctx, row); merr == nil {
-		logoutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		authSvc := NewAuthService(mgr, mgr.Storage(), s.log)
-		if lerr := authSvc.Logout(logoutCtx); lerr != nil {
-			s.log.Warn("賬號登出未成功（仍將移除卡片）", "account_id", id, "error", lerr)
+	// 盡力登出（僅限未綁定遠端節點的帳號；已分配遠端節點時不從中控發起 MTProto 連線，避免衝突）
+	if row.BoundNodeID == "" {
+		if mgr, merr := s.ManagerFor(ctx, row); merr == nil {
+			logoutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			authSvc := NewAuthService(mgr, mgr.Storage(), s.log)
+			if lerr := authSvc.Logout(logoutCtx); lerr != nil {
+				s.log.Warn("賬號登出未成功（仍將移除卡片）", "account_id", id, "error", lerr)
+			}
+			cancel()
+		} else {
+			s.log.Warn("賬號憑證缺失，跳過伺服器端登出", "account_id", id, "error", merr)
 		}
-		cancel()
-	} else {
-		s.log.Warn("賬號憑證缺失，跳過伺服器端登出", "account_id", id, "error", merr)
 	}
 
 	return s.deleteLocalAccount(ctx, row)
@@ -327,7 +505,7 @@ func (s *AccountService) UpdateProfile(ctx context.Context, id int64, userID int
 	return err
 }
 
-// ManagerByID 為指定賬號構建 Manager（含停用檢查；憑證解析同 ManagerFor）。
+// ManagerByID 為指定賬號構建 Manager（含停用與遠端節點綁定檢查；憑證解析同 ManagerFor）。
 func (s *AccountService) ManagerByID(ctx context.Context, id int64) (*telegram.Manager, error) {
 	row, err := s.queryRow(ctx, "WHERE id = ?", id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -338,6 +516,9 @@ func (s *AccountService) ManagerByID(ctx context.Context, id int64) (*telegram.M
 	}
 	if !row.Enabled {
 		return nil, errors.New("賬號已停用，無法執行此操作")
+	}
+	if row.BoundNodeID != "" {
+		return nil, fmt.Errorf("%w（節點 %s）", ErrAccountBoundRemote, row.BoundNodeID)
 	}
 	return s.ManagerFor(ctx, row)
 }
@@ -364,11 +545,19 @@ func (s *AccountService) PrimaryManagerWithID(ctx context.Context) (int64, *tele
 	return accs[0].ID, mgr, nil
 }
 
-// CountEnabled 回傳啟用卡片數（UI 狀態顯示用）。
+// CountEnabled 回傳全部啟用卡片數（UI 總覽統計用）。
 func (s *AccountService) CountEnabled(ctx context.Context) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM accounts WHERE enabled = 1").Scan(&n)
+	return n, err
+}
+
+// CountLocalEnabled 回傳歸屬中控本機且啟用的卡片數（供中控 Scheduler 判斷本機是否具 MTProto 能力）。
+func (s *AccountService) CountLocalEnabled(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM accounts WHERE enabled = 1 AND COALESCE(bound_node_id,'') = ''").Scan(&n)
 	return n, err
 }
 
@@ -406,6 +595,7 @@ func (s *AccountService) credentialsFor(ctx context.Context, row accountRow) (Te
 
 const accountSelect = `SELECT id, label, COALESCE(phone,''), COALESCE(tg_user_id,0),
 	COALESCE(name,''), COALESCE(username,''), COALESCE(session_path,''), enabled,
+	COALESCE(bound_node_id,''),
 	api_id, api_hash_enc, COALESCE(last_used_at,0), created_at
 	FROM accounts `
 
@@ -413,14 +603,14 @@ func (s *AccountService) queryRow(ctx context.Context, cond string, args ...any)
 	var r accountRow
 	err := s.db.QueryRowContext(ctx, accountSelect+cond, args...).
 		Scan(&r.ID, &r.Label, &r.Phone, &r.UserID, &r.Name, &r.Username,
-			&r.SessionPath, &r.Enabled, &r.APIID, &r.APIHashEnc, &r.LastUsedAt, &r.CreatedAt)
+			&r.SessionPath, &r.Enabled, &r.BoundNodeID, &r.APIID, &r.APIHashEnc, &r.LastUsedAt, &r.CreatedAt)
 	fillDerived(&r)
 	return r, err
 }
 
 func scanAccount(rows *sql.Rows, r *accountRow) error {
 	err := rows.Scan(&r.ID, &r.Label, &r.Phone, &r.UserID, &r.Name, &r.Username,
-		&r.SessionPath, &r.Enabled, &r.APIID, &r.APIHashEnc, &r.LastUsedAt, &r.CreatedAt)
+		&r.SessionPath, &r.Enabled, &r.BoundNodeID, &r.APIID, &r.APIHashEnc, &r.LastUsedAt, &r.CreatedAt)
 	if err != nil {
 		return err
 	}

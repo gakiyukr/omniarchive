@@ -654,6 +654,10 @@ func (s *MonitorService) pickManager(ctx context.Context) (int64, *telegram.Mana
 				return accID, mgr, nil
 			}
 		}
+		// 一旦系統已啟用帳號卡片管理，禁止回退舊版 session.enc（避免與已綁定遠端節點的帳號同時連線）
+		if s.pool.HasAnyAccount(ctx) {
+			return 0, nil, errors.New("中控本機目前無可用的啟用 Telegram 帳號（請確認是否有帳號歸屬中控本機且已啟用）")
+		}
 	}
 	if s.fallbackProvider != nil {
 		mgr, err := s.fallbackProvider(ctx)

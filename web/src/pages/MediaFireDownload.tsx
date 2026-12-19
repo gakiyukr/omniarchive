@@ -8,6 +8,12 @@ import {
   ExtractPasswordPicker,
   PasswordPickerValue,
 } from "../components/ExtractPasswordPicker";
+import {
+  defaultNodeTarget,
+  NodeTargetField,
+  NodeTargetValue,
+  toNodePayload,
+} from "../components/NodeTargetField";
 import { Field } from "../components/Modal";
 import {
   ExternalProxyEntry,
@@ -43,7 +49,7 @@ export default function MediaFireDownload({
   onCreated,
   footerSlot,
 }: {
-  onCreated: () => void;
+  onCreated: (message?: string) => void;
   footerSlot?: HTMLElement | null;
 }) {
   const [urlsText, setUrlsText] = useState("");
@@ -67,6 +73,8 @@ export default function MediaFireDownload({
   // 本次任務的 MediaFire 下載引擎與 Chrome 下載方式（初始從設定頁帶入預設值，可逐任務獨立調整）
   const [engine, setEngine] = useState("chrome");
   const [chromeMode, setChromeMode] = useState("browser");
+  const [nodeTarget, setNodeTarget] = useState<NodeTargetValue>(defaultNodeTarget);
+  const [splitTasks, setSplitTasks] = useState(false);
 
   const handleProxyModeChange = (next: ProxyMode) => {
     setProxyMode(next);
@@ -199,6 +207,8 @@ export default function MediaFireDownload({
       proxy_id: proxyMode === "direct" ? "" : proxyID,
       mediafire_engine: engine,
       ...(engine !== "http" ? { mediafire_chrome_mode: chromeMode } : {}),
+      ...toNodePayload(nodeTarget),
+      ...(splitTasks ? { split_tasks: true } : {}),
     };
 
     if (uploadChoice === "none") {
@@ -223,9 +233,12 @@ export default function MediaFireDownload({
     setBusy(true);
     setError("");
     try {
-      await api.post("/api/external/tasks", body);
-      notify.success("MediaFire 下載任務已建立");
-      onCreated();
+      const res = await api.post<{ count?: number }>("/api/external/tasks", body);
+      const msg =
+        res?.count && res.count > 1
+          ? `已批量拆分建立 ${res.count} 筆 MediaFire 下載任務，將自動分派至可用節點。`
+          : "MediaFire 下載任務已建立，調度器將自動執行。";
+      onCreated(msg);
     } catch (e: any) {
       setError(e.message || "建立 MediaFire 任務失敗");
     } finally {
@@ -429,7 +442,13 @@ export default function MediaFireDownload({
             <span>上傳後保留本機檔案</span>
           </label>
         )}
+        <label className="flex cursor-pointer items-center gap-2">
+          <Checkbox checked={splitTasks} onCheckedChange={setSplitTasks} />
+          <span>多條連結拆分為獨立任務（利於多子節點並行）</span>
+        </label>
       </div>
+
+      <NodeTargetField value={nodeTarget} onChange={setNodeTarget} />
 
       {extract && (
         <ExtractPasswordPicker

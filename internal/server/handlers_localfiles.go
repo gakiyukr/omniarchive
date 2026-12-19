@@ -155,11 +155,13 @@ func (s *Server) handleLocalFilesCreateTask(w http.ResponseWriter, r *http.Reque
 			ManualPasswordsEnc:        pwCfg.manualEnc,
 			ManualPasswordCount:       pwCfg.manualCount,
 			DeleteArchiveAfterExtract: req.DeleteArchiveAfterExtract,
+			NodePolicy:                tasks.NodePolicyLocal,
 		},
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
+	t.Config.ManualPasswordsEnc = ""
 	writeJSON(w, t)
 }

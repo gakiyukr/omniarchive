@@ -64,6 +64,7 @@ func NewRootCmd() *cobra.Command {
 		newLinkCmd(f),
 		newTelegraphCmd(f),
 		newRunCmd(f),
+		newAgentCmd(),
 	)
 	return root
 }
