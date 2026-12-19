@@ -601,7 +601,7 @@ func ClassifyMessage(msg string, phaseHint string) Code {
 		return UplInvalidTarget
 	}
 	if strings.Contains(low, "rclone") || phaseHint == "upload" || phaseHint == "uploading" {
-		if strings.Contains(low, "401") || strings.Contains(low, "invalid_grant") || strings.Contains(low, "token expired") || strings.Contains(low, "unauthorized") {
+		if strings.Contains(low, "401") || strings.Contains(low, "invalid_grant") || strings.Contains(low, "token expired") || strings.Contains(low, "unauthorized") || strings.Contains(low, "unauthenticated") {
 			return UplAuthFailed
 		}
 		if strings.Contains(low, "quota") || strings.Contains(low, "rate limit") || strings.Contains(low, "429") || strings.Contains(low, "storage full") {

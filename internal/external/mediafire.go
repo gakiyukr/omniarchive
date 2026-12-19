@@ -474,7 +474,9 @@ func inferNameFromMediaFireURL(rawURL, fallback string) string {
 	}
 	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
 	if len(segs) >= 3 {
-		cand := segs[2]
+		// MediaFire 分享頁 URL 路徑慣用 '+' 代表空白（url.PathUnescape 不會轉譯 '+'），
+		// 先還原為空白以與 MediaFire API 回傳檔名保持一致，避免同組分卷落盤檔名錯配。
+		cand := strings.ReplaceAll(segs[2], "+", " ")
 		if unesc, err := url.PathUnescape(cand); err == nil {
 			cand = unesc
 		}

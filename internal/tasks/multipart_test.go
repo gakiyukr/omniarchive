@@ -117,3 +117,15 @@ func TestWorkerPruneEmptyParentDirsRemovesEmptyAlbumButKeepsRoot(t *testing.T) {
 		t.Errorf("files 根目錄不可被移除: %v", err)
 	}
 }
+
+func TestItemVolumeCheckNameUnescapesMediaFirePlus(t *testing.T) {
+	it1 := Item{FileName: "item_001", SourceURL: "https://www.mediafire.com/file/k1/Cool+Mint.part1.rar/file"}
+	it2 := Item{FileName: "Cool Mint.part2.rar", SourceURL: "https://www.mediafire.com/file/k2/Cool%20Mint.part2.rar/file"}
+	if got := itemVolumeCheckName(it1); got != "Cool Mint.part1.rar" {
+		t.Fatalf("MediaFire URL '+' 應還原為空白，得 %q", got)
+	}
+	plan := buildMultipartPlan([]Item{it1, it2})
+	if len(plan.groups) != 1 {
+		t.Fatalf("it1 與 it2 應歸為同一分卷組，得 %d 組: %+v", len(plan.groups), plan.groups)
+	}
+}

@@ -503,6 +503,9 @@ func inferExternalItemFileName(it tasks.ExternalItem) string {
 	if strings.EqualFold(cand, "file") && len(segs) >= 2 {
 		cand = segs[len(segs)-2]
 	}
+	if strings.Contains(strings.ToLower(u.Hostname()), "mediafire.com") {
+		cand = strings.ReplaceAll(cand, "+", " ")
+	}
 	if unesc, uerr := url.PathUnescape(cand); uerr == nil {
 		cand = unesc
 	}

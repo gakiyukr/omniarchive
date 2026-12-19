@@ -1303,29 +1303,57 @@ func (s *Service) SetAccount(ctx context.Context, taskID, accountID int64) error
 }
 
 // RefreshCounters 依 task_items 現況重算任務聚合統計（total/done/failed/bytes）。
-// 已展開為獨立上傳子項目的父壓縮包（skip_reason = 'extracted_expanded'）不計入總數與位元組，
-// 避免壓縮包本體與解壓子檔被重複計算。
+// 已展開為獨立上傳子項目的父壓縮包（skip_reason = 'extracted_expanded'）不計入總數與位元組；
+// 當任務已存在展開子項目時，亦一併排除分卷續卷（skip_reason = 'multipart_secondary'），
+// 避免原始分卷本體與解壓子檔被重複計算造成容量灌水。
 func (s *Service) RefreshCounters(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET
+	var hasExpanded int
+	_ = s.db.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM task_items WHERE task_id = ? AND skip_reason = ?)",
+		id, SkipReasonExtractedExpanded).Scan(&hasExpanded)
+
+	var (
+		excludeFilter string
+		args          []any
+	)
+	if hasExpanded != 0 {
+		excludeFilter = "COALESCE(skip_reason,'') NOT IN (?, ?)"
+		args = []any{
+			id, SkipReasonExtractedExpanded, SkipReasonMultipartSecondary,
+			id, SkipReasonExtractedExpanded, SkipReasonMultipartSecondary,
+			id, SkipReasonExtractedExpanded, SkipReasonMultipartSecondary,
+			id,
+			id, SkipReasonExtractedExpanded, SkipReasonMultipartSecondary,
+			id, SkipReasonExtractedExpanded, SkipReasonMultipartSecondary,
+			time.Now().UnixMilli(), id,
+		}
+	} else {
+		excludeFilter = "COALESCE(skip_reason,'') <> ?"
+		args = []any{
+			id, SkipReasonExtractedExpanded,
+			id, SkipReasonExtractedExpanded,
+			id, SkipReasonExtractedExpanded,
+			id,
+			id, SkipReasonExtractedExpanded,
+			id, SkipReasonExtractedExpanded,
+			time.Now().UnixMilli(), id,
+		}
+	}
+
+	q := fmt.Sprintf(`UPDATE tasks SET
 		total_items = CASE
-			WHEN (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ?) > 0
-			THEN (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ?)
+			WHEN (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND %s) > 0
+			THEN (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND %s)
 			ELSE total_items
 		END,
-		done_items = (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ? AND status IN ('done','downloaded','extracted','skipped')),
-		failed_items = (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND status LIKE 'failed_%'),
-		total_bytes = (SELECT COALESCE(SUM(file_size),0) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ?),
-		done_bytes = (SELECT COALESCE(SUM(CASE WHEN status IN ('done','downloaded','extracted','skipped') THEN file_size ELSE 0 END),0) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ?),
+		done_items = (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND %s AND status IN ('done','downloaded','extracted','skipped')),
+		failed_items = (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND status LIKE 'failed_%%'),
+		total_bytes = (SELECT COALESCE(SUM(file_size),0) FROM task_items WHERE task_id = ? AND %s),
+		done_bytes = (SELECT COALESCE(SUM(CASE WHEN status IN ('done','downloaded','extracted','skipped') THEN file_size ELSE 0 END),0) FROM task_items WHERE task_id = ? AND %s),
 		updated_at = ?
 		WHERE id = ?`,
-		id, SkipReasonExtractedExpanded,
-		id, SkipReasonExtractedExpanded,
-		id, SkipReasonExtractedExpanded,
-		id,
-		id, SkipReasonExtractedExpanded,
-		id, SkipReasonExtractedExpanded,
-		time.Now().UnixMilli(), id)
-	if err != nil {
+		excludeFilter, excludeFilter, excludeFilter, excludeFilter, excludeFilter)
+	if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
 		return fmt.Errorf("更新任務統計失敗: %w", err)
 	}
 	return nil

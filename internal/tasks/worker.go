@@ -794,6 +794,9 @@ func itemVolumeCheckName(it Item) string {
 				if strings.EqualFold(cand, "file") && len(segs) >= 2 {
 					cand = segs[len(segs)-2]
 				}
+				if strings.Contains(strings.ToLower(u.Hostname()), "mediafire.com") {
+					cand = strings.ReplaceAll(cand, "+", " ")
+				}
 				if unesc, uerr := url.PathUnescape(cand); uerr == nil {
 					cand = unesc
 				}
@@ -1768,7 +1771,9 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, plan *mult
 	if format == "" {
 		// 非壓縮包：不誤解壓；曾標 archive 候選則記錄 format_mismatch 並 skip；
 		// 強制解壓模式下的非 archive 媒體（如照片/影片）正常完成或交由上傳階段處理。
+		// 若此項目因純數字後綴（如 .001）被視為分卷首卷，同步釋放同組續卷（.002 等）為非壓縮包，避免卡死。
 		_ = w.svc.UpdateArchiveInfo(item.ID, "none", item.MediaType == string(telegram.MediaArchive))
+		w.releaseNonArchiveSecondaryVolumes(ctx, t, item, plan)
 		if item.MediaType != string(telegram.MediaArchive) {
 			if t.Config.AutoUpload && t.Config.TargetRemote != "" {
 				// 退回 downloaded（特別是在 failed_ex 重試由 extracting 進來時），避免卡死於 extracting
@@ -1962,6 +1967,36 @@ func (w *Worker) settleSecondaryVolumes(ctx context.Context, taskID int64, prima
 	}
 }
 
+// releaseNonArchiveSecondaryVolumes 當被當作分卷首卷的檔案（例如純數字 .001）經 Magic Bytes
+// 證實並非壓縮包時，將同分卷組的續卷（.002 等）同步標記為 archive_format='none'，
+// 讓後續上傳階段正常當普通檔案放行（或於無上傳時直接結算為 done），避免永久卡死。
+func (w *Worker) releaseNonArchiveSecondaryVolumes(ctx context.Context, t *Task, primary Item, plan *multipartPlan) {
+	if plan == nil || w.svc == nil {
+		return
+	}
+	gk, _, _ := archive.VolumeGroupKeyForFile(itemVolumeCheckName(primary))
+	if gk == "" {
+		return
+	}
+	st := plan.groups[gk]
+	if st == nil {
+		return
+	}
+	hasUpload := t != nil && t.Config.AutoUpload && strings.TrimSpace(t.Config.TargetRemote) != ""
+	for _, member := range st.members {
+		if member.ID == primary.ID {
+			continue
+		}
+		if !archive.IsSecondaryVolume(itemVolumeCheckName(member)) {
+			continue
+		}
+		_ = w.svc.UpdateArchiveInfo(member.ID, "none", member.MediaType == string(telegram.MediaArchive))
+		if member.MediaType != string(telegram.MediaArchive) && !hasUpload && member.Status == ItemDownloaded {
+			_ = w.settleItem(ctx, member, ItemUpdate{Status: ItemDone})
+		}
+	}
+}
+
 // recordExtraction 寫入 extractions 表（每次嘗試一條；error 永不含密碼內容）。
 func (w *Worker) recordExtraction(ctx context.Context, taskID, itemID int64, format string, result *archive.Result, err error, passwordID int64) {
 	now := time.Now().UnixMilli()
@@ -2069,9 +2104,13 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 		if forceExtract || autoUpload {
 			nextStatus = ItemDownloaded
 		}
-		// dest_name 模式：優先複製既有檔案到目標資料夾（用戶明確要文件在此），
-		// 即使同時開啟 auto_upload / 強制解壓也擁有獨立本地副本。
-		if destName != "" {
+		// 1) dest_name 模式：複製既有檔案到目標資料夾（用戶明確要文件在此）；
+		// 2) 解壓任務中的分卷／壓縮包：即使未填 dest_name，若既有檔案不在本次任務的目標目錄，
+		//    亦須複製到本次任務目錄，避免 part1 與 part2 散落在不同資料夾導致 7z 報 Missing volume。
+		needSameTaskDir := forceExtract &&
+			(archive.IsMultipartVolume(info.FileName) || info.Kind == telegram.MediaArchive) &&
+			filepath.Clean(filepath.Dir(existingPath)) != filepath.Clean(w.finalDir(item.TaskID, destName))
+		if destName != "" || needSameTaskDir {
 			return w.copyRegisteredToDestWithStatus(ctx, item, existingPath, destName, nextStatus)
 		}
 		// 上傳任務或強制解壓任務：引用既有檔案（標 downloaded 供後續階段處理——
@@ -2106,6 +2145,14 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 		if strings.EqualFold(policy, "skip") {
 			candidate := filepath.Join(w.finalDir(item.TaskID, destName), sanitizeFileName(effectiveName))
 			if st, statErr := os.Stat(candidate); statErr == nil && st.Mode().IsRegular() {
+				// 任務配置了解壓或自動上傳時，既有檔案須標記為 downloaded 供後續解壓／上傳接手，
+				// 絕不可標成 conflict_skip 導致分卷壓縮包或檔案被直接略過不解壓。
+				if forceExtract || autoUpload {
+					return w.settleItem(ctx, item, ItemUpdate{
+						Status:    ItemDownloaded,
+						LocalPath: candidate,
+					})
+				}
 				return w.settleItem(ctx, item, ItemUpdate{
 					Status:     ItemSkipped,
 					SkipReason: "conflict_skip",
@@ -2150,6 +2197,12 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 		return err
 	}
 	if skippedConflict {
+		if forceExtract || autoUpload {
+			return w.settleItem(ctx, item, ItemUpdate{
+				Status:    ItemDownloaded,
+				LocalPath: finalPath,
+			})
+		}
 		return w.settleItem(ctx, item, ItemUpdate{
 			Status:     ItemSkipped,
 			SkipReason: "conflict_skip",
@@ -2171,9 +2224,12 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 		if forceExtract || autoUpload {
 			nextStatus = ItemDownloaded
 		}
-		if destName != "" {
-			// dest_name 模式：保留新下載檔（已在目標資料夾），為此 media_key
-			// 建立獨立登記（不膨脹其他列的 ref_count）。
+		needSameTaskDir := forceExtract &&
+			(archive.IsMultipartVolume(info.FileName) || info.Kind == telegram.MediaArchive) &&
+			filepath.Clean(filepath.Dir(dupPath)) != filepath.Clean(filepath.Dir(finalPath))
+		if destName != "" || needSameTaskDir {
+			// dest_name 模式或解壓任務分卷跨目錄去重：保留新下載檔於本次任務目錄，
+			// 確保全部分卷在同一資料夾內，並為此 media_key 建立獨立登記。
 			if err := w.registerFile(ctx, info, finalPath, hash); err != nil {
 				return err
 			}
@@ -2568,14 +2624,19 @@ func (w *Worker) copyRegisteredToDestWithStatus(ctx context.Context, item Item, 
 		w.finalPathMu.Lock()
 		defer w.finalPathMu.Unlock()
 		target := filepath.Join(finalDir, base)
-		// 同名衝突：_n 序號（絕不覆蓋）
-		for i := 1; ; i++ {
-			if _, err := os.Stat(target); errors.Is(err, fs.ErrNotExist) {
-				break
+		if archive.IsMultipartVolume(base) {
+			// 分卷壓縮包維持原始檔名，不追加 _1 序號以免破壞 7z 分卷關聯
+			_ = os.Remove(target)
+		} else {
+			// 同名衝突：_n 序號（絕不覆蓋）
+			for i := 1; ; i++ {
+				if _, err := os.Stat(target); errors.Is(err, fs.ErrNotExist) {
+					break
+				}
+				ext := filepath.Ext(base)
+				stem := strings.TrimSuffix(base, ext)
+				target = filepath.Join(finalDir, fmt.Sprintf("%s_%d%s", stem, i, ext))
 			}
-			ext := filepath.Ext(base)
-			stem := strings.TrimSuffix(base, ext)
-			target = filepath.Join(finalDir, fmt.Sprintf("%s_%d%s", stem, i, ext))
 		}
 		return target, copyFile(existingPath, target)
 	}()

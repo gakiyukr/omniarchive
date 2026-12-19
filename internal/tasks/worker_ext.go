@@ -351,6 +351,13 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item, b
 			preName := w.resolveEffectiveFileName(ctx, t, item, item.FileName)
 			candidate := filepath.Join(destDir, sanitizeFileName(preName))
 			if st, statErr := os.Stat(candidate); statErr == nil && st.Mode().IsRegular() {
+				// 啟用解壓或自動上傳時，復用磁碟既有檔案並標記 downloaded 供後續階段接手，
+				// 不以 conflict_skip 跳過解壓／上傳。
+				if t.Config.Extract || w.taskHasUpload(ctx, t.ID) {
+					finalPath = candidate
+					fileName = filepath.Base(candidate)
+					break
+				}
 				return w.settleItem(ctx, item, ItemUpdate{
 					Status:     ItemSkipped,
 					SkipReason: "conflict_skip",
@@ -396,6 +403,11 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item, b
 			return err
 		}
 		if skipped {
+			if t.Config.Extract || w.taskHasUpload(ctx, t.ID) {
+				finalPath = fp
+				fileName = filepath.Base(fp)
+				break
+			}
 			return w.settleItem(ctx, item, ItemUpdate{
 				Status:     ItemSkipped,
 				SkipReason: "conflict_skip",
