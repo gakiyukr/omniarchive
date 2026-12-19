@@ -23,6 +23,7 @@ import { notify } from "../components/toast-provider";
 import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
+import { isArchiveFileName, stripArchiveExt } from "../lib/archiveName";
 import { navigatePath } from "../lib/router";
 import {
   buildUploadChoiceOptions,
@@ -187,7 +188,7 @@ export default function LocalFiles() {
     }
     const hasFile = valid.some((f) => f.kind !== "dir");
     const hasArchive = valid.some(
-      (f) => f.kind !== "dir" && /\.(zip|7z|rar|tar|gz|xz|z01|r00)$/i.test(f.file_name),
+      (f) => f.kind !== "dir" && isArchiveFileName(f.file_name),
     );
     setProcessTargets(valid);
     setProcExtract(hasFile && hasArchive);
@@ -200,7 +201,7 @@ export default function LocalFiles() {
     setProcRemotePath("");
     const guessedFolder =
       valid.find((f) => f.folder)?.folder ||
-      valid[0].file_name.replace(/\.[^.]+$/, "");
+      stripArchiveExt(valid[0].file_name);
     setProcRemoteFolder(guessedFolder);
     setProcKeepLocal(true);
     setProcDeleteArchive(false);

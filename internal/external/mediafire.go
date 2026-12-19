@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gakiyukr/tg-archive/internal/archive"
 )
 
 const (
@@ -352,6 +354,9 @@ func collapseKinds(kinds []string) string {
 }
 
 func trimExt(name string) string {
+	if stem := archive.TrimArchiveStem(name); stem != "" {
+		return stem
+	}
 	ext := path.Ext(name)
 	if ext == "" || ext == name {
 		return name

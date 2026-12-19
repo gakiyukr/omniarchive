@@ -90,3 +90,71 @@ func TestIsSecondaryVolume(t *testing.T) {
 		}
 	}
 }
+
+func TestTrimArchiveStemAndVolumeGroupKey(t *testing.T) {
+	stemCases := []struct {
+		in   string
+		want string
+	}{
+		{"DJAWA Photo - Cool Mint.part1.rar", "DJAWA Photo - Cool Mint"},
+		{"DJAWA Photo - Cool Mint.part02.rar", "DJAWA Photo - Cool Mint"},
+		{"Album.7z.001", "Album"},
+		{"Album.zip.002", "Album"},
+		{"Album.r00", "Album"},
+		{"Album.z01", "Album"},
+		{"Album.tar.gz", "Album"},
+		{"Album.Vol2.Ver.rar", "Album.Vol2.Ver"},
+	}
+	for _, tc := range stemCases {
+		if got := TrimArchiveStem(tc.in); got != tc.want {
+			t.Errorf("TrimArchiveStem(%q) = %q，預期 %q", tc.in, got, tc.want)
+		}
+	}
+
+	g1, p1, s1 := VolumeGroupKeyForFile("Pack.part1.rar")
+	g2, p2, s2 := VolumeGroupKeyForFile("pack.part2.rar")
+	if g1 == "" || g1 != g2 || !p1 || s1 || p2 || !s2 {
+		t.Fatalf("partN.rar 分卷組判定不符：(%q,%v,%v) vs (%q,%v,%v)", g1, p1, s1, g2, p2, s2)
+	}
+
+	lg1, lp1, ls1 := VolumeGroupKeyForFile("Legacy.rar")
+	lg2, lp2, ls2 := VolumeGroupKeyForFile("Legacy.r00")
+	if lg1 == "" || lg1 != lg2 || !lp1 || ls1 || lp2 || !ls2 {
+		t.Fatalf("legacy rar 分卷組判定不符：(%q,%v,%v) vs (%q,%v,%v)", lg1, lp1, ls1, lg2, lp2, ls2)
+	}
+
+	zg1, zp1, zs1 := VolumeGroupKeyForFile("Spanned.zip")
+	zg2, zp2, zs2 := VolumeGroupKeyForFile("Spanned.z01")
+	if zg1 == "" || zg1 != zg2 || !zp1 || zs1 || zp2 || !zs2 {
+		t.Fatalf("legacy zip 分卷組判定不符：(%q,%v,%v) vs (%q,%v,%v)", zg1, zp1, zs1, zg2, zp2, zs2)
+	}
+}
+
+func TestDetectFormatSpannedZipAndDiskHelpers(t *testing.T) {
+	dir := t.TempDir()
+	// 構造標準多卷 ZIP：.z01 存在，.zip 檔頭非 PK\x03\x04 但檔尾含 EOCD (PK\x05\x06)
+	z01Path := filepath.Join(dir, "album.z01")
+	zipPath := filepath.Join(dir, "album.zip")
+	if err := os.WriteFile(z01Path, []byte{'P', 'K', 0x07, 0x08, 0x00, 0x01}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload := append([]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22}, make([]byte, 32)...)
+	payload = append(payload, 'P', 'K', 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	if err := os.WriteFile(zipPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fmtKind, err := DetectFormat(zipPath)
+	if err != nil {
+		t.Fatalf("DetectFormat 失敗: %v", err)
+	}
+	if fmtKind != FormatZIP {
+		t.Fatalf("標準多卷 .zip 應識別為 zip，得 %q", fmtKind)
+	}
+	if !HasPrimaryVolumeOnDisk(z01Path) {
+		t.Fatalf("應偵測到同目錄入口首卷 album.zip")
+	}
+	siblings := SiblingVolumePaths(zipPath)
+	if len(siblings) != 1 || filepath.Base(siblings[0]) != "album.z01" {
+		t.Fatalf("SiblingVolumePaths 應回傳 album.z01，得 %v", siblings)
+	}
+}

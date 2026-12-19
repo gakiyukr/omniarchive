@@ -761,6 +761,63 @@ func shouldExtractTask(taskType TaskType, cfg Config) bool {
 	}
 }
 
+// multipartGroupState 彙總同任務中同一分卷壓縮包組的狀態。
+type multipartGroupState struct {
+	missingVolumes []string // 尚未下載完成（pending/downloading/failed_dl）的成員檔名
+	hasPrimary     bool     // 同任務中是否存在該分卷組的入口首卷
+	members        []Item   // 屬於該分卷組的全部項目
+}
+
+func itemVolumeCheckName(it Item) string {
+	if name := strings.TrimSpace(it.FileName); name != "" {
+		return name
+	}
+	if it.LocalPath != "" {
+		return filepath.Base(it.LocalPath)
+	}
+	return ""
+}
+
+// buildMultipartGroupIndex 依分卷組鍵掃描任務項目，供解壓階段避開缺卷硬解、
+// 防止未解壓分卷提前上傳，以及於清理原壓縮包時一併移除同組續卷。
+func buildMultipartGroupIndex(items []Item) map[string]*multipartGroupState {
+	groups := make(map[string]*multipartGroupState)
+	for _, it := range items {
+		name := itemVolumeCheckName(it)
+		gk, isPrimary, _ := archive.VolumeGroupKeyForFile(name)
+		if gk == "" {
+			continue
+		}
+		st := groups[gk]
+		if st == nil {
+			st = &multipartGroupState{}
+			groups[gk] = st
+		}
+		st.members = append(st.members, it)
+		if isPrimary {
+			st.hasPrimary = true
+		}
+		switch it.Status {
+		case ItemPending, ItemDownloading, ItemFailedDL:
+			st.missingVolumes = append(st.missingVolumes, name)
+		}
+	}
+	return groups
+}
+
+// isBlockedByMissingVolume 判斷需要解壓的項目是否屬於「同組仍有分卷未下載完成」的分卷壓縮包。
+func isBlockedByMissingVolume(it Item, groups map[string]*multipartGroupState) (bool, []string) {
+	gk, _, _ := archive.VolumeGroupKeyForFile(itemVolumeCheckName(it))
+	if gk == "" {
+		return false, nil
+	}
+	st := groups[gk]
+	if st == nil || len(st.missingVolumes) == 0 {
+		return false, nil
+	}
+	return true, st.missingVolumes
+}
+
 // maybeExtractPhase 下載階段結束後：允許解壓的任務且存在待解壓項目時進入解壓階段。
 func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
 	if w.taskStopped(ctx, t.ID) {
@@ -775,6 +832,7 @@ func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
 	if err != nil {
 		return err
 	}
+	groups := buildMultipartGroupIndex(items)
 	forceExtract := shouldExtractTask(t.Type, t.Config)
 	hasExtractWork := false
 	for _, it := range items {
@@ -782,6 +840,9 @@ func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
 		if (forceExtract || it.MediaType == string(telegram.MediaArchive)) &&
 			it.ArchiveFormat != "none" &&
 			(it.Status == ItemDownloaded || it.Status == ItemFailedEX || it.Status == ItemExtracting) {
+			if blocked, _ := isBlockedByMissingVolume(it, groups); blocked {
+				continue
+			}
 			hasExtractWork = true
 		}
 	}
@@ -810,6 +871,7 @@ func (w *Worker) runExtractPhase(ctx context.Context, t *Task) error {
 	if err != nil {
 		return err
 	}
+	groups := buildMultipartGroupIndex(items)
 
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
@@ -831,7 +893,16 @@ func (w *Worker) runExtractPhase(ctx context.Context, t *Task) error {
 			continue
 		}
 
-		if err := w.extractItem(ctx, t, item); err != nil {
+		// 若同分卷組仍有其他分卷未下載成功（pending/downloading/failed_dl），
+		// 暫緩解壓並保留當前已下載分卷狀態，避免貿然執行 7z 連坐產生假 failed_ex 與垃圾解壓失敗記錄。
+		if blocked, missing := isBlockedByMissingVolume(item, groups); blocked {
+			w.log.Info("同組分卷尚未完整下載，暫緩解壓等待補齊",
+				"task_id", t.ID, "item_id", item.ID, "file_name", itemVolumeCheckName(item),
+				"missing_volumes", strings.Join(missing, ", "))
+			continue
+		}
+
+		if err := w.extractItem(ctx, t, item, groups); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil
 			}
@@ -868,10 +939,20 @@ func (w *Worker) maybeUploadPhase(ctx context.Context, t *Task) error {
 	if err != nil {
 		return err
 	}
+	groups := buildMultipartGroupIndex(items)
+	forceExtract := shouldExtractTask(t.Type, t.Config)
 	hasUploadWork := false
 	for _, it := range items {
 		switch it.Status {
-		case ItemDownloaded, ItemExtracted, ItemFailedUP, ItemUploading:
+		case ItemDownloaded:
+			// 需解壓但因缺卷而暫緩解壓的分卷原檔，絕不可提前當普通單檔上傳
+			if (forceExtract || it.MediaType == string(telegram.MediaArchive)) && it.ArchiveFormat != "none" {
+				if blocked, _ := isBlockedByMissingVolume(it, groups); blocked {
+					continue
+				}
+			}
+			hasUploadWork = true
+		case ItemExtracted, ItemFailedUP, ItemUploading:
 			hasUploadWork = true
 		}
 	}
@@ -959,10 +1040,19 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 	// 上傳來源必須存在：downloaded 用 local_path、extracted 用 extracted_dir，
 	// failed_up（僅重跑上傳階段）兩者任一即可。舊邏輯對 failed_up 要求兩個
 	// 路徑同時存在，會把單檔重試項目整批跳過。
+	groups := buildMultipartGroupIndex(items)
+	forceExtract := shouldExtractTask(t.Type, t.Config)
 	pending := make([]Item, 0, len(items))
 	for _, item := range items {
 		switch item.Status {
-		case ItemDownloaded, ItemExtracted, ItemFailedUP, ItemUploading:
+		case ItemDownloaded:
+			// 缺卷暫緩解壓的分卷原檔不得於解壓前偷跑上傳
+			if (forceExtract || item.MediaType == string(telegram.MediaArchive)) && item.ArchiveFormat != "none" {
+				if blocked, _ := isBlockedByMissingVolume(item, groups); blocked {
+					continue
+				}
+			}
+		case ItemExtracted, ItemFailedUP, ItemUploading:
 		default:
 			continue
 		}
@@ -1176,7 +1266,7 @@ func (w *Worker) cleanupExpandedArchives(ctx context.Context, t *Task, adaptedCf
 					time.Now().UnixMilli(), parent.ID)
 			}
 			if t.Config.DeleteArchiveAfterExtract && parent.LocalPath != "" {
-				w.removeLocalIfUnshared(ctx, parent.LocalPath, parent.MediaKey)
+				w.removeArchiveAndSecondaryVolumes(ctx, t.ID, parent, items)
 			}
 		}
 	}
@@ -1196,7 +1286,7 @@ func (w *Worker) resolveUploadFolder(ctx context.Context, cfg Config, item Item)
 			if f := uploadFolder(cfg, parentLocal); f != "" {
 				return f
 			}
-			if base := strings.TrimSpace(strings.TrimSuffix(filepath.Base(parentName), filepath.Ext(parentName))); base != "" && !isNumericName(base) {
+			if base := archive.TrimArchiveStem(parentName); base != "" && !isNumericName(base) {
 				return base
 			}
 		}
@@ -1453,7 +1543,7 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upl
 					time.Now().UnixMilli(), item.ID)
 			}
 			if t.Config.DeleteArchiveAfterExtract && item.LocalPath != "" {
-				w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
+				w.removeArchiveAndSecondaryVolumes(ctx, t.ID, item, nil)
 			}
 		}
 		if item.LocalPath != "" && item.ExtractedDir == "" {
@@ -1556,7 +1646,7 @@ func (w *Worker) finalizeTask(ctx context.Context, taskID int64) error {
 }
 
 // extractItem 執行單項解壓：magic bytes 驗證 → ZipSlip/限額預檢 → 密碼候選迭代 → 記錄。
-func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
+func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, groups map[string]*multipartGroupState) error {
 	// 1. crash 殘留清理：曾解壓到一半的產物目錄清空重來
 	extractDir := item.ExtractedDir
 	if extractDir == "" {
@@ -1570,13 +1660,19 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 		return fmt.Errorf("項目缺少下載產物（local_path 為空），無法解壓")
 	}
 
-	// 1.5 分卷壓縮包非首卷（例如 .part2.rar / .7z.002 / .r00）略過獨立解壓：
-	// 7z 解壓首卷時會自動合併讀取全部後續分卷，對續卷再次呼叫 7z 會必然報退出碼 2。
-	checkName := item.FileName
-	if checkName == "" {
-		checkName = filepath.Base(item.LocalPath)
-	}
+	// 1.5 分卷壓縮包非首卷（例如 .part2.rar / .7z.002 / .r00 / .z01）：
+	// 僅在同任務確實存在對應入口首卷時才略過（7z 解壓首卷時會自動合併讀取全部續卷）；
+	// 若同任務中根本沒有首卷，絕不可靜默標為 skipped 誤判任務已完成，須明確回報錯誤（TGA-ARC-7002）。
+	checkName := itemVolumeCheckName(item)
 	if archive.IsSecondaryVolume(checkName) {
+		gk, _, _ := archive.VolumeGroupKeyForFile(checkName)
+		hasTaskPrimary := gk != "" && groups[gk] != nil && groups[gk].hasPrimary
+		if !hasTaskPrimary {
+			if archive.HasPrimaryVolumeOnDisk(item.LocalPath) {
+				return fmt.Errorf("archive: 所選項目僅包含分卷續卷 %s，未納入第一分卷（missing volume）；請改選首卷發起解壓", checkName)
+			}
+			return fmt.Errorf("archive: 缺少第一分卷（missing volume），無法單獨解壓續卷 %s；請補齊首卷後再試", checkName)
+		}
 		w.log.Info("略過分卷壓縮包續卷（隨首卷自動合併解壓）",
 			"task_id", t.ID, "item_id", item.ID, "file_name", checkName)
 		return w.settleItem(ctx, item, ItemUpdate{
@@ -1706,7 +1802,7 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 			if t.Config.DeleteArchiveAfterExtract {
 				// 上傳確認前不刪原始檔（M5 接手嚴格語意）；此處僅在無上傳配置時可刪
 				if !t.Config.AutoUpload {
-					w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
+					w.removeArchiveAndSecondaryVolumes(ctx, t.ID, item, nil)
 				}
 			}
 			// 純解壓（不自動上傳）或超大規模壓縮包回退路徑：將解壓出的實際檔案入庫 files 表，
@@ -2195,11 +2291,21 @@ func (w *Worker) finalizeAndRenameWithPolicy(partPath string, taskID int64, dest
 		// Windows 上 os.Rename 目標已存在會失敗，因此先移除舊檔再搬移
 		_ = os.Remove(candidate)
 	default:
-		// rename：沿用 _1 / _2 序號避開衝突
-		var err error
-		candidate, err = w.finalizePath(taskID, destName, fileName)
-		if err != nil {
-			return "", false, err
+		// rename：一般檔案沿用 _1 / _2 序號避開衝突；
+		// 但明確分卷壓縮包（如 .part2.rar / .7z.002）若被改成 .part2_1.rar 會直接破壞 7z 分卷關聯，
+		// 因此改採原地覆蓋保留原始分卷檔名。
+		if archive.IsMultipartVolume(base) {
+			if _, statErr := os.Stat(candidate); statErr == nil {
+				w.log.Info("分卷壓縮包重名衝突，保留原分卷檔名覆蓋落盤以維持分卷關聯",
+					"task_id", taskID, "file_name", base, "path", candidate)
+				_ = os.Remove(candidate)
+			}
+		} else {
+			var err error
+			candidate, err = w.finalizePath(taskID, destName, fileName)
+			if err != nil {
+				return "", false, err
+			}
 		}
 	}
 
@@ -2442,6 +2548,58 @@ func (w *Worker) removeLocalIfUnshared(ctx context.Context, localPath string, me
 	if remaining == 0 {
 		_ = os.Remove(localPath)
 		_ = os.Remove(localPath + metadata.SidecarSuffix)
+	}
+}
+
+// removeArchiveAndSecondaryVolumes 刪除主壓縮包並同步清理同分卷組的所有續卷（part2/part3、.7z.002、.r00、.z01 等），
+// 同時涵蓋同任務中的續卷項目與磁碟同目錄的同組續卷檔案，防止分卷壓縮包在解壓上傳後於磁碟永久殘留。
+func (w *Worker) removeArchiveAndSecondaryVolumes(ctx context.Context, taskID int64, primary Item, taskItems []Item) {
+	cleaned := make(map[string]bool)
+	markAndRemove := func(p string, mediaKeys ...string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		norm := strings.ToLower(filepath.Clean(p))
+		if cleaned[norm] {
+			return
+		}
+		cleaned[norm] = true
+		w.removeLocalIfUnshared(ctx, p, mediaKeys...)
+	}
+
+	markAndRemove(primary.LocalPath, primary.MediaKey)
+
+	gk, _, _ := archive.VolumeGroupKeyForFile(itemVolumeCheckName(primary))
+	if gk == "" && primary.LocalPath != "" {
+		gk, _, _ = archive.VolumeGroupKeyForFile(filepath.Base(primary.LocalPath))
+	}
+	if gk == "" {
+		return
+	}
+
+	// 1. 優先清理同任務內已登記的同組續卷項目（帶 media_key 以精準維護 files 表引用計數）
+	if len(taskItems) == 0 && w.svc != nil && taskID > 0 {
+		if loaded, err := w.svc.Items(ctx, taskID, ""); err == nil {
+			taskItems = loaded
+		}
+	}
+	for _, it := range taskItems {
+		if it.ID == primary.ID || it.LocalPath == "" {
+			continue
+		}
+		ik, _, isSecondary := archive.VolumeGroupKeyForFile(itemVolumeCheckName(it))
+		if !isSecondary && it.LocalPath != "" {
+			ik, _, isSecondary = archive.VolumeGroupKeyForFile(filepath.Base(it.LocalPath))
+		}
+		if isSecondary && ik == gk {
+			markAndRemove(it.LocalPath, it.MediaKey)
+		}
+	}
+
+	// 2. 再補掃主卷所在磁碟目錄中的同組續卷（涵蓋本地檔案管理頁僅勾選首卷解壓的情境）
+	for _, sibling := range archive.SiblingVolumePaths(primary.LocalPath) {
+		markAndRemove(sibling)
 	}
 }
 

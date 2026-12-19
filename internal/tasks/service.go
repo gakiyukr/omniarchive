@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/archive"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
 	"github.com/gakiyukr/tg-archive/internal/errcode"
@@ -1864,8 +1865,8 @@ func (s *Service) CreateLocalProcess(ctx context.Context, p CreateLocalProcessPa
 			}
 		}
 		if strings.TrimSpace(cfg.RemoteFolder) == "" {
-			// 若所有項目皆為單獨壓縮包且無父資料夾名，取第一個檔名去副檔名作為雲端資料夾名
-			first := strings.TrimSuffix(list[0].item.FileName, filepath.Ext(list[0].item.FileName))
+			// 若所有項目皆為單獨壓縮包且無父資料夾名，取第一個檔名去除壓縮／分卷後綴作為雲端資料夾名
+			first := archive.TrimArchiveStem(list[0].item.FileName)
 			if strings.TrimSpace(first) != "" {
 				cfg.RemoteFolder = first
 			}

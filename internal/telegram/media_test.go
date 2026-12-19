@@ -71,6 +71,11 @@ func TestExtractMediaDocumentKinds(t *testing.T) {
 		{"zip", makeDocument(7, 700, "application/zip", &tg.DocumentAttributeFilename{FileName: "a.zip"}), MediaArchive},
 		{"7z-ext", makeDocument(8, 800, "application/octet-stream", &tg.DocumentAttributeFilename{FileName: "b.7z"}), MediaArchive},
 		{"rar-mime", makeDocument(9, 900, "application/vnd.rar", &tg.DocumentAttributeFilename{FileName: "c"}), MediaArchive},
+		{"7z-001", makeDocument(10, 1000, "application/octet-stream", &tg.DocumentAttributeFilename{FileName: "pack.7z.001"}), MediaArchive},
+		{"zip-002", makeDocument(11, 1100, "application/octet-stream", &tg.DocumentAttributeFilename{FileName: "pack.zip.002"}), MediaArchive},
+		{"rar-part2", makeDocument(12, 1200, "application/octet-stream", &tg.DocumentAttributeFilename{FileName: "pack.part2.rar"}), MediaArchive},
+		{"legacy-r00", makeDocument(13, 1300, "application/octet-stream", &tg.DocumentAttributeFilename{FileName: "pack.r00"}), MediaArchive},
+		{"legacy-z01", makeDocument(14, 1400, "application/octet-stream", &tg.DocumentAttributeFilename{FileName: "pack.z01"}), MediaArchive},
 	}
 	for _, tc := range cases {
 		msg := &tg.Message{ID: 10, Media: &tg.MessageMediaDocument{Document: tc.doc}}

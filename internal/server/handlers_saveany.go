@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
+	"net/url"
+	"path"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/archive"
 	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/notify"
 	"github.com/gakiyukr/tg-archive/internal/plugins"
@@ -250,10 +252,11 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 		URLs             []tasks.ExternalItem `json:"urls"`
 		DestName         string               `json:"dest_name"`
 		TargetRemote     string               `json:"target_remote"`
-		AutoUpload       *bool                `json:"auto_upload"`
-		KeepLocal        *bool                `json:"keep_local"`
-		Extract             bool                 `json:"extract"`
-		PasswordMode        string               `json:"password_mode"`
+		AutoUpload                *bool                `json:"auto_upload"`
+		KeepLocal                 *bool                `json:"keep_local"`
+		Extract                   bool                 `json:"extract"`
+		DeleteArchiveAfterExtract *bool                `json:"delete_archive_after_extract"`
+		PasswordMode              string               `json:"password_mode"`
 		PasswordIDs         []int64              `json:"password_ids"`
 		ManualPasswords     []string             `json:"manual_passwords"`
 		SaveToVault         bool                 `json:"save_to_vault"`
@@ -362,6 +365,12 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	if req.KeepLocal != nil {
 		keepLocal = *req.KeepLocal
 	}
+	// 外部下載啟用解壓與自動上傳且不保留本機檔案時，預設於上傳完成後一併清理原壓縮包（含全部分卷續卷），
+	// 避免數 GB 壓縮包永久殘留佔用磁碟；呼叫端亦可透過 delete_archive_after_extract 顯式覆寫。
+	deleteArchiveAfterExtract := req.Extract && autoUpload && !keepLocal
+	if req.DeleteArchiveAfterExtract != nil {
+		deleteArchiveAfterExtract = *req.DeleteArchiveAfterExtract
+	}
 	// 先過濾並預檢 URLs 與基本欄位，全部合法後再呼叫 prepareTaskPasswords（避免無效請求提前寫入密碼庫）
 	cleanedURLs := make([]tasks.ExternalItem, 0, len(req.URLs))
 	for _, it := range req.URLs {
@@ -389,10 +398,11 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	baseCfg := tasks.Config{
 		DestName:            req.DestName,
 		TargetRemote:        targetRemote,
-		AutoUpload:          autoUpload,
-		KeepLocal:           keepLocal,
-		Extract:             req.Extract,
-		PasswordMode:        pwCfg.mode,
+		AutoUpload:                autoUpload,
+		KeepLocal:                 keepLocal,
+		Extract:                   req.Extract,
+		DeleteArchiveAfterExtract: deleteArchiveAfterExtract,
+		PasswordMode:              pwCfg.mode,
 		PasswordIDs:         pwCfg.ids,
 		ManualPasswordsEnc:  pwCfg.manualEnc,
 		ManualPasswordCount: pwCfg.manualCount,
@@ -414,48 +424,51 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	}
 
 	// 大批量拆單模式：多筆連結自動拆成多個獨立任務，讓多台子節點依併發槽位並行領取；
-	// 同時以 usedNames 保證每筆子任務的 DestName 唯一不撞名。
+	// 屬於同一分卷壓縮包組（如 .part1.rar/.part2.rar 或 .7z.001/.7z.002）的連結強制留在同一筆任務中，
+	// 避免拆散到不同目錄或不同子節點導致無法合併解壓；同時以 usedNames 保證每筆子任務的 DestName 唯一。
 	if req.SplitTasks && len(req.URLs) > 1 {
-		created := make([]*tasks.Task, 0, len(req.URLs))
-		usedNames := make(map[string]int, len(req.URLs))
-		cleanRoot := strings.TrimSpace(req.DestName)
-		for idx, item := range req.URLs {
-			cfg := baseCfg
-			candName := fmt.Sprintf("%s_%02d", cleanRoot, idx+1)
-			if item.FileName != "" {
-				base := strings.TrimSuffix(item.FileName, filepath.Ext(item.FileName))
-				if base != "" {
-					candName = cleanRoot + "_" + base
+		groups := groupExternalItemsForSplit(req.URLs)
+		if len(groups) > 1 {
+			created := make([]*tasks.Task, 0, len(groups))
+			usedNames := make(map[string]int, len(groups))
+			cleanRoot := strings.TrimSpace(req.DestName)
+			for idx, grp := range groups {
+				cfg := baseCfg
+				candName := fmt.Sprintf("%s_%02d", cleanRoot, idx+1)
+				if repName := inferExternalItemFileName(grp[0]); repName != "" {
+					if base := archive.TrimArchiveStem(repName); base != "" {
+						candName = cleanRoot + "_" + base
+					}
 				}
+				key := strings.ToLower(candName)
+				usedNames[key]++
+				if usedNames[key] > 1 {
+					candName = fmt.Sprintf("%s_%02d", candName, usedNames[key])
+				}
+				cfg.DestName = candName
+				title := strings.TrimSpace(req.Title)
+				if title != "" {
+					title = fmt.Sprintf("%s [%d/%d]", title, idx+1, len(groups))
+				}
+				t, err := s.taskService().CreateExternal(r.Context(), tasks.CreateExternalParams{
+					Type:   tasks.TaskType(req.Type),
+					Title:  title,
+					URLs:   grp,
+					Config: cfg,
+				})
+				if err != nil {
+					writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+					return
+				}
+				t.Config.ManualPasswordsEnc = ""
+				created = append(created, t)
 			}
-			key := strings.ToLower(candName)
-			usedNames[key]++
-			if usedNames[key] > 1 {
-				candName = fmt.Sprintf("%s_%02d", candName, usedNames[key])
-			}
-			cfg.DestName = candName
-			title := strings.TrimSpace(req.Title)
-			if title != "" {
-				title = fmt.Sprintf("%s [%d/%d]", title, idx+1, len(req.URLs))
-			}
-			t, err := s.taskService().CreateExternal(r.Context(), tasks.CreateExternalParams{
-				Type:   tasks.TaskType(req.Type),
-				Title:  title,
-				URLs:   []tasks.ExternalItem{item},
-				Config: cfg,
+			writeJSON(w, map[string]any{
+				"tasks": created,
+				"count": len(created),
 			})
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID", err.Error())
-				return
-			}
-			t.Config.ManualPasswordsEnc = ""
-			created = append(created, t)
+			return
 		}
-		writeJSON(w, map[string]any{
-			"tasks": created,
-			"count": len(created),
-		})
-		return
 	}
 
 	t, err := s.taskService().CreateExternal(r.Context(), tasks.CreateExternalParams{
@@ -470,6 +483,52 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	}
 	t.Config.ManualPasswordsEnc = ""
 	writeJSON(w, t)
+}
+
+// inferExternalItemFileName 推導外部下載項目的檔名：優先取 FileName，缺省時從 URL 路徑段提取
+// （相容 MediaFire 常見的 /file/<key>/<name>/file 格式）。
+func inferExternalItemFileName(it tasks.ExternalItem) string {
+	if fn := strings.TrimSpace(it.FileName); fn != "" {
+		return fn
+	}
+	u, err := url.Parse(strings.TrimSpace(it.URL))
+	if err != nil || u.Path == "" {
+		return ""
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(segs) == 0 {
+		return ""
+	}
+	cand := segs[len(segs)-1]
+	if strings.EqualFold(cand, "file") && len(segs) >= 2 {
+		cand = segs[len(segs)-2]
+	}
+	if unesc, uerr := url.PathUnescape(cand); uerr == nil {
+		cand = unesc
+	}
+	return strings.TrimSpace(path.Base(cand))
+}
+
+// groupExternalItemsForSplit 在批量拆單前依分卷組鍵聚合項目：
+// 同一個分卷壓縮包的各分卷維持在同一組，其餘普通檔案各自獨立成組，並保留原始出現順序。
+func groupExternalItemsForSplit(items []tasks.ExternalItem) [][]tasks.ExternalItem {
+	groups := make([][]tasks.ExternalItem, 0, len(items))
+	groupIdx := make(map[string]int, len(items))
+	for _, it := range items {
+		name := inferExternalItemFileName(it)
+		gk, _, _ := archive.VolumeGroupKeyForFile(name)
+		if gk != "" {
+			if idx, ok := groupIdx[gk]; ok {
+				groups[idx] = append(groups[idx], it)
+				continue
+			}
+			groupIdx[gk] = len(groups)
+			groups = append(groups, []tasks.ExternalItem{it})
+			continue
+		}
+		groups = append(groups, []tasks.ExternalItem{it})
+	}
+	return groups
 }
 
 func (s *Server) resolveUploadTarget(ctx context.Context, explicit string, autoUpload *bool) (string, bool) {

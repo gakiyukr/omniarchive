@@ -2,10 +2,10 @@ package telegram
 
 import (
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/gakiyukr/tg-archive/internal/archive"
 	"github.com/gotd/td/tg"
 )
 
@@ -50,20 +50,13 @@ func MediaKindFromString(s string) ([]MediaKind, error) {
 	return kinds, nil
 }
 
-// 壓縮包候選篩選條件（架構 v1.1 §7.6：副檔名 OR MIME 任一命中）。
-var (
-	archiveMIMETypes = map[string]bool{
-		"application/zip":              true,
-		"application/x-7z-compressed":  true,
-		"application/x-rar-compressed": true,
-		"application/vnd.rar":          true,
-	}
-	archiveExtensions = map[string]bool{
-		".zip": true,
-		".7z":  true,
-		".rar": true,
-	}
-)
+// 壓縮包候選篩選條件（架構 v1.1 §7.6：副檔名 OR MIME 任一命中；副檔名清單由 archive.IsArchiveCandidateName 統一維護）。
+var archiveMIMETypes = map[string]bool{
+	"application/zip":              true,
+	"application/x-7z-compressed":  true,
+	"application/x-rar-compressed": true,
+	"application/vnd.rar":          true,
+}
 
 // MediaInfo 為從消息提取的媒體摘要。
 // Location 僅於運行期使用（下載定位），絕不持久化（file_reference 有期限）。
@@ -216,13 +209,12 @@ func extractDocument(media *tg.MessageMediaDocument) (MediaInfo, bool) {
 	return info, true
 }
 
-// isArchiveCandidate 依副檔名與 MIME 判斷壓縮包候選（僅篩選用途）。
+// isArchiveCandidate 依副檔名與 MIME 判斷壓縮包候選（僅篩選用途；涵蓋 .7z.001/.zip.001/.r00/.z01 等分卷）。
 func isArchiveCandidate(fileName, mimeType string) bool {
 	if mimeType != "" && archiveMIMETypes[strings.ToLower(mimeType)] {
 		return true
 	}
-	ext := strings.ToLower(filepath.Ext(fileName))
-	return archiveExtensions[ext]
+	return archive.IsArchiveCandidateName(fileName)
 }
 
 // fallbackDocumentName 缺檔名屬性時的後備檔名。

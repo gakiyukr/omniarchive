@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/archive"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/metadata"
@@ -574,6 +575,11 @@ func (w *Worker) uploadMetadataSidecarIfPresent(ctx context.Context, client *upl
 }
 
 func (w *Worker) resolveEffectiveFileName(ctx context.Context, t *Task, item Item, origName string) string {
+	// 分卷壓縮包必須維持同組一致的檔名前綴與分卷編號（如 .part1.rar / .part2.rar），
+	// 套用含 {msg_id}/{time} 等變動佔位符的檔名模板會導致 7z 找不到續卷，因此直接保留原名。
+	if archive.IsMultipartVolume(origName) {
+		return origName
+	}
 	tmpl := strings.TrimSpace(t.Config.FilenameTemplate)
 	if tmpl == "" {
 		tmpl = strings.TrimSpace(w.readSettingString(ctx, "archive.filename_template"))

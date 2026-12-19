@@ -27,6 +27,7 @@ import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
 import { Textarea } from "../components/ui/textarea";
+import { isArchiveFileName } from "../lib/archiveName";
 import { navigatePath } from "../lib/router";
 import {
   buildUploadChoiceOptions,
@@ -146,7 +147,7 @@ export default function MediaFireDownload({
       setResolved({ ...res, items });
       setSelectedKeys(items.map((it) => it.quick_key || it.page_url));
       setDestName((cur) => cur.trim() || res.suggested_folder || "mediafire");
-      const hasArchive = items.some((it) => /\.(zip|7z|rar|tar|gz|xz)$/i.test(it.file_name));
+      const hasArchive = items.some((it) => isArchiveFileName(it.file_name));
       if (hasArchive) {
         setExtract(true);
       }
