@@ -557,7 +557,7 @@ export default function LocalFiles() {
     includeNone: false,
     defaultPrefix: "自動上傳至預設目標",
     showDefaultWhenEmpty: false,
-    emptyFallbackLabel: "無可用 Remote（請先於上傳頁配置）",
+    emptyFallbackLabel: "無可用 Remote（請先於遠端儲存頁配置）",
   });
   const procSubPathMeta = remoteSubPathMeta(procUploadChoice, defaultTarget);
   const procFinalPreview = previewFinalUploadDir(

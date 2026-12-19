@@ -54,7 +54,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     title: "資源",
     items: [
-      { key: "uploads", page: "uploads", path: PAGE_PATHS.uploads, label: "儲存與上傳", icon: CloudUpload },
+      { key: "uploads", page: "uploads", path: PAGE_PATHS.uploads, label: "遠端儲存", icon: CloudUpload },
       { key: "archives", page: "archives", path: PAGE_PATHS.archives, label: "壓縮包與密碼", icon: Archive },
       { key: "localfiles", page: "localfiles", path: PAGE_PATHS.localfiles, label: "本地檔案", icon: HardDrive },
     ],

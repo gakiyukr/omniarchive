@@ -488,7 +488,7 @@ function RulesTab() {
           </>
         }
       >
-        <Field label="目標 Rclone Remote（留空代表沿用上傳頁預設）">
+        <Field label="目標 Rclone Remote（留空代表沿用遠端儲存頁預設）">
           <input
             className={inputClass}
             list="rclone-remotes-list"

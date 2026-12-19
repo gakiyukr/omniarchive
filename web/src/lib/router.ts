@@ -36,7 +36,7 @@ export const PAGE_TITLES: Record<Page, string> = {
   monitors: "頻道監聽",
   tasks: "任務",
   archives: "壓縮包與密碼",
-  uploads: "上傳與儲存",
+  uploads: "遠端儲存",
   automation: "自動化與插件",
   localfiles: "本地檔案",
   nodes: "子節點集群",

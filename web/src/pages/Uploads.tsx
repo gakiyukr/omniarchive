@@ -1,17 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Button } from "../components/ui/button";
-import { Card } from "../components/ui/card";
-import { ArrowRightLeft, FolderOpen, RefreshCw, RotateCcw, Upload } from "lucide-react";
-import { api, humanBytes, UploadRow } from "../api";
-import { StatusChip } from "../components/chip";
-import { ErrorCodeBadge } from "../components/ErrorCodeBadge";
+import { useCallback, useEffect, useState } from "react";
+import { ArrowRightLeft, FolderOpen } from "lucide-react";
+import { api } from "../api";
 import Modal, { Field, inputClass, primaryBtn, secondaryBtn } from "../components/Modal";
 import RcloneBrowserModal from "../components/RcloneBrowserModal";
-import { Table } from "../components/table-lazy";
 import { notify } from "../components/toast-provider";
+import { Button } from "../components/ui/button";
+import { Card } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
-import { statusLabel } from "../lib/labels";
 import RcloneConfigEditor from "./RcloneConfigEditor";
 
 // GET /api/settings 的 upload 片段（後端以 settings 表為準回讀）。
@@ -23,7 +19,7 @@ interface UploadSettingsView {
   };
 }
 
-// 上傳目標設定（存 settings 表，熱生效；任務建立時自動套用）
+// 預設上傳目標設定（存 settings 表，熱生效；任務建立時自動套用）
 function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
   const [remotes, setRemotes] = useState<string[]>([]);
   const [remote, setRemote] = useState("");
@@ -117,7 +113,7 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
     <Card className="border border-line bg-panel">
       <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-2">
         <div>
-          <Card.Title className="text-sm font-medium">上傳目標（預設）</Card.Title>
+          <Card.Title className="text-sm font-medium">預設上傳目標</Card.Title>
         </div>
         <Button
           variant="secondary"
@@ -261,221 +257,16 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
   );
 }
 
-// 上傳記錄列表獨立為子元件：讓 3 秒進度輪詢僅重繪記錄表，
-// 絕不波及上方的預設目標表單與 rclone 可視化／原始 INI 編輯器。
-function UploadRecordsSection() {
-  const [rows, setRows] = useState<UploadRow[]>([]);
-  const [filter, setFilter] = useState("");
-  const [page, setPage] = useState(1);
-  const [total, setTotal] = useState(0);
-  const pageSize = 50;
-  const reqIdRef = useRef(0);
-
-  const load = useCallback(async () => {
-    const reqId = ++reqIdRef.current;
-    try {
-      const data = await api.get<{ items: UploadRow[]; total: number }>(
-        `/api/uploads?status=${filter}&page=${page}&page_size=${pageSize}`,
-      );
-      if (reqId !== reqIdRef.current) return;
-      setRows(data.items ?? []);
-      setTotal(data.total ?? 0);
-    } catch (e: any) {
-      if (reqId !== reqIdRef.current) return;
-      notify.error(e.message);
-    }
-  }, [filter, page]);
-
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-
-  const uploadSourceTask = async (sourceTaskID: number) => {
-    try {
-      const t = await api.post<{ id: number }>(
-        `/api/tasks/${sourceTaskID}/upload`,
-        {},
-      );
-      notify.success(
-        `上傳任務 #${t.id} 已建立（僅上傳，絕不重新下載），調度器將自動執行。`,
-      );
-      await load();
-    } catch (e: any) {
-      notify.error(e.message);
-    }
-  };
-
-  useEffect(() => {
-    load();
-    const timer = setInterval(load, 3000);
-    return () => clearInterval(timer);
-  }, [load]);
-
-  const retry = async (id: number) => {
-    try {
-      await api.post(`/api/uploads/${id}/retry`);
-      notify.success(`已排入單項上傳重試 #${id}`);
-      await load();
-    } catch (e: any) {
-      notify.error(e.message);
-    }
-  };
-
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-base font-semibold">上傳記錄</h2>
-          {["", "pending", "uploading", "success", "failed"].map((s) => (
-            <Button
-              key={s || "all"}
-              size="sm"
-              variant={filter === s ? "primary" : "secondary"}
-              onPress={() => {
-                setFilter(s);
-                setPage(1);
-              }}
-            >
-              {s ? statusLabel(s) : "全部"}
-            </Button>
-          ))}
-        </div>
-        <Button size="sm" variant="secondary" onPress={() => load()}>
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>重新整理</span>
-        </Button>
-      </div>
-
-      <Card className="border border-line bg-panel">
-        <Card.Content className="p-0">
-          <Table>
-            <Table.ScrollContainer className="overflow-x-auto">
-              <Table.Content aria-label="上傳記錄" className="min-w-[880px] table-fixed">
-                <Table.Header>
-                  <Table.Column isRowHeader className="w-16">
-                    ID
-                  </Table.Column>
-                  <Table.Column className="w-20">任務</Table.Column>
-                  <Table.Column className="w-28">遠端</Table.Column>
-                  <Table.Column>目標</Table.Column>
-                  <Table.Column className="w-28">狀態</Table.Column>
-                  <Table.Column className="w-36">進度</Table.Column>
-                  <Table.Column className="w-24">速度</Table.Column>
-                  <Table.Column className="w-36">操作</Table.Column>
-                </Table.Header>
-                <Table.Body>
-                  {rows.map((r) => (
-                    <Table.Row key={r.id}>
-                      <Table.Cell className="font-mono text-dim">{r.id}</Table.Cell>
-                      <Table.Cell className="font-mono text-soft">
-                        #{r.task_id}
-                      </Table.Cell>
-                      <Table.Cell className="truncate">{r.remote_name}</Table.Cell>
-                      <Table.Cell className="text-soft">
-                        <div className="truncate" title={r.remote_path}>
-                          {r.remote_path}
-                        </div>
-                        {(r.error_code || r.error) && (
-                          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden">
-                            {r.error_code && (
-                              <ErrorCodeBadge code={r.error_code} compact />
-                            )}
-                            {r.error && (
-                              <span
-                                className="min-w-0 flex-1 truncate text-[11px] text-red-500"
-                                title={r.error}
-                              >
-                                {r.error}
-                              </span>
-                            )}
-                          </div>
-                        )}
-                      </Table.Cell>
-                      <Table.Cell>
-                        <StatusChip status={r.status} />
-                      </Table.Cell>
-                      <Table.Cell className="text-xs text-soft">
-                        {humanBytes(r.bytes_done)} / {humanBytes(r.bytes_total)}
-                      </Table.Cell>
-                      <Table.Cell className="text-xs text-soft">
-                        {r.speed_bps > 0
-                          ? humanBytes(Math.round(r.speed_bps)) + "/s"
-                          : "-"}
-                      </Table.Cell>
-                      <Table.Cell>
-                        <div className="flex items-center gap-1.5">
-                          {r.status === "failed" && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onPress={() => retry(r.id)}
-                            >
-                              <RotateCcw className="h-3 w-3" />
-                              <span>重試</span>
-                            </Button>
-                          )}
-                          {(r.status === "failed" || r.status === "success") && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onPress={() => uploadSourceTask(r.task_id)}
-                            >
-                              <Upload className="h-3 w-3" />
-                              <span>補上傳</span>
-                            </Button>
-                          )}
-                        </div>
-                      </Table.Cell>
-                    </Table.Row>
-                  ))}
-                </Table.Body>
-              </Table.Content>
-            </Table.ScrollContainer>
-          </Table>
-          {rows.length === 0 && (
-            <p className="py-6 text-center text-sm text-dim">尚無上傳記錄。</p>
-          )}
-        </Card.Content>
-      </Card>
-
-      {pages > 1 && (
-        <div className="flex items-center justify-between text-xs text-dim">
-          <span>
-            共 {total} 筆 · 第 {page}/{pages} 頁
-          </span>
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={page <= 1}
-              onPress={() => setPage((p) => Math.max(1, p - 1))}
-            >
-              上一頁
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={page >= pages}
-              onPress={() => setPage((p) => Math.min(pages, p + 1))}
-            >
-              下一頁
-            </Button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-// Uploads 頁：預設目標 + rclone 配置編輯器 + 獨立輪詢的上傳記錄表。
+// 遠端儲存頁：預設上傳目標、跨雲互傳與 rclone 配置編輯器。
 export default function Uploads() {
   const [remotesVersion, setRemotesVersion] = useState(0);
   const bumpRemotes = useCallback(() => setRemotesVersion((v) => v + 1), []);
 
   return (
     <div className="space-y-4">
-      <h1 className="text-lg font-semibold">上傳</h1>
+      <h1 className="text-lg font-semibold">遠端儲存</h1>
       <UploadTargetSettings reloadKey={remotesVersion} />
       <RcloneConfigEditor onChanged={bumpRemotes} />
-      <UploadRecordsSection />
     </div>
   );
 }
