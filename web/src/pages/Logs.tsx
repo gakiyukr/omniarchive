@@ -57,6 +57,14 @@ function formatEventPayload(type: string, payload: unknown): string {
     if (typeof obj.stage === "string" && obj.stage) parts.push(obj.stage);
     if (parts.length > 0) return parts.join(" · ");
   }
+  if (type === "chrome_install") {
+    const parts: string[] = [];
+    if (typeof obj.variant === "string" && obj.variant) parts.push(obj.variant);
+    if (typeof obj.version === "string" && obj.version) parts.push(`v${obj.version}`);
+    if (typeof obj.platform === "string" && obj.platform) parts.push(obj.platform);
+    if (typeof obj.path === "string" && obj.path) parts.push(obj.path);
+    if (parts.length > 0) return parts.join(" · ");
+  }
   return JSON.stringify(payload);
 }
 

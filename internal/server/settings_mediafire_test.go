@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -160,5 +162,65 @@ func TestHandleSettingsBrowserTestFailures(t *testing.T) {
 	_, res = call(map[string]any{})
 	if res.OK || res.Path != missingChrome {
 		t.Fatalf("未帶 path 時應沿用已保存的路徑，得 %+v", res)
+	}
+}
+
+func TestHandleSettingsBrowserStatusAndManagedCleanup(t *testing.T) {
+	s := newSettingsTestServer(t)
+	s.cfg.Storage.DataDir = t.TempDir()
+
+	// 先模擬原引擎為 http，套用自動配置後應寫入路徑並切回 chrome 引擎
+	putSettings(t, s, map[string]any{keyMediaFireEngine: "http"})
+	managedBin := filepath.Join(external.ChromeManagedDir(s.cfg.Storage.DataDir), "current", "chrome")
+	if err := os.MkdirAll(filepath.Dir(managedBin), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedBin, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	metaRaw, _ := json.Marshal(external.ManagedChromeInfo{
+		Variant:  external.ChromeVariantChrome,
+		Version:  "159.0.0.0",
+		Platform: "linux64",
+		ExecPath: managedBin,
+	})
+	if err := os.WriteFile(filepath.Join(external.ChromeManagedDir(s.cfg.Storage.DataDir), "managed.json"), metaRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.applyInstalledChromeSettings(context.Background(), managedBin, external.ManagedChromeInfo{
+		Variant:  external.ChromeVariantChrome,
+		Version:  "159.0.0.0",
+		Platform: "linux64",
+		ExecPath: managedBin,
+	}); err != nil {
+		t.Fatalf("applyInstalledChromeSettings 失敗：%v", err)
+	}
+
+	got := s.mediaFireSettings(context.Background())
+	if got.ExecPath != managedBin || got.Engine != external.MediaFireEngineChrome {
+		t.Fatalf("自動配置應更新 chrome_path 與 engine=chrome，得 %+v", got)
+	}
+
+	rec := httptest.NewRecorder()
+	s.handleSettingsBrowserStatus(rec, httptest.NewRequest(http.MethodGet, "/api/settings/browser/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status 應回 200，得 %d", rec.Code)
+	}
+	var view external.ChromeStatusView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if !view.Available || view.ManagedPath != managedBin || view.ManagedVersion != "159.0.0.0" {
+		t.Fatalf("狀態回應不符：%+v", view)
+	}
+
+	// 移除託管版應同時清空指向該目錄的 mediafire.chrome_path
+	delRec := httptest.NewRecorder()
+	s.handleSettingsBrowserManagedDelete(delRec, httptest.NewRequest(http.MethodDelete, "/api/settings/browser/managed", nil))
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete 應回 200，得 %d (%s)", delRec.Code, delRec.Body.String())
+	}
+	if gotAfter := s.mediaFireSettings(context.Background()); gotAfter.ExecPath != "" {
+		t.Fatalf("移除託管版後應清空原本指向託管目錄的路徑，得 %q", gotAfter.ExecPath)
 	}
 }

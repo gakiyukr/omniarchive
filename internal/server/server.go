@@ -19,6 +19,7 @@ import (
 	"github.com/gakiyukr/tg-archive/internal/config"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/notify"
 	"github.com/gakiyukr/tg-archive/internal/plugins"
 	"github.com/gakiyukr/tg-archive/internal/rules"
@@ -60,6 +61,9 @@ type Server struct {
 	taskSvc   *tasks.Service
 	// rcloneMu 串行化 rclone.conf 的讀寫修改，防止併發請求互相覆蓋。
 	rcloneMu sync.Mutex
+	// browserInstaller 管理背景一鍵下載安裝 Chrome for Testing 的狀態與互斥鎖。
+	browserInstallerMu sync.Mutex
+	browserInstaller   *external.ChromeInstaller
 	// telegraphAPIBase 覆蓋 telegra.ph API 前綴（測試用；空 = 官方端點）
 	telegraphAPIBase string
 	// startedAt 記錄進程啟動時間（供 /api/system/info 計算運行時長）
@@ -271,6 +275,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/settings", s.requireAuthCSRF(s.handleSettingsPut))
 	mux.Handle("POST /api/settings/proxy/test", s.requireAuthCSRF(s.handleSettingsProxyTest))
 	mux.Handle("POST /api/settings/browser/test", s.requireAuthCSRF(s.handleSettingsBrowserTest))
+	mux.Handle("GET /api/settings/browser/status", s.requireAuth(s.handleSettingsBrowserStatus))
+	mux.Handle("POST /api/settings/browser/install", s.requireAuthCSRF(s.handleSettingsBrowserInstall))
+	mux.Handle("POST /api/settings/browser/install/cancel", s.requireAuthCSRF(s.handleSettingsBrowserInstallCancel))
+	mux.Handle("DELETE /api/settings/browser/managed", s.requireAuthCSRF(s.handleSettingsBrowserManagedDelete))
 	mux.Handle("GET /api/logs", s.requireAuth(s.handleLogs))
 	// 本地檔案管理：清理屬狀態變更，需 CSRF + 請求內的明確確認
 	mux.Handle("GET /api/local-files", s.requireAuth(s.handleLocalFilesList))

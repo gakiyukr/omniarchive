@@ -898,6 +898,160 @@ func (s *Server) handleSettingsBrowserTest(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, res)
 }
 
+func (s *Server) chromeInstaller() *external.ChromeInstaller {
+	s.browserInstallerMu.Lock()
+	defer s.browserInstallerMu.Unlock()
+	if s.browserInstaller == nil {
+		s.browserInstaller = external.NewChromeInstaller()
+	}
+	return s.browserInstaller
+}
+
+func (s *Server) chromeDataDir() string {
+	if s.cfg != nil && strings.TrimSpace(s.cfg.Storage.DataDir) != "" {
+		return s.cfg.Storage.DataDir
+	}
+	if s.cfg != nil && strings.TrimSpace(s.cfg.Paths.Temp) != "" {
+		return filepath.Dir(s.cfg.Paths.Temp)
+	}
+	return os.TempDir()
+}
+
+// handleSettingsBrowserStatus 回報目前 Chrome 偵測狀態、程式託管安裝資訊、缺漏共享庫與安裝進度。
+func (s *Server) handleSettingsBrowserStatus(w http.ResponseWriter, r *http.Request) {
+	configured := strings.TrimSpace(s.settingString(r.Context(), keyMediaFireChromePath))
+	view := external.InspectChromeEnvironment(r.Context(), s.chromeDataDir(), configured, s.chromeInstaller().Status())
+	writeJSON(w, view)
+}
+
+// handleSettingsBrowserInstall 啟動背景一鍵下載安裝 Chrome for Testing，完成後自動寫入設定並啟用 Chrome 引擎。
+func (s *Server) handleSettingsBrowserInstall(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Variant       string `json:"variant"`
+		ProxyID       string `json:"proxy_id"`
+		AutoConfigure *bool  `json:"auto_configure"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	proxyURL := ""
+	if id := strings.TrimSpace(req.ProxyID); id != "" {
+		entry, ok := external.ResolveProxyEntry(s.externalProxyEntries(r.Context()), id)
+		if !ok {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "指定的外部代理不存在")
+			return
+		}
+		proxyURL = entry.URL
+	}
+	autoConfigure := true
+	if req.AutoConfigure != nil {
+		autoConfigure = *req.AutoConfigure
+	}
+
+	state, err := s.chromeInstaller().Start(external.ChromeInstallRequest{
+		DataDir:       s.chromeDataDir(),
+		Variant:       req.Variant,
+		ProxyURL:      proxyURL,
+		AutoConfigure: autoConfigure,
+		OnConfigured: func(ctx context.Context, execPath string, info external.ManagedChromeInfo) error {
+			return s.applyInstalledChromeSettings(ctx, execPath, info)
+		},
+	})
+	if errors.Is(err, external.ErrChromeInstallInProgress) {
+		writeError(w, http.StatusConflict, "IN_PROGRESS", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":      true,
+		"install": state,
+	})
+}
+
+// applyInstalledChromeSettings 將一鍵安裝完成的 Chrome 路徑與引擎設定寫入 SQLite settings 表（即時生效免重啟）。
+func (s *Server) applyInstalledChromeSettings(ctx context.Context, execPath string, info external.ManagedChromeInfo) error {
+	pathJSON, err := json.Marshal(strings.TrimSpace(execPath))
+	if err != nil {
+		return err
+	}
+	engineJSON, _ := json.Marshal(external.MediaFireEngineChrome)
+	now := time.Now().UnixMilli()
+	return s.db.WithTx(func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			keyMediaFireChromePath, string(pathJSON), now); err != nil {
+			return err
+		}
+		// 若尚未設定引擎或原為 http，自動切回 chrome 讓安裝完成即可使用
+		var rawEngine string
+		_ = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, keyMediaFireEngine).Scan(&rawEngine)
+		var curEngine string
+		_ = json.Unmarshal([]byte(rawEngine), &curEngine)
+		if curEngine == "" || strings.EqualFold(strings.TrimSpace(curEngine), external.MediaFireEngineHTTP) {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+				keyMediaFireEngine, string(engineJSON), now); err != nil {
+				return err
+			}
+		}
+		evPayload, _ := json.Marshal(map[string]any{
+			"action":   "install",
+			"variant":  info.Variant,
+			"version":  info.Version,
+			"platform": info.Platform,
+			"path":     execPath,
+		})
+		_, _ = tx.ExecContext(ctx,
+			`INSERT INTO events (ts, level, type, payload) VALUES (?, 'info', 'chrome_install', ?)`,
+			now, string(evPayload))
+		return nil
+	})
+}
+
+// handleSettingsBrowserInstallCancel 取消進行中的 Chrome 背景安裝作業。
+func (s *Server) handleSettingsBrowserInstallCancel(w http.ResponseWriter, r *http.Request) {
+	cancelled := s.chromeInstaller().Cancel()
+	writeJSON(w, map[string]any{
+		"ok":        true,
+		"cancelled": cancelled,
+		"install":   s.chromeInstaller().Status(),
+	})
+}
+
+// handleSettingsBrowserManagedDelete 移除程式託管於 <data_dir>/chrome 的瀏覽器安裝，並清理指向該目錄的設定路徑。
+func (s *Server) handleSettingsBrowserManagedDelete(w http.ResponseWriter, r *http.Request) {
+	if s.chromeInstaller().IsRunning() {
+		writeError(w, http.StatusConflict, "IN_PROGRESS", "Chrome 正在安裝中，請先取消或等待完成後再移除")
+		return
+	}
+	dataDir := s.chromeDataDir()
+	managedRoot := filepath.Clean(external.ChromeManagedDir(dataDir))
+	if err := external.RemoveManagedChrome(dataDir); err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "移除託管 Chrome 失敗："+err.Error())
+		return
+	}
+	configured := strings.TrimSpace(s.settingString(r.Context(), keyMediaFireChromePath))
+	if configured != "" {
+		cleanCfg := filepath.Clean(configured)
+		if cleanCfg == managedRoot || strings.HasPrefix(cleanCfg, managedRoot+string(filepath.Separator)) {
+			emptyJSON, _ := json.Marshal("")
+			_, _ = s.db.ExecContext(r.Context(),
+				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+				keyMediaFireChromePath, string(emptyJSON), time.Now().UnixMilli())
+		}
+	}
+	configuredAfter := strings.TrimSpace(s.settingString(r.Context(), keyMediaFireChromePath))
+	view := external.InspectChromeEnvironment(r.Context(), dataDir, configuredAfter, s.chromeInstaller().Status())
+	writeJSON(w, view)
+}
+
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// 運行時設置以 settings 表熱更新（YAML 僅啟動引導；架構 §2 決策 2）
 	var req map[string]json.RawMessage

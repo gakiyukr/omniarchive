@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
-import { Activity, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { api } from "../api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Activity, Copy, DownloadCloud, Pencil, Plus, RefreshCw, Trash2, XCircle } from "lucide-react";
+import { api, humanBytes } from "../api";
 import { StatusChip } from "../components/chip";
 import {
   ExternalProxyEntry,
@@ -104,6 +104,47 @@ interface BrowserTestResult {
   error?: string;
   elapsed_ms: number;
 }
+
+interface ChromeInstallState {
+  status: "idle" | "running" | "completed" | "failed" | "cancelled";
+  phase?: string;
+  variant?: string;
+  version?: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  installed_path?: string;
+  binary_version?: string;
+  message?: string;
+  error?: string;
+  missing_libs?: string[];
+  dep_hint?: string;
+  started_at?: number;
+  finished_at?: number;
+}
+
+interface ChromeStatusView {
+  platform: string;
+  supported: boolean;
+  configured_path: string;
+  effective_path: string;
+  available: boolean;
+  managed_path?: string;
+  managed_version?: string;
+  managed_variant?: string;
+  missing_libs?: string[];
+  dep_hint?: string;
+  install: ChromeInstallState;
+}
+
+const CHROME_INSTALL_PHASE_LABELS: Record<string, string> = {
+  metadata: "查詢官方最新版本",
+  downloading: "下載官方安裝包",
+  extracting: "解壓並設定執行權限",
+  verifying: "檢查執行檔與系統依賴",
+  configuring: "寫入 Chrome 路徑與引擎設定",
+  done: "安裝完成",
+};
 
 // 代理選單中「不使用代理」的識別值；送請求時轉為空字串（後端以空值代表直連）。
 const BROWSER_TEST_DIRECT = "__direct__";
@@ -252,6 +293,12 @@ export default function SettingsPage() {
   const [testingBrowser, setTestingBrowser] = useState(false);
   const [browserTestProxyID, setBrowserTestProxyID] = useState(BROWSER_TEST_DIRECT);
   const [browserTestResult, setBrowserTestResult] = useState<BrowserTestResult | null>(null);
+  // MediaFire「一鍵安裝並配置 Chrome 模組」狀態與參數
+  const [browserStatus, setBrowserStatus] = useState<ChromeStatusView | null>(null);
+  const [installVariant, setInstallVariant] = useState<"chrome" | "chrome-headless-shell">("chrome");
+  const [installProxyID, setInstallProxyID] = useState(BROWSER_TEST_DIRECT);
+  const [installBusy, setInstallBusy] = useState(false);
+  const prevInstallStatusRef = useRef<string>("idle");
 
   // 多外部下載代理清單管理（即時透過 PUT /api/settings 保存 external.proxies）
   const [externalProxies, setExternalProxies] = useState<ExternalProxyEntry[]>([]);
@@ -319,6 +366,78 @@ export default function SettingsPage() {
   useEffect(() => {
     loadSettings();
   }, [loadSettings]);
+
+  const loadBrowserStatus = useCallback(async () => {
+    try {
+      const st = await api.get<ChromeStatusView>("/api/settings/browser/status");
+      setBrowserStatus(st);
+      const prev = prevInstallStatusRef.current;
+      const cur = st.install?.status ?? "idle";
+      prevInstallStatusRef.current = cur;
+      if (prev === "running" && cur === "completed") {
+        notify.success(st.install.message || "Chrome 模組已完成安裝並自動配置");
+        loadSettings();
+      } else if (prev === "running" && cur === "failed") {
+        notify.error(st.install.error || "Chrome 模組安裝失敗");
+      } else if (prev === "running" && cur === "cancelled") {
+        notify.info("已取消 Chrome 模組安裝");
+      }
+    } catch {
+      // 忽略單次輪詢錯誤
+    }
+  }, [loadSettings]);
+
+  useEffect(() => {
+    if (section !== "mediafire") return;
+    loadBrowserStatus();
+  }, [section, loadBrowserStatus]);
+
+  useEffect(() => {
+    if (section !== "mediafire" || browserStatus?.install?.status !== "running") return;
+    const timer = window.setInterval(loadBrowserStatus, 1000);
+    return () => window.clearInterval(timer);
+  }, [section, browserStatus?.install?.status, loadBrowserStatus]);
+
+  const startBrowserInstall = async () => {
+    setInstallBusy(true);
+    try {
+      await api.post("/api/settings/browser/install", {
+        variant: installVariant,
+        proxy_id: installProxyID === BROWSER_TEST_DIRECT ? "" : installProxyID,
+        auto_configure: true,
+      });
+      prevInstallStatusRef.current = "running";
+      notify.info("已開始背景下載並安裝 Chrome 模組");
+      await loadBrowserStatus();
+    } catch (e: any) {
+      notify.error(e.message || "啟動 Chrome 安裝失敗");
+    } finally {
+      setInstallBusy(false);
+    }
+  };
+
+  const cancelBrowserInstall = async () => {
+    try {
+      await api.post("/api/settings/browser/install/cancel", {});
+      await loadBrowserStatus();
+    } catch (e: any) {
+      notify.error(e.message || "取消安裝失敗");
+    }
+  };
+
+  const removeManagedBrowser = async () => {
+    setInstallBusy(true);
+    try {
+      const st = await api.del<ChromeStatusView>("/api/settings/browser/managed");
+      setBrowserStatus(st);
+      notify.success("已移除程式託管的 Chrome 模組");
+      await loadSettings();
+    } catch (e: any) {
+      notify.error(e.message || "移除託管 Chrome 失敗");
+    } finally {
+      setInstallBusy(false);
+    }
+  };
 
   const switchSection = (next: SectionKey) => {
     setSection(next);
@@ -914,9 +1033,266 @@ export default function SettingsPage() {
               {section === "mediafire" && (
                 <div className="space-y-5">
                   <div className="rounded-xl border border-line bg-panel2/40 px-4 py-3 text-xs leading-relaxed text-soft">
-                    {"MediaFire 遇到 Cloudflare 人機驗證時，純 HTTP 取不到下載直鏈；改以 Chrome 開啟頁面即可通過。伺服器需安裝 Google Chrome 或 Chromium（Debian／Ubuntu："}
-                    <code className="rounded bg-panel px-1 py-0.5 font-mono text-main">apt install chromium</code>
-                    {"），可在下方「測試 Chrome」確認。需要點選的互動式驗證在無頭瀏覽器中仍無法完成，會以逾時收場。"}
+                    MediaFire 遇到 Cloudflare 人機驗證時，純 HTTP 取不到下載直鏈；改以 Chrome 開啟頁面即可處理。你可以直接使用下方「一鍵安裝並自動配置」下載 Google 官方 Chrome for Testing 到資料目錄（無需 root 權限），或手動指定系統已安裝的 Chromium／Google Chrome 路徑。
+                  </div>
+
+                  {/* 一鍵安裝並配置 Chrome 模組卡片 */}
+                  <div className="space-y-3.5 rounded-xl border border-line bg-panel2/30 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-main">
+                          一鍵安裝並配置 Chrome 模組
+                        </span>
+                        {browserStatus && (
+                          <StatusChip
+                            status={
+                              browserStatus.available &&
+                              !(browserStatus.missing_libs && browserStatus.missing_libs.length > 0)
+                                ? "enabled"
+                                : browserStatus.available
+                                  ? "paused"
+                                  : "disabled"
+                            }
+                            label={
+                              browserStatus.available &&
+                              !(browserStatus.missing_libs && browserStatus.missing_libs.length > 0)
+                                ? "已就緒"
+                                : browserStatus.available
+                                  ? "缺少系統共享庫"
+                                  : "未安裝"
+                            }
+                          />
+                        )}
+                        {browserStatus?.platform && (
+                          <span className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[10px] text-soft">
+                            {browserStatus.platform}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          isDisabled={installBusy}
+                          onPress={loadBrowserStatus}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          <span>重新檢測</span>
+                        </Button>
+                        {browserStatus?.managed_path &&
+                          browserStatus.install.status !== "running" && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              isDisabled={installBusy}
+                              onPress={removeManagedBrowser}
+                            >
+                              <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                              <span className="text-red-500">移除託管版</span>
+                            </Button>
+                          )}
+                      </div>
+                    </div>
+
+                    {browserStatus && (
+                      <div className="space-y-1 text-xs text-soft">
+                        {browserStatus.effective_path ? (
+                          <p className="truncate">
+                            目前生效路徑：
+                            <code className="rounded bg-panel px-1.5 py-0.5 font-mono text-[11px] text-main">
+                              {browserStatus.effective_path}
+                            </code>
+                          </p>
+                        ) : (
+                          <p className="text-dim">
+                            目前系統尚未偵測到可用的 Chrome／Chromium 執行檔。
+                          </p>
+                        )}
+                        {browserStatus.managed_version && (
+                          <p className="text-dim">
+                            程式託管版本：{browserStatus.managed_variant || "chrome"}{" "}
+                            <span className="font-mono">v{browserStatus.managed_version}</span>
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="grid gap-3 md:grid-cols-3 md:items-end">
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-medium text-main">
+                          安裝版本
+                        </label>
+                        <CustomSelect
+                          value={installVariant}
+                          onValueChange={(v) =>
+                            setInstallVariant(
+                              v === "chrome-headless-shell"
+                                ? "chrome-headless-shell"
+                                : "chrome",
+                            )
+                          }
+                          disabled={browserStatus?.install.status === "running"}
+                          options={[
+                            { value: "chrome", label: "Google Chrome（完整版・推薦）" },
+                            {
+                              value: "chrome-headless-shell",
+                              label: "Chrome Headless Shell（輕量無頭版）",
+                            },
+                          ]}
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-medium text-main">
+                          下載來源代理（選填）
+                        </label>
+                        <CustomSelect
+                          value={installProxyID}
+                          onValueChange={setInstallProxyID}
+                          disabled={browserStatus?.install.status === "running"}
+                          options={[
+                            { value: BROWSER_TEST_DIRECT, label: "不使用代理（直連）" },
+                            ...externalProxies.map((p) => ({ value: p.id, label: p.name })),
+                          ]}
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {browserStatus?.install.status === "running" ? (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            className="w-full"
+                            onPress={cancelBrowserInstall}
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            <span>取消安裝</span>
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            className="w-full"
+                            isDisabled={
+                              installBusy ||
+                              saving ||
+                              (browserStatus !== null && !browserStatus.supported)
+                            }
+                            onPress={startBrowserInstall}
+                          >
+                            <DownloadCloud className="h-3.5 w-3.5" />
+                            <span>
+                              {browserStatus?.managed_path
+                                ? "更新並重新配置 Chrome"
+                                : "一鍵安裝並自動配置"}
+                            </span>
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 即時安裝進度條 */}
+                    {browserStatus?.install.status === "running" && (
+                      <div className="space-y-1.5 rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-main">
+                          <span className="font-medium">
+                            {CHROME_INSTALL_PHASE_LABELS[browserStatus.install.phase || ""] ||
+                              "安裝中"}
+                            {browserStatus.install.version
+                              ? ` · v${browserStatus.install.version}`
+                              : ""}
+                          </span>
+                          <span className="font-mono text-soft">
+                            {browserStatus.install.total_bytes > 0
+                              ? `${humanBytes(browserStatus.install.downloaded_bytes)} / ${humanBytes(browserStatus.install.total_bytes)} (${browserStatus.install.percent}%)`
+                              : browserStatus.install.downloaded_bytes > 0
+                                ? humanBytes(browserStatus.install.downloaded_bytes)
+                                : "準備中…"}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel2">
+                          <div
+                            className="h-full rounded-full bg-sky-500 transition-all duration-300"
+                            style={{
+                              width: `${Math.max(4, browserStatus.install.percent || 0)}%`,
+                            }}
+                          />
+                        </div>
+                        {browserStatus.install.message && (
+                          <p className="text-[11px] text-dim">{browserStatus.install.message}</p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* 安裝結果提示（成功／失敗／取消） */}
+                    {browserStatus?.install.status === "completed" && (
+                      <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400">
+                        <p className="font-medium">{browserStatus.install.message}</p>
+                        {browserStatus.install.installed_path && (
+                          <p className="mt-1 truncate font-mono text-[11px] text-soft">
+                            已自動寫入路徑：{browserStatus.install.installed_path}
+                            {browserStatus.install.binary_version
+                              ? `（${browserStatus.install.binary_version}）`
+                              : ""}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {browserStatus?.install.status === "failed" && (
+                      <div className="rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-500">
+                        安裝失敗：{browserStatus.install.error || "未知錯誤"}
+                      </div>
+                    )}
+
+                    {/* 缺少 Linux 共享庫提示與一鍵複製補裝指令 */}
+                    {((browserStatus?.missing_libs && browserStatus.missing_libs.length > 0) ||
+                      (browserStatus?.install.missing_libs &&
+                        browserStatus.install.missing_libs.length > 0)) && (
+                      <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2.5 text-xs">
+                        <p className="font-medium text-amber-600 dark:text-amber-400">
+                          偵測到系統缺少共享函式庫（
+                          {(
+                            browserStatus?.missing_libs ||
+                            browserStatus?.install.missing_libs ||
+                            []
+                          )
+                            .slice(0, 6)
+                            .join("、")}
+                          {(browserStatus?.missing_libs || browserStatus?.install.missing_libs || [])
+                            .length > 6
+                            ? " 等"
+                            : ""}
+                          ），請在伺服器終端執行以下指令補裝後再按下方「測試 Chrome」：
+                        </p>
+                        {(browserStatus?.dep_hint || browserStatus?.install.dep_hint) && (
+                          <div className="flex items-start gap-2">
+                            <code className="block flex-1 break-all rounded bg-panel px-2 py-1.5 font-mono text-[11px] text-main">
+                              {browserStatus?.dep_hint || browserStatus?.install.dep_hint}
+                            </code>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onPress={() => {
+                                const cmd =
+                                  browserStatus?.dep_hint || browserStatus?.install.dep_hint || "";
+                                navigator.clipboard?.writeText(cmd);
+                                notify.success("已複製補裝指令");
+                              }}
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                              <span>複製</span>
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <p className="text-[11px] leading-relaxed text-dim">
+                      安裝包直接來自 Google 官方 Chrome for Testing 發行站，安裝於資料目錄內的
+                      <code className="mx-1 rounded bg-panel px-1 font-mono">chrome/</code>
+                      並自動寫入「Chrome 執行檔路徑」與啟用 Chrome 引擎，完成後即時生效免重啟。
+                    </p>
                   </div>
 
                   <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">

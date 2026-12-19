@@ -438,8 +438,7 @@ func chromeStartError(execPath string, err error, output string) error {
 	if tail := strings.TrimSpace(output); tail != "" {
 		detail += "；瀏覽器輸出：" + tail
 	}
-	return fmt.Errorf("%w%s。請安裝 Google Chrome 或 Chromium（Debian／Ubuntu：apt install chromium；"+
-		"或於「設定 → MediaFire」的 Chrome 路徑指定執行檔），或將下載引擎改為 http／auto",
+	return fmt.Errorf("%w%s。請至「設定 → MediaFire」點「一鍵安裝並自動配置」，或手動安裝 Google Chrome 或 Chromium（Debian／Ubuntu：apt install chromium），亦可將下載引擎改為 http／auto",
 		ErrChromeNotAvailable, detail)
 }
 
