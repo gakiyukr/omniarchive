@@ -1308,7 +1308,7 @@ export default function SettingsPage() {
                   <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
                     <SettingField
                       label="預設下載引擎"
-                      hint="新增 MediaFire 任務時的預設選項；建立任務時仍可逐次切換引擎、Chrome 下載方式與代理模式。"
+                      hint="新增 MediaFire 任務時的預設選項；建立任務時仍可逐次切換下載引擎與代理模式。"
                     >
                       <CustomSelect
                         value={draft.mediafire_engine}
