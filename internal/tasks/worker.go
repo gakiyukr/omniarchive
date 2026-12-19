@@ -1023,7 +1023,7 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 	// 僅在至少有一筆項目能決定雲端資料夾名時才預檢，保留「空資料夾名不依賴 rclone 即刻報錯」的防呆順序。
 	hasValidFolder := false
 	for _, item := range pending {
-		if uploadFolder(t.Config, item.LocalPath) != "" {
+		if w.resolveUploadFolder(ctx, t.Config, item) != "" {
 			hasValidFolder = true
 			break
 		}
@@ -1114,7 +1114,84 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 	if firstErr != nil {
 		return firstErr
 	}
+	w.cleanupExpandedArchives(ctx, t, adaptedCfg)
 	return w.finalizeTask(ctx, t.ID)
+}
+
+// cleanupExpandedArchives 在所有解壓展開子項目上傳完成後，執行父壓縮包對應的收尾工作：
+// 1. 若原壓縮包帶有 .meta.json Sidecar，補傳至目標資料夾；
+// 2. keep_local=false 時刪除已清空的解壓目錄，並按 delete_archive_after_extract 清理原壓縮包。
+// 只要該父項下仍有任何未完成或失敗的子項目，即完全保留現場以便後續重試。
+func (w *Worker) cleanupExpandedArchives(ctx context.Context, t *Task, adaptedCfg upload.Config) {
+	items, err := w.svc.Items(ctx, t.ID, "")
+	if err != nil {
+		return
+	}
+	for _, parent := range items {
+		if parent.SkipReason != SkipReasonExtractedExpanded || parent.ExtractedDir == "" {
+			continue
+		}
+		var totalChildren, unfinishedChildren int
+		if err := w.svc.db.QueryRowContext(ctx, `SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN status NOT IN ('done','skipped') THEN 1 ELSE 0 END), 0)
+			FROM task_items
+			WHERE task_id = ? AND peer_type = ? AND peer_id = ?`,
+			t.ID, PeerTypeExtracted, parent.ID).Scan(&totalChildren, &unfinishedChildren); err != nil {
+			continue
+		}
+		if totalChildren == 0 || unfinishedChildren > 0 {
+			continue
+		}
+
+		// 若原壓縮包伴隨 .meta.json，補傳至與解壓檔相同的遠端資料夾
+		if parent.LocalPath != "" {
+			sidecar := parent.LocalPath + metadata.SidecarSuffix
+			if _, statErr := os.Stat(sidecar); statErr == nil {
+				if folder := w.resolveUploadFolder(ctx, t.Config, parent); folder != "" {
+					if remote, remotePath, serr := upload.SplitRemotePath(t.Config.TargetRemote); serr == nil {
+						if client, cerr := upload.NewClient(adaptedCfg); cerr == nil {
+							sideDst := remoteDestination(remote, remotePath, folder, filepath.Base(parent.LocalPath)+metadata.SidecarSuffix, false)
+							_, _ = client.CopyTo(ctx, sidecar, sideDst, nil)
+						}
+					}
+				}
+			}
+		}
+
+		if !t.Config.KeepLocal {
+			if err := os.RemoveAll(parent.ExtractedDir); err == nil {
+				_, _ = w.svc.db.ExecContext(ctx,
+					"UPDATE task_items SET extracted_dir = '', updated_at = ? WHERE id = ?",
+					time.Now().UnixMilli(), parent.ID)
+			}
+			if t.Config.DeleteArchiveAfterExtract && parent.LocalPath != "" {
+				w.removeLocalIfUnshared(ctx, parent.LocalPath, parent.MediaKey)
+			}
+		}
+	}
+}
+
+// resolveUploadFolder 推導雲端資料夾名：對解壓展開子項目（peer_type='extracted'）若 config 未填資料夾名，
+// 自動回溯父壓縮包項目的本機路徑或檔名推導，避免子項目落於數字目錄下而無法決定雲端資料夾。
+func (w *Worker) resolveUploadFolder(ctx context.Context, cfg Config, item Item) string {
+	if f := uploadFolder(cfg, item.LocalPath); f != "" {
+		return f
+	}
+	if item.PeerType == PeerTypeExtracted && item.PeerID > 0 && w.svc != nil && w.svc.db != nil {
+		var parentLocal, parentName string
+		if err := w.svc.db.QueryRowContext(ctx,
+			"SELECT COALESCE(local_path,''), COALESCE(file_name,'') FROM task_items WHERE id = ?",
+			item.PeerID).Scan(&parentLocal, &parentName); err == nil {
+			if f := uploadFolder(cfg, parentLocal); f != "" {
+				return f
+			}
+			if base := strings.TrimSpace(strings.TrimSuffix(filepath.Base(parentName), filepath.Ext(parentName))); base != "" && !isNumericName(base) {
+				return base
+			}
+		}
+	}
+	return ""
 }
 
 // uploadConcurrency 決定同時進行的上傳數：沿用 rclone transfers 設定
@@ -1203,7 +1280,7 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upl
 	// 與 Web 端「自動上傳必填資料夾名」同一契約——絕不靜默平鋪到目標根目錄
 	// （CLI 建立的任務可能沒有 dest_name，而本機產物落在純數字的
 	// <downloads>/<task_id>/ 目錄）。
-	folder := uploadFolder(t.Config, item.LocalPath)
+	folder := w.resolveUploadFolder(ctx, t.Config, item)
 	if folder == "" {
 		return fmt.Errorf(
 			"無法決定雲端資料夾名：任務未指定 dest_name / remote_folder，" +
@@ -1225,6 +1302,12 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upl
 	case item.LocalPath != "":
 		src = item.LocalPath
 		fileName = filepath.Base(item.LocalPath)
+		// 解壓展開後的子項目保留相對於解壓根目錄的子資料夾結構（例如 sub/001.jpg）
+		if item.PeerType == PeerTypeExtracted {
+			if rel := cleanExtractedRelPath(item.FileName); rel != "" {
+				fileName = rel
+			}
+		}
 	default:
 		return fmt.Errorf("項目無可上傳產物（local_path 與 extracted_dir 均為空）")
 	}
@@ -1313,7 +1396,12 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upl
 			}
 		}
 		if item.LocalPath != "" && item.ExtractedDir == "" {
-			w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
+			if item.PeerType == PeerTypeExtracted {
+				// 解壓展開的單檔不歸屬 files 去重表，直接移除本檔即可釋放空間；空目錄與原壓縮包由收尾清理
+				_ = os.Remove(item.LocalPath)
+			} else {
+				w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
+			}
 		}
 	}
 
@@ -1514,6 +1602,18 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 			// 成功：密碼使用統計 + 項目結算
 			if a.id > 0 && w.pw != nil {
 				w.pw.MarkPasswordSuccess(ctx, a.id)
+			}
+			// 若配置自動上傳：立即將解壓出的所有實體檔案展開為獨立待上傳子項目，
+			// 讓任務詳情與進度條即時呈現逐檔上傳明細，並支援單檔失敗重試。
+			if t.Config.AutoUpload && strings.TrimSpace(t.Config.TargetRemote) != "" {
+				if expanded, eerr := w.svc.ExpandExtractedItems(ctx, item, extractDir); eerr != nil {
+					w.log.Warn("展開解壓上傳子項目失敗，回退整包目錄上傳",
+						"task_id", t.ID, "item_id", item.ID, "error", eerr)
+				} else if expanded > 0 {
+					w.log.Info("壓縮包解壓完成，已展開逐檔上傳子項目",
+						"task_id", t.ID, "parent_item_id", item.ID, "expanded_files", expanded)
+					return nil
+				}
 			}
 			if t.Config.DeleteArchiveAfterExtract {
 				// 上傳確認前不刪原始檔（M5 接手嚴格語意）；此處僅在無上傳配置時可刪

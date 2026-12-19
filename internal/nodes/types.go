@@ -187,6 +187,10 @@ type JobBundle struct {
 // ItemReport 為子節點回報單一項目的最新執行狀態。
 type ItemReport struct {
 	ID             int64  `json:"id"`
+	PeerType       string `json:"peer_type,omitempty"`
+	PeerID         int64  `json:"peer_id,omitempty"`
+	MessageID      int64  `json:"message_id,omitempty"`
+	MediaType      string `json:"media_type,omitempty"`
 	Status         string `json:"status"`
 	SkipReason     string `json:"skip_reason,omitempty"`
 	FileName       string `json:"file_name,omitempty"`

@@ -446,7 +446,8 @@ func collectComplete(db *database.DB, taskID, lastEventID int64, hits []int64, r
 
 func readItemReports(db *database.DB, taskID int64) []nodes.ItemReport {
 	rows, err := db.Query(`SELECT
-		id, status, COALESCE(skip_reason,''), COALESCE(file_name,''), COALESCE(file_size,0),
+		id, COALESCE(peer_type,''), COALESCE(peer_id,0), COALESCE(message_id,0), COALESCE(media_type,''),
+		status, COALESCE(skip_reason,''), COALESCE(file_name,''), COALESCE(file_size,0),
 		COALESCE(part_offset,0), COALESCE(local_path,''), COALESCE(extracted_dir,''),
 		COALESCE(archive_format,''), COALESCE(format_mismatch,0), COALESCE(content_hash,''), COALESCE(error,''), COALESCE(error_code,'')
 		FROM task_items WHERE task_id = ? ORDER BY id ASC`, taskID)
@@ -460,7 +461,8 @@ func readItemReports(db *database.DB, taskID int64) []nodes.ItemReport {
 			r        nodes.ItemReport
 			mismatch int
 		)
-		if err := rows.Scan(&r.ID, &r.Status, &r.SkipReason, &r.FileName, &r.FileSize,
+		if err := rows.Scan(&r.ID, &r.PeerType, &r.PeerID, &r.MessageID, &r.MediaType,
+			&r.Status, &r.SkipReason, &r.FileName, &r.FileSize,
 			&r.PartOffset, &r.LocalPath, &r.ExtractedDir, &r.ArchiveFormat, &mismatch, &r.ContentHash, &r.Error, &r.ErrorCode); err == nil {
 			r.FormatMismatch = mismatch != 0
 			out = append(out, r)

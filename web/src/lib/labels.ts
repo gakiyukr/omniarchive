@@ -113,6 +113,7 @@ export const PEER_TYPE_LABELS: Record<string, string> = {
   external: "外部連結",
   transfer: "跨雲互傳",
   local: "本地檔案",
+  extracted: "解壓產物",
 };
 
 export const SKIP_REASON_LABELS: Record<string, string> = {
@@ -122,6 +123,7 @@ export const SKIP_REASON_LABELS: Record<string, string> = {
   not_an_archive: "非壓縮檔格式",
   media_removed: "原訊息媒體已刪除",
   password_candidates_exhausted: "密碼候選已全部嘗試失敗",
+  extracted_expanded: "已解壓並展開上傳項目",
 };
 
 export const RULE_TYPE_LABELS: Record<string, string> = {

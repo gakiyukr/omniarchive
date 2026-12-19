@@ -467,75 +467,121 @@ export default function TaskDetailModal({
           )}
 
           <section className="space-y-2">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-medium text-main">項目明細</h3>
-              <span className="text-xs text-dim">共 {items.length} 項</span>
-            </div>
-            <div className="max-h-72 overflow-auto rounded-xl border border-line">
-              <table className="w-full text-xs">
-                <thead className="sticky top-0 bg-panel2 text-left text-soft">
-                  <tr>
-                    <th className="px-3 py-2">#</th>
-                    <th>訊息</th>
-                    <th>檔名</th>
-                    <th>狀態</th>
-                    <th>大小</th>
-                    <th>備註</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((it) => (
-                    <tr key={it.id} className="border-t border-line">
-                      <td className="px-3 py-2 font-mono text-dim">{it.id}</td>
-                      <td className="font-mono">{it.message_id || "-"}</td>
-                      <td className="max-w-48 truncate" title={it.file_name}>
-                        {it.file_name || (it.media_type ? mediaTypeLabel(it.media_type) : "-")}
-                      </td>
-                      <td>
-                        <StatusChip status={it.status} />
-                      </td>
-                      <td>{humanBytes(it.file_size)}</td>
-                      <td
-                        className="max-w-56 text-dim"
-                        title={it.skip_reason ? skipReasonLabel(it.skip_reason) : it.error}
-                      >
-                        <div className="flex items-center gap-1.5">
-                          {it.error_code && (
-                            <ErrorCodeBadge code={it.error_code} compact />
-                          )}
-                          <span className="truncate">
-                            {it.skip_reason
+            {(() => {
+              const extractedChildren = items.filter((x) => x.peer_type === "extracted");
+              const childCountByParent = new Map<number, number>();
+              for (const ch of extractedChildren) {
+                if (ch.peer_id) {
+                  childCountByParent.set(ch.peer_id, (childCountByParent.get(ch.peer_id) ?? 0) + 1);
+                }
+              }
+              const extractedDone = extractedChildren.filter((x) => x.status === "done").length;
+              const extractedUploading = extractedChildren.filter((x) => x.status === "uploading").length;
+              const extractedFailed = extractedChildren.filter((x) => x.status.startsWith("failed_")).length;
+              return (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-medium text-main">項目明細</h3>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-dim">
+                      {extractedChildren.length > 0 && (
+                        <span>
+                          解壓上傳檔 {extractedDone}/{extractedChildren.length}
+                          {extractedUploading > 0 ? ` · 上傳中 ${extractedUploading}` : ""}
+                          {extractedFailed > 0 ? ` · 失敗 ${extractedFailed}` : ""}
+                        </span>
+                      )}
+                      <span>共 {items.length} 項</span>
+                    </div>
+                  </div>
+                  <div className="max-h-96 overflow-auto rounded-xl border border-line">
+                    <table className="w-full text-xs">
+                      <thead className="sticky top-0 bg-panel2 text-left text-soft">
+                        <tr>
+                          <th className="px-3 py-2">#</th>
+                          <th>序號</th>
+                          <th>檔名</th>
+                          <th>狀態</th>
+                          <th>大小</th>
+                          <th>備註</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {items.map((it) => {
+                          const isExtractedChild = it.peer_type === "extracted";
+                          const isExpandedParent = it.skip_reason === "extracted_expanded";
+                          const expandedCount = childCountByParent.get(it.id) ?? 0;
+                          const noteText = isExpandedParent
+                            ? expandedCount > 0
+                              ? `已解壓並展開 ${expandedCount} 個待上傳檔案`
+                              : skipReasonLabel(it.skip_reason)
+                            : it.skip_reason
                               ? skipReasonLabel(it.skip_reason)
-                              : it.error || "-"}
-                          </span>
-                          {it.metadata_json && (
-                            <button
-                              type="button"
-                              className="shrink-0 rounded border border-line bg-panel2 px-1.5 py-0.5 text-[11px] text-main hover:bg-panel2h"
-                              onClick={() =>
-                                setMetaPreview({
-                                  name: it.file_name || `項目 #${it.id}`,
-                                  raw: it.metadata_json ?? "",
-                                })
-                              }
+                              : it.error || "-";
+                          return (
+                            <tr
+                              key={it.id}
+                              className={`border-t border-line ${isExtractedChild ? "bg-panel2/25" : ""}`}
                             >
-                              元資料
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                  {items.length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="px-3 py-4 text-center text-dim">
-                        尚無項目
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                              <td className="px-3 py-2 font-mono text-dim">{it.id}</td>
+                              <td className="font-mono text-dim">{it.message_id || "-"}</td>
+                              <td className="max-w-64 truncate" title={it.file_name}>
+                                <div className="flex items-center gap-1.5">
+                                  {isExtractedChild && (
+                                    <span className="shrink-0 rounded border border-line bg-panel2 px-1 py-0 text-[10px] leading-4 text-dim">
+                                      ↳ 解壓
+                                    </span>
+                                  )}
+                                  <span className="truncate">
+                                    {it.file_name || (it.media_type ? mediaTypeLabel(it.media_type) : "-")}
+                                  </span>
+                                </div>
+                              </td>
+                              <td>
+                                {isExpandedParent ? (
+                                  <StatusChip status="extracted" label="已解壓" />
+                                ) : (
+                                  <StatusChip status={it.status} />
+                                )}
+                              </td>
+                              <td>{humanBytes(it.file_size)}</td>
+                              <td className="max-w-56 text-dim" title={noteText}>
+                                <div className="flex items-center gap-1.5">
+                                  {it.error_code && (
+                                    <ErrorCodeBadge code={it.error_code} compact />
+                                  )}
+                                  <span className="truncate">{noteText}</span>
+                                  {it.metadata_json && (
+                                    <button
+                                      type="button"
+                                      className="shrink-0 rounded border border-line bg-panel2 px-1.5 py-0.5 text-[11px] text-main hover:bg-panel2h"
+                                      onClick={() =>
+                                        setMetaPreview({
+                                          name: it.file_name || `項目 #${it.id}`,
+                                          raw: it.metadata_json ?? "",
+                                        })
+                                      }
+                                    >
+                                      元資料
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {items.length === 0 && (
+                          <tr>
+                            <td colSpan={6} className="px-3 py-4 text-center text-dim">
+                              尚無項目
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              );
+            })()}
           </section>
         </div>
       )}

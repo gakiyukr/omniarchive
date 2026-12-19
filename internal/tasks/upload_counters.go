@@ -30,6 +30,21 @@ func (s *Service) uploadCounters(ctx context.Context, taskID int64) (ok, total i
 			taskID).Scan(&readyCount); err == nil && readyCount > total {
 			total = readyCount
 		}
+		return ok, total
+	}
+	// 當任務已進入 uploading（例如甫開始派發或由遠端節點執行中、uploads 表尚未寫入）時，
+	// 改以 task_items 的實際上傳狀態回報進度，避免進度條在整批完成前維持滿格或卡在 0/1。
+	var taskStatus string
+	if err := s.db.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, taskID).Scan(&taskStatus); err == nil && taskStatus == string(StatusUploading) {
+		var doneCount, readyCount int
+		if err := s.db.QueryRowContext(ctx, `SELECT
+			COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0),
+			COUNT(*)
+			FROM task_items
+			WHERE task_id = ? AND status IN ('downloaded','extracted','uploading','failed_up','done')`,
+			taskID).Scan(&doneCount, &readyCount); err == nil && readyCount > 0 {
+			return doneCount, readyCount
+		}
 	}
 	return ok, total
 }
@@ -64,20 +79,31 @@ func (s *Service) uploadCountersBatch(ctx context.Context, ids []int64) map[int6
 		}
 	}
 	rows.Close()
-	// 分母改取待上傳/已上傳項目總數，避免隨 semaphore 併發槽位動態跳動
-	r2, err := s.db.QueryContext(ctx, `SELECT task_id, COUNT(*) FROM task_items
-		WHERE task_id IN (`+ph+`) AND status IN ('downloaded','extracted','uploading','failed_up','done')
-		GROUP BY task_id`, args...)
+	// 分母改取待上傳/已上傳項目總數，避免隨 semaphore 併發槽位動態跳動；
+	// 若任務處於 uploading 但尚無 uploads 記錄（例如遠端節點上傳中），改以 task_items 狀態回報真實進度。
+	r2, err := s.db.QueryContext(ctx, `SELECT ti.task_id, t.status,
+		COALESCE(SUM(CASE WHEN ti.status = 'done' THEN 1 ELSE 0 END), 0),
+		COUNT(*)
+		FROM task_items ti
+		JOIN tasks t ON t.id = ti.task_id
+		WHERE ti.task_id IN (`+ph+`) AND ti.status IN ('downloaded','extracted','uploading','failed_up','done')
+		GROUP BY ti.task_id, t.status`, args...)
 	if err == nil {
 		defer r2.Close()
 		for r2.Next() {
 			var (
-				id    int64
-				ready int
+				id     int64
+				status string
+				done   int
+				ready  int
 			)
-			if err := r2.Scan(&id, &ready); err == nil {
-				if cur, exists := out[id]; exists && ready > cur[1] {
-					out[id] = [2]int{cur[0], ready}
+			if err := r2.Scan(&id, &status, &done, &ready); err == nil {
+				if cur, exists := out[id]; exists {
+					if ready > cur[1] {
+						out[id] = [2]int{cur[0], ready}
+					}
+				} else if status == string(StatusUploading) && ready > 0 {
+					out[id] = [2]int{done, ready}
 				}
 			}
 		}

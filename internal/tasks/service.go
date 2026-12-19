@@ -716,7 +716,9 @@ func (s *Service) Items(ctx context.Context, taskID int64, status string) ([]Ite
 		COALESCE(archive_format,''), format_mismatch, COALESCE(extracted_dir,''), COALESCE(content_hash,''),
 		attempts, COALESCE(error,''), COALESCE(error_code,''), COALESCE(metadata_json,'')
 		FROM task_items WHERE task_id = ? AND (? = '' OR status = ?)
-		ORDER BY message_id`, taskID, status, status)
+		ORDER BY CASE WHEN peer_type = 'extracted' THEN peer_id ELSE id END,
+		         CASE WHEN peer_type = 'extracted' THEN 1 ELSE 0 END,
+		         message_id, id`, taskID, status, status)
 	if err != nil {
 		return nil, fmt.Errorf("查詢任務項目失敗: %w", err)
 	}
@@ -1299,15 +1301,29 @@ func (s *Service) SetAccount(ctx context.Context, taskID, accountID int64) error
 	return nil
 }
 
-// RefreshCounters 依 task_items 現況重算任務聚合統計（done/failed/bytes）。
+// RefreshCounters 依 task_items 現況重算任務聚合統計（total/done/failed/bytes）。
+// 已展開為獨立上傳子項目的父壓縮包（skip_reason = 'extracted_expanded'）不計入總數與位元組，
+// 避免壓縮包本體與解壓子檔被重複計算。
 func (s *Service) RefreshCounters(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET
-		done_items = (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND status IN ('done','downloaded','extracted','skipped')),
+		total_items = CASE
+			WHEN (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ?) > 0
+			THEN (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ?)
+			ELSE total_items
+		END,
+		done_items = (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ? AND status IN ('done','downloaded','extracted','skipped')),
 		failed_items = (SELECT COUNT(*) FROM task_items WHERE task_id = ? AND status LIKE 'failed_%'),
-		total_bytes = (SELECT COALESCE(SUM(file_size),0) FROM task_items WHERE task_id = ?),
-		done_bytes = (SELECT COALESCE(SUM(CASE WHEN status IN ('done','downloaded','extracted','skipped') THEN file_size ELSE 0 END),0) FROM task_items WHERE task_id = ?),
+		total_bytes = (SELECT COALESCE(SUM(file_size),0) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ?),
+		done_bytes = (SELECT COALESCE(SUM(CASE WHEN status IN ('done','downloaded','extracted','skipped') THEN file_size ELSE 0 END),0) FROM task_items WHERE task_id = ? AND COALESCE(skip_reason,'') <> ?),
 		updated_at = ?
-		WHERE id = ?`, id, id, id, id, time.Now().UnixMilli(), id)
+		WHERE id = ?`,
+		id, SkipReasonExtractedExpanded,
+		id, SkipReasonExtractedExpanded,
+		id, SkipReasonExtractedExpanded,
+		id,
+		id, SkipReasonExtractedExpanded,
+		id, SkipReasonExtractedExpanded,
+		time.Now().UnixMilli(), id)
 	if err != nil {
 		return fmt.Errorf("更新任務統計失敗: %w", err)
 	}
@@ -1511,6 +1527,11 @@ func (s *Service) CreateUpload(ctx context.Context, sourceTaskID int64, targetRe
 	}
 	var collected []uploadItem
 	for _, it := range items {
+		// 已展開為獨立子項目的父壓縮包直接略過：其解壓子檔皆已以獨立 item 列於下方並收錄，
+		// 讓補上傳任務同樣保留逐檔上傳明細，不重複打包整個目錄。
+		if it.SkipReason == SkipReasonExtractedExpanded {
+			continue
+		}
 		// 解壓任務上傳完成後 item 會是 ItemDone，但ExtractedDir 仍保留——
 		// 補上傳必須沿用當初實際上傳的解壓目錄，而不是誤傳原始壓縮包。
 		if it.ExtractedDir != "" {

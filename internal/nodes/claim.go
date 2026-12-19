@@ -416,39 +416,7 @@ func (s *Service) ReportProgress(ctx context.Context, nodeID string, taskID int6
 		}
 
 		for _, it := range rep.Items {
-			if it.ID <= 0 {
-				continue
-			}
-			itemErrCode := strings.TrimSpace(it.ErrorCode)
-			if it.Error != "" && itemErrCode == "" {
-				itemErrCode = string(errcode.ClassifyMessage(it.Error, it.Status))
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE task_items SET
-				status = COALESCE(NULLIF(?,''), status),
-				skip_reason = ?,
-				file_name = CASE WHEN ? != '' THEN ? ELSE file_name END,
-				file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
-				part_offset = ?,
-				local_path = CASE WHEN ? != '' THEN ? ELSE local_path END,
-				extracted_dir = ?,
-				archive_format = CASE WHEN ? != '' THEN ? ELSE archive_format END,
-				format_mismatch = CASE WHEN ? = 1 THEN 1 ELSE format_mismatch END,
-				content_hash = CASE WHEN ? != '' THEN ? ELSE content_hash END,
-				error = ?,
-				error_code = ?,
-				updated_at = ?
-				WHERE id = ? AND task_id = ?`,
-				it.Status,
-				it.SkipReason,
-				it.FileName, it.FileName,
-				it.FileSize, it.FileSize,
-				it.PartOffset,
-				it.LocalPath, it.LocalPath,
-				it.ExtractedDir,
-				it.ArchiveFormat, it.ArchiveFormat,
-				boolInt(it.FormatMismatch),
-				it.ContentHash, it.ContentHash,
-				it.Error, itemErrCode, now, it.ID, taskID); err != nil {
+			if _, err := upsertReportedItemTx(ctx, tx, taskID, it, now, false); err != nil {
 				return err
 			}
 		}
@@ -515,48 +483,25 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 			return nil
 		}
 
+		itemIDMap := make(map[int64]int64, len(rep.Items))
 		for _, it := range rep.Items {
-			if it.ID <= 0 {
-				continue
-			}
-			itemErrCode := strings.TrimSpace(it.ErrorCode)
-			if it.Error != "" && itemErrCode == "" {
-				itemErrCode = string(errcode.ClassifyMessage(it.Error, it.Status))
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE task_items SET
-				status = COALESCE(NULLIF(?,''), status),
-				skip_reason = ?,
-				file_name = CASE WHEN ? != '' THEN ? ELSE file_name END,
-				file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
-				part_offset = ?,
-				local_path = ?,
-				extracted_dir = ?,
-				archive_format = CASE WHEN ? != '' THEN ? ELSE archive_format END,
-				format_mismatch = CASE WHEN ? = 1 THEN 1 ELSE format_mismatch END,
-				content_hash = CASE WHEN ? != '' THEN ? ELSE content_hash END,
-				error = ?,
-				error_code = ?,
-				updated_at = ?
-				WHERE id = ? AND task_id = ?`,
-				it.Status,
-				it.SkipReason,
-				it.FileName, it.FileName,
-				it.FileSize, it.FileSize,
-				it.PartOffset,
-				it.LocalPath,
-				it.ExtractedDir,
-				it.ArchiveFormat, it.ArchiveFormat,
-				boolInt(it.FormatMismatch),
-				it.ContentHash, it.ContentHash,
-				it.Error, itemErrCode, now, it.ID, taskID); err != nil {
+			masterID, err := upsertReportedItemTx(ctx, tx, taskID, it, now, true)
+			if err != nil {
 				return err
+			}
+			if it.ID > 0 && masterID > 0 {
+				itemIDMap[it.ID] = masterID
 			}
 		}
 
 		for _, up := range rep.Uploads {
 			var itemIDVal any
 			if up.TaskItemID > 0 {
-				itemIDVal = up.TaskItemID
+				if mapped, ok := itemIDMap[up.TaskItemID]; ok {
+					itemIDVal = mapped
+				} else {
+					itemIDVal = up.TaskItemID
+				}
 			}
 			createdAt := up.CreatedAt
 			if createdAt <= 0 {
@@ -853,4 +798,89 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// upsertReportedItemTx 將子節點回報的項目狀態同步至中控資料庫：
+//   - 若為子節點解壓後動態展開的子項目（peer_type='extracted'），以 (task_id, peer_type, peer_id, message_id)
+//     執行 UPSERT 並回傳中控端的真實 task_items.id（供後續映射 uploads.task_item_id）；
+//   - 一般下發項目直接依 (id, task_id) 更新。
+func upsertReportedItemTx(ctx context.Context, tx *sql.Tx, taskID int64, it ItemReport, now int64, overwriteEmptyLocal bool) (int64, error) {
+	itemErrCode := strings.TrimSpace(it.ErrorCode)
+	if it.Error != "" && itemErrCode == "" {
+		itemErrCode = string(errcode.ClassifyMessage(it.Error, it.Status))
+	}
+	if it.PeerType == tasks.PeerTypeExtracted && it.PeerID > 0 && it.MessageID > 0 {
+		status := strings.TrimSpace(it.Status)
+		if status == "" {
+			status = string(tasks.ItemDownloaded)
+		}
+		archFmt := strings.TrimSpace(it.ArchiveFormat)
+		if archFmt == "" {
+			archFmt = "none"
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_items
+			(task_id, peer_type, peer_id, message_id, media_type, file_name, file_size, mime_type,
+			 media_key, source_url, status, skip_reason, local_path, part_offset, archive_format,
+			 format_mismatch, extracted_dir, content_hash, error, error_code, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(task_id, peer_type, peer_id, message_id) DO UPDATE SET
+			media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE task_items.media_type END,
+			file_name = CASE WHEN excluded.file_name != '' THEN excluded.file_name ELSE task_items.file_name END,
+			file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE task_items.file_size END,
+			status = COALESCE(NULLIF(excluded.status,''), task_items.status),
+			skip_reason = excluded.skip_reason,
+			local_path = CASE WHEN ? = 1 OR excluded.local_path != '' THEN excluded.local_path ELSE task_items.local_path END,
+			part_offset = excluded.part_offset,
+			extracted_dir = excluded.extracted_dir,
+			content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE task_items.content_hash END,
+			error = excluded.error,
+			error_code = excluded.error_code,
+			updated_at = excluded.updated_at`,
+			taskID, it.PeerType, it.PeerID, it.MessageID, it.MediaType, it.FileName, it.FileSize,
+			status, it.SkipReason, it.LocalPath, it.PartOffset, archFmt,
+			boolInt(it.FormatMismatch), it.ExtractedDir, it.ContentHash, it.Error, itemErrCode, now, now,
+			boolInt(overwriteEmptyLocal)); err != nil {
+			return 0, err
+		}
+		var masterID int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT id FROM task_items WHERE task_id = ? AND peer_type = ? AND peer_id = ? AND message_id = ?`,
+			taskID, it.PeerType, it.PeerID, it.MessageID).Scan(&masterID); err != nil {
+			return 0, err
+		}
+		return masterID, nil
+	}
+
+	if it.ID <= 0 {
+		return 0, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE task_items SET
+		status = COALESCE(NULLIF(?,''), status),
+		skip_reason = ?,
+		file_name = CASE WHEN ? != '' THEN ? ELSE file_name END,
+		file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
+		part_offset = ?,
+		local_path = CASE WHEN ? = 1 OR ? != '' THEN ? ELSE local_path END,
+		extracted_dir = ?,
+		archive_format = CASE WHEN ? != '' THEN ? ELSE archive_format END,
+		format_mismatch = CASE WHEN ? = 1 THEN 1 ELSE format_mismatch END,
+		content_hash = CASE WHEN ? != '' THEN ? ELSE content_hash END,
+		error = ?,
+		error_code = ?,
+		updated_at = ?
+		WHERE id = ? AND task_id = ?`,
+		it.Status,
+		it.SkipReason,
+		it.FileName, it.FileName,
+		it.FileSize, it.FileSize,
+		it.PartOffset,
+		boolInt(overwriteEmptyLocal), it.LocalPath, it.LocalPath,
+		it.ExtractedDir,
+		it.ArchiveFormat, it.ArchiveFormat,
+		boolInt(it.FormatMismatch),
+		it.ContentHash, it.ContentHash,
+		it.Error, itemErrCode, now, it.ID, taskID); err != nil {
+		return 0, err
+	}
+	return it.ID, nil
 }

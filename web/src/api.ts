@@ -263,6 +263,8 @@ export interface ChatRow {
 
 export interface TaskItem {
   id: number;
+  peer_type?: string;
+  peer_id?: number;
   message_id: number;
   status: string;
   file_name: string;
