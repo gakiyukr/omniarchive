@@ -292,7 +292,12 @@ func (l *LazyBrowserSession) session(ctx context.Context) (BrowserSession, error
 	}
 	if !l.started {
 		l.started = true
-		l.sess, l.err = openChromeSession(ctx, l.opts, true)
+		sess, err := openChromeSession(ctx, l.opts, true)
+		if err != nil {
+			l.err = err
+		} else if sess != nil {
+			l.sess = sess
+		}
 	}
 	return l.sess, l.err
 }
@@ -627,9 +632,10 @@ var ErrChromeNoDisplay = errors.New("external: 有頭瀏覽器無法取得顯示
 // xvfbDisplay 為本程序自行拉起的 Xvfb 虛擬顯示。Linux VPS 沒有實體顯示器，
 // 有頭 Chrome 需要一個 X server 才能開窗；Cloudflare 的風險評估對有頭環境明顯寬鬆。
 type xvfbDisplay struct {
-	cmd  *exec.Cmd
-	lock string // 使用的 X lock 檔（/tmp/.X<N>-lock）
-	name string // DISPLAY 值（:<N>）
+	cmd    *exec.Cmd
+	exited <-chan error // 背景 Wait 完成通知，避免重複呼叫 Wait
+	lock   string       // 使用的 X lock 檔（/tmp/.X<N>-lock）
+	name   string       // DISPLAY 值（:<N>）
 }
 
 // xvfbDisplayRange 為願意嘗試的 X 顯示編號範圍；避開常見的 :0（實體顯示）與 :99
@@ -649,37 +655,66 @@ func startChromeDisplay(goos string) (*xvfbDisplay, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w：找不到 Xvfb，請安裝（Debian／Ubuntu：apt install xvfb），或改用無頭模式", ErrChromeNoDisplay)
 	}
+	var lastErr string
 	for n := xvfbDisplayRange[0]; n <= xvfbDisplayRange[1]; n++ {
-		lock := filepath.Join(os.TempDir(), fmt.Sprintf(".X%d-lock", n))
+		// Xvfb 固定在 /tmp 建立 lock 檔與 .X11-unix socket（不受 TMPDIR 影響）
+		lock := filepath.Join("/tmp", fmt.Sprintf(".X%d-lock", n))
+		sock := filepath.Join("/tmp", ".X11-unix", fmt.Sprintf("X%d", n))
 		if _, err := os.Stat(lock); err == nil {
 			continue
 		}
-		// -nolisten tcp：僅本機 socket，不對外監聽；-noreset：最後一個客戶端斷開後不重置
-		cmd := exec.Command(xvfbPath, fmt.Sprintf(":%d", n),
-			"-screen", "0", "1280x900x24", "-nolisten", "tcp", "-noreset")
-		if err := cmd.Start(); err != nil {
+		if _, err := os.Stat(sock); err == nil {
 			continue
 		}
+		// -nolisten tcp：僅本機 socket，不對外監聽；-noreset：最後一個客戶端斷開後不重置
+		var out cappedBuffer
+		out.limit = 512
+		cmd := exec.Command(xvfbPath, fmt.Sprintf(":%d", n),
+			"-screen", "0", "1280x900x24", "-nolisten", "tcp", "-noreset")
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Start(); err != nil {
+			lastErr = err.Error()
+			continue
+		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
 		// 等 X socket 出現，確認這個編號確實可用而不是啟動後隨即退出
-		sock := filepath.Join(os.TempDir(), fmt.Sprintf("X%d", n))
 		ok := false
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if cmd.ProcessState != nil { // Xvfb 已退出，編號被佔用或參數問題
-				break
+			select {
+			case werr := <-exited:
+				if msg := strings.TrimSpace(out.String()); msg != "" {
+					lastErr = msg
+				} else if werr != nil {
+					lastErr = werr.Error()
+				}
+				deadline = time.Time{} // 立即跳出等待
+			default:
+				if _, err := os.Stat(sock); err == nil {
+					ok = true
+					deadline = time.Time{}
+				} else {
+					time.Sleep(50 * time.Millisecond)
+				}
 			}
-			if _, err := os.Stat(sock); err == nil {
-				ok = true
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
 		}
 		if !ok {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			select {
+			case <-exited:
+			case <-time.After(time.Second):
+			}
+			_ = os.Remove(lock)
 			continue
 		}
-		return &xvfbDisplay{cmd: cmd, lock: lock, name: fmt.Sprintf(":%d", n)}, nil
+		return &xvfbDisplay{cmd: cmd, exited: exited, lock: lock, name: fmt.Sprintf(":%d", n)}, nil
+	}
+	if lastErr != "" {
+		return nil, fmt.Errorf("%w：Xvfb 啟動失敗（%s）", ErrChromeNoDisplay, lastErr)
 	}
 	return nil, fmt.Errorf("%w：Xvfb 啟動失敗，找不到可用的顯示編號", ErrChromeNoDisplay)
 }
@@ -690,7 +725,14 @@ func (d *xvfbDisplay) stop() {
 		return
 	}
 	_ = d.cmd.Process.Kill()
-	_, _ = d.cmd.Process.Wait()
+	if d.exited != nil {
+		select {
+		case <-d.exited:
+		case <-time.After(2 * time.Second):
+		}
+	} else {
+		_, _ = d.cmd.Process.Wait()
+	}
 	_ = os.Remove(d.lock)
 }
 
@@ -713,11 +755,17 @@ func chromeStartError(execPath string, err error, output string) error {
 
 // Version 實作 BrowserSession。
 func (s *chromeSession) Version() string {
+	if s == nil {
+		return ""
+	}
 	return s.version
 }
 
 // Close 實作 BrowserSession。
 func (s *chromeSession) Close() error {
+	if s == nil {
+		return nil
+	}
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
 		// 先請瀏覽器優雅退出；若超過寬限時間仍未結束，由 AfterFunc 取消 allocator 強制終止程序。
