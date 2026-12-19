@@ -70,9 +70,6 @@ export default function AutomationPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-lg font-semibold">自動化與插件</h1>
-        <p className="mt-1 text-xs text-dim">
-          統一管理自動分類路由規則、JavaScript 外部網站解析插件、任務通知（Webhook / Exec Hook）與 Telegram Bot 遙控器。
-        </p>
       </div>
 
       {/* 分頁籤（同步獨立子路徑 /automation/<tab>） */}
@@ -255,12 +252,7 @@ function RulesTab() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs text-dim">
-          依優先級（數字愈小愈優先）比對檔名正則、訊息正文正則或相冊組（填{" "}
-          <code className="rounded bg-panel2 px-1">NEW-FOR-ALBUM</code>{" "}
-          可自動為相冊建立專屬子目錄）。
-        </p>
+      <div className="flex flex-wrap items-center justify-end gap-2">
         <div className="flex gap-2">
           <button
             type="button"
@@ -496,9 +488,6 @@ function RulesTab() {
           </>
         }
       >
-        <p className="text-xs text-dim">
-          將自動建立「影片、圖片、音訊、壓縮包（自動解壓）、相冊獨立目錄（NEW-FOR-ALBUM）」共 5 條常用規則。
-        </p>
         <Field label="目標 Rclone Remote（留空代表沿用上傳頁預設）">
           <input
             className={inputClass}
@@ -645,9 +634,6 @@ function ParsersTab() {
             <Card.Title className="text-sm font-medium">
               已安裝 JS 解析器插件（{items.length}）
             </Card.Title>
-            <Card.Description className="text-xs text-dim">
-              內建純 Go 沙盒（goja），相容 ABI v1（registerParser / ghttp / console），單次執行逾時 15 秒。
-            </Card.Description>
           </Card.Header>
           <Card.Content className="space-y-2">
             {items.length === 0 ? (
@@ -783,9 +769,6 @@ function ParsersTab() {
             <Card.Title className="text-sm font-medium">
               插件腳本編輯器
             </Card.Title>
-            <Card.Description className="text-xs text-dim">
-              以 metadata.name 識別，相同名稱保存時自動覆寫更新。
-            </Card.Description>
           </div>
           {exampleScript && (
             <button
@@ -935,10 +918,7 @@ function WebhooksTab() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <p className="text-xs text-dim">
-          任務完成、失敗、暫停或頻道監聽觸發時，自動發送 HTTP Webhook（支援 HMAC-SHA256 簽章）或執行本機腳本。
-        </p>
+      <div className="flex items-center justify-end">
         <button
           type="button"
           className={`${primaryBtn} inline-flex items-center gap-1.5`}
@@ -1073,12 +1053,7 @@ function WebhooksTab() {
         </Field>
 
         {form.kind === "webhook" && (
-          <Field
-            label="HMAC-SHA256 簽章密鑰（選填，寫入 X-TG-Archive-Signature）"
-            hint={
-              form.keep_secret ? "留空則沿用已保存密鑰" : undefined
-            }
-          >
+          <Field label="HMAC-SHA256 簽章密鑰（選填）">
             <input
               type="password"
               className={inputClass}
@@ -1175,9 +1150,6 @@ function BotConfigTab() {
             <Card.Title className="text-sm font-medium">
               Telegram Bot 遙控入口
             </Card.Title>
-            <Card.Description className="text-xs text-dim">
-              透過 @BotFather 建立機器人，直接轉發頻道貼文或貼上連結即可一鍵歸檔，不干擾主帳號 UserBot MTProto。
-            </Card.Description>
           </div>
           <StatusChip
             status={cfg.enabled && cfg.token_set ? "enabled" : "disabled"}
@@ -1208,10 +1180,7 @@ function BotConfigTab() {
             </label>
           </div>
 
-          <Field
-            label="Bot Token（AES-GCM 加密儲存）"
-            hint={cfg.token_set ? "已設定 Token，留空表示維持不變" : "向 @BotFather 取得"}
-          >
+          <Field label="Bot Token">
             <input
               type="password"
               className={inputClass}
@@ -1223,10 +1192,7 @@ function BotConfigTab() {
             />
           </Field>
 
-          <Field
-            label="允許操作的管理員 User ID 清單（以逗號或空白分隔）"
-            hint="僅白名單內的 Telegram 使用者可操作機器人"
-          >
+          <Field label="允許操作的管理員 User ID 清單（以逗號或空白分隔）">
             <input
               className={inputClass}
               value={usersText}

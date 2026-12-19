@@ -121,26 +121,22 @@ export function ExtractPasswordPicker({
         )}
       </div>
 
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between">
-          <label className="text-[11px] font-medium text-soft">
-            從密碼庫勾選（可多選）
-          </label>
-          {passwords.length > 0 && value.vaultIDs.length > 0 && (
-            <button
-              type="button"
-              className="text-[11px] text-dim hover:text-main hover:underline"
-              onClick={() => onChange({ ...value, vaultIDs: [] })}
-            >
-              清除已選
-            </button>
-          )}
-        </div>
-        {passwords.length === 0 ? (
-          <p className="text-xs text-dim">
-            密碼庫目前為空——可直接在上方手動輸入密碼，或至「壓縮包與密碼」頁新增。
-          </p>
-        ) : (
+      {passwords.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label className="text-[11px] font-medium text-soft">
+              從密碼庫勾選（可多選）
+            </label>
+            {value.vaultIDs.length > 0 && (
+              <button
+                type="button"
+                className="text-[11px] text-dim hover:text-main hover:underline"
+                onClick={() => onChange({ ...value, vaultIDs: [] })}
+              >
+                清除已選
+              </button>
+            )}
+          </div>
           <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-line bg-panel p-2.5">
             {passwords.map((p) => (
               <label
@@ -168,8 +164,8 @@ export function ExtractPasswordPicker({
               </label>
             ))}
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

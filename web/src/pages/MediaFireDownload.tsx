@@ -266,17 +266,7 @@ export default function MediaFireDownload({
 
   return (
     <div className="space-y-4 text-sm">
-      <p className="text-xs leading-relaxed text-dim">
-        支援 MediaFire 單檔（<code className="rounded bg-panel2 px-1">/file/...</code>）、資料夾（
-        <code className="rounded bg-panel2 px-1">/folder/...</code>）以及瀏覽器取得的{" "}
-        <code className="rounded bg-panel2 px-1">download*.mediafire.com</code>{" "}
-        直鏈；本次任務的下載引擎與出口代理皆可直接於下方獨立選擇。
-      </p>
-
-      <Field
-        label="MediaFire 分享連結（支援單檔、資料夾或多行混合）"
-        hint="先點「解析連結」預覽展開的檔案清單，或直接填資料夾名建立任務"
-      >
+      <Field label="MediaFire 分享連結（支援單檔、資料夾或多行混合）">
         <Textarea
           rows={3}
           className="font-mono text-xs"
@@ -317,13 +307,6 @@ export default function MediaFireDownload({
             { value: "http", label: "僅 HTTP（不用瀏覽器）" },
           ]}
         />
-        <p className="text-[11px] leading-relaxed text-dim">
-          {engine === "http"
-            ? "僅以 HTTP 請求解析與下載，不啟動瀏覽器；若遇人機驗證請切換為 Chrome 或自動。"
-            : proxyMode === "resolve_only"
-              ? "由 Chrome 走代理過驗證並取得直鏈後，自動改由本機直連 HTTP 續傳下載以節省代理流量；直鏈被拒時自動回退 Chrome 下載。"
-              : "由 Chrome 瀏覽器處理驗證並依上方代理模式直接下載。"}
-        </p>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

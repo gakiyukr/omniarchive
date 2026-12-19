@@ -240,14 +240,6 @@ export function NodeTargetField({
           </div>
         )}
       </div>
-
-      {showAccountPicker && selectedAccount && (
-        <p className="text-[11px] text-dim">
-          {selectedAccount.bound_node_id
-            ? `此帳號已手動分配給子節點「${nodeNameMap.get(selectedAccount.bound_node_id) ?? selectedAccount.bound_node_id}」，系統將自動交由該節點獨佔執行，絕不觸發多端連線衝突。`
-            : "此帳號歸屬中控本機；如需改由某台子節點下載，請先至「Telegram」頁面將該帳號分配給對應子節點。"}
-        </p>
-      )}
     </div>
   );
 }

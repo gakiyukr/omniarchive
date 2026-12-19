@@ -321,11 +321,8 @@ export default function LocalFiles() {
 
   return (
     <div className="space-y-4">
-      <div className="space-y-1">
+      <div>
         <h1 className="text-lg font-semibold">本地檔案</h1>
-        <p className="text-xs text-dim">
-          系統會自動掃描磁碟中的解壓產物與失敗暫存檔並同步入庫；支援單筆／勾選刪除與整批清理，刪除時會同步移除本機檔案、空目錄與資料庫記錄。
-        </p>
       </div>
 
       <Card className="border border-line bg-panel">
@@ -579,7 +576,6 @@ export default function LocalFiles() {
           if (!busy) setProcessOpen(false);
         }}
         title="建立本地解壓／上傳任務"
-        subtitle="針對已落盤的本機檔案直接解壓或以 Rclone 上傳，全程不重新下載。"
         size="lg"
         footer={
           <>
@@ -678,7 +674,7 @@ export default function LocalFiles() {
                     options={uploadOptions}
                   />
                 </Field>
-                <Field label="雲端資料夾名" hint="留空則沿用本機所屬資料夾名">
+                <Field label="雲端資料夾名">
                   <Input
                     value={procRemoteFolder}
                     onChange={(e) => setProcRemoteFolder(e.target.value)}

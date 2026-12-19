@@ -167,13 +167,7 @@ export default function TelegraphDownload({
 
   return (
     <div className="space-y-4">
-      <p className="text-xs leading-relaxed text-dim">
-        貼上 Telegraph 頁面連結（如 https://telegra.ph/some-page-11-16），解析後下載該頁面
-        <span className="text-soft"> 全部圖片 </span>
-        （jpg / png / gif / webp）。不需要 Telegram 帳號。
-      </p>
-
-      <Field label="Telegraph 連結" hint="telegra.ph/<頁面> 形式；不含圖片的外部頁面無法使用">
+      <Field label="Telegraph 連結">
         <div className="flex gap-2">
           <input
             className={inputClass}
@@ -223,10 +217,7 @@ export default function TelegraphDownload({
                 {hidden > 0 && <p className="text-xs text-dim2">…另有 {hidden} 張</p>}
               </div>
 
-              <Field
-                label="保存資料夾名"
-                hint="本機與雲端使用同一個資料夾名；預設取頁面標題，可自行修改"
-              >
+              <Field label="保存資料夾名">
                 <input
                   className={inputClass}
                   value={destName}

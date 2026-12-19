@@ -138,9 +138,6 @@ export default function TelegramPage() {
               <h2 className="text-sm font-medium text-main">
                 賬號（{accounts.filter((a) => a.enabled).length}/{accounts.length} 啟用）
               </h2>
-              <p className="mt-0.5 text-xs text-dim">
-                下載任務自動在啟用的賬號間逐任務輪詢分流，攤平 API 調用量避免封號；每個帳號可手動分配給唯一子節點（一個號僅屬一個節點，徹底避免多端連線衝突）。
-              </p>
             </div>
             <Button
               variant="primary"
@@ -328,14 +325,7 @@ function AccountCard({
             ]}
           />
         ) : (
-          <p className="text-[11px] text-dim">
-            目前歸屬中控本機；至「子節點集群」新增子節點後，即可手動將此帳號專屬指派給特定子節點。
-          </p>
-        )}
-        {isRemoteBound && (
-          <p className="text-[11px] text-amber-600 dark:text-amber-400">
-            已指派給子節點後，中控本機不再連線此帳號，確保單一 Session 不衝突。
-          </p>
+          <p className="text-[11px] text-dim">中控本機</p>
         )}
       </div>
 
@@ -428,10 +418,6 @@ function AccountCredentialsForm({
 
   return (
     <div className="space-y-2 rounded-lg border border-line bg-panel2/60 p-3">
-      <p className="text-xs text-dim">
-        為此賬號單獨填 API ID / Hash（my.telegram.org/apps 申請），可降低多賬號
-        共用憑證的連坐封禁風險；留空清除 = 共用全局憑證。
-      </p>
       <div className="flex flex-wrap gap-2 text-sm">
         <input
           className="w-36 rounded-md border border-line bg-panel2 px-2 py-1.5 text-main"
@@ -680,9 +666,6 @@ function LoginWizard({
       <h2 className="text-sm font-medium text-main">
         新增賬號（手機號 / 掃碼 / tdata 匯入皆可）
       </h2>
-      <p className="text-xs text-dim">
-        登入成功即建立一張賬號卡片，不會覆蓋既有賬號；啟用的卡片自動參與下載分流。
-      </p>
 
       {/* 進行中的流程顯示 */}
       {flow && (

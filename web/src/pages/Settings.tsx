@@ -748,10 +748,7 @@ export default function SettingsPage() {
             <Card.Content className="pt-5">
               {section === "core" && (
                 <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField
-                    label="任務併發數"
-                    hint="同時處理的任務數；修改後需於「系統」頁重啟進程生效。"
-                  >
+                  <SettingField label="任務併發數">
                     <Input
                       type="number"
                       value={draft.download_workers}
@@ -761,10 +758,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="最低磁碟可用空間（MB）"
-                    hint="低於此閾值時任務自動暫停（非失敗），騰出空間後可無損恢復。"
-                  >
+                  <SettingField label="最低磁碟可用空間（MB）">
                     <Input
                       type="number"
                       value={draft.min_free_space_mb}
@@ -774,10 +768,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="事件日誌保留天數"
-                    hint="超過天數的系統事件記錄將定期清理，維持 SQLite 輕量。"
-                  >
+                  <SettingField label="事件日誌保留天數">
                     <Input
                       type="number"
                       value={draft.events_retention_days}
@@ -787,10 +778,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="Relay 最小檔案大小（MB）"
-                    hint="小於此門檻的檔案不使用輔助 Helper Bots 分塊加速，預設 50 MB。"
-                  >
+                  <SettingField label="Relay 最小檔案大小（MB）">
                     <Input
                       type="number"
                       value={draft.relay_min_size_mb}
@@ -800,11 +788,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="中轉頻道 ID（Relay Channel）"
-                    hint="私有中轉頻道 ID（如 -1001234567890）；需將 Helper Bots 加入為管理員。"
-                    spanFull
-                  >
+                  <SettingField label="中轉頻道 ID（Relay Channel）" spanFull>
                     <Input
                       value={draft.relay_channel_id}
                       onChange={(e) =>
@@ -830,10 +814,7 @@ export default function SettingsPage() {
 
               {section === "archive" && (
                 <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField
-                    label="同名檔案衝突策略"
-                    hint="控制本機落地與 Rclone 上傳遇到同名檔案時的處理行為（即時生效）。"
-                  >
+                  <SettingField label="同名檔案衝突策略">
                     <CustomSelect
                       value={draft.conflict_policy}
                       onValueChange={(v) => setDraft({ ...draft, conflict_policy: v })}
@@ -847,7 +828,7 @@ export default function SettingsPage() {
 
                   <SettingField
                     label="全域檔名模板"
-                    hint="支援 {date}、{time}、{msg_id}、{name}、{ext}、{caption}；留空沿用原檔名。"
+                    hint="支援 {date}、{time}、{msg_id}、{name}、{ext}、{caption}"
                   >
                     <Input
                       value={draft.filename_template}
@@ -872,10 +853,7 @@ export default function SettingsPage() {
 
               {section === "rclone" && (
                 <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField
-                    label="rclone 配置模式"
-                    hint="user_config 使用宿主 rclone.conf；isolated 使用程序獨立設定檔。"
-                  >
+                  <SettingField label="rclone 配置模式">
                     <CustomSelect
                       value={draft.config_mode}
                       onValueChange={(v) => setDraft({ ...draft, config_mode: v })}
@@ -886,10 +864,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="基準並傳檔案數"
-                    hint="作為預設基準（1–16）；任務上傳時系統會依實際檔案數量與大小自動適配併發、緩衝區、多線程與目錄掃描策略。"
-                  >
+                  <SettingField label="基準並傳檔案數">
                     <Input
                       type="number"
                       value={draft.transfers}
@@ -899,7 +874,7 @@ export default function SettingsPage() {
 
                   <SettingField
                     label="上傳限速（bwlimit）"
-                    hint="留空代表不限速；支援 rclone 速率語法（例如 10M、500K）。"
+                    hint="支援 rclone 速率語法（如 10M、500K）"
                     spanFull
                   >
                     <Input
@@ -913,11 +888,7 @@ export default function SettingsPage() {
 
               {section === "extract" && (
                 <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField
-                    label="7zz 執行檔路徑"
-                    hint="解壓 ZIP / 7Z / RAR5 所使用的 7-Zip 二進位路徑。"
-                    spanFull
-                  >
+                  <SettingField label="7zz 執行檔路徑" spanFull>
                     <Input
                       value={draft.sevenzip_path}
                       onChange={(e) =>
@@ -926,10 +897,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="解壓總大小上限（bytes）"
-                    hint="防止 Zip Bomb 撐爆磁碟的安全硬上限。"
-                  >
+                  <SettingField label="解壓總大小上限（bytes）">
                     <Input
                       type="number"
                       value={draft.max_extract_size}
@@ -939,10 +907,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="單包檔案數上限"
-                    hint="超過此數量的壓縮包將被安全拒絕解壓。"
-                  >
+                  <SettingField label="單包檔案數上限">
                     <Input
                       type="number"
                       value={draft.max_file_count}
@@ -956,11 +921,7 @@ export default function SettingsPage() {
 
               {section === "aria2" && (
                 <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField
-                    label="Aria2 JSON-RPC 位址"
-                    hint="填寫 Aria2 RPC 端點，支援直鏈與磁力連結下載。"
-                    spanFull
-                  >
+                  <SettingField label="Aria2 JSON-RPC 位址" spanFull>
                     <Input
                       value={draft.aria2_rpc_url}
                       onChange={(e) =>
@@ -970,15 +931,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="Aria2 RPC Secret"
-                    hint={
-                      settings.external?.aria2_has_secret
-                        ? "目前已設定密鑰（留空保存將維持不變；可點右側按鈕清除）。"
-                        : "若 Aria2 啟用了 rpc-secret，請在此填入。"
-                    }
-                    spanFull
-                  >
+                  <SettingField label="Aria2 RPC Secret" spanFull>
                     <div className="flex flex-wrap items-center gap-2">
                       <Input
                         type="password"
@@ -1010,11 +963,7 @@ export default function SettingsPage() {
 
               {section === "ytdlp" && (
                 <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                  <SettingField
-                    label="yt-dlp 執行檔路徑"
-                    hint="系統 PATH 內的 yt-dlp 或完整絕對路徑。"
-                    spanFull
-                  >
+                  <SettingField label="yt-dlp 執行檔路徑" spanFull>
                     <Input
                       value={draft.ytdlp_path}
                       onChange={(e) => setDraft({ ...draft, ytdlp_path: e.target.value })}
@@ -1022,11 +971,7 @@ export default function SettingsPage() {
                     />
                   </SettingField>
 
-                  <SettingField
-                    label="代理輪換清單（每行一個）"
-                    hint="留空代表直連；填寫多行時若下載失敗將自動依序輪換下一個代理重試。"
-                    spanFull
-                  >
+                  <SettingField label="代理輪換清單（每行一個）" spanFull>
                     <Textarea
                       rows={4}
                       className="font-mono text-xs"
@@ -1042,10 +987,6 @@ export default function SettingsPage() {
 
               {section === "mediafire" && (
                 <div className="space-y-5">
-                  <div className="rounded-xl border border-line bg-panel2/40 px-4 py-3 text-xs leading-relaxed text-soft">
-                    MediaFire 遇到 Cloudflare 人機驗證時，純 HTTP 取不到下載直鏈；改以 Chrome 開啟頁面即可處理。你可以直接使用下方「一鍵安裝並自動配置」下載 Google 官方 Chrome for Testing 到資料目錄（無需 root 權限），或手動指定系統已安裝的 Chromium／Google Chrome 路徑。
-                  </div>
-
                   {/* 一鍵安裝並配置 Chrome 模組卡片 */}
                   <div className="space-y-3.5 rounded-xl border border-line bg-panel2/30 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1297,19 +1238,10 @@ export default function SettingsPage() {
                         )}
                       </div>
                     )}
-
-                    <p className="text-[11px] leading-relaxed text-dim">
-                      安裝包直接來自 Google 官方 Chrome for Testing 發行站，安裝於資料目錄內的
-                      <code className="mx-1 rounded bg-panel px-1 font-mono">chrome/</code>
-                      並自動寫入「Chrome 執行檔路徑」與啟用 Chrome 引擎，完成後即時生效免重啟。
-                    </p>
                   </div>
 
                   <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
-                    <SettingField
-                      label="預設下載引擎"
-                      hint="新增 MediaFire 任務時的預設選項；建立任務時仍可逐次切換下載引擎與代理模式。"
-                    >
+                    <SettingField label="預設下載引擎">
                       <CustomSelect
                         value={draft.mediafire_engine}
                         onValueChange={(v) => setDraft({ ...draft, mediafire_engine: v })}
@@ -1321,10 +1253,7 @@ export default function SettingsPage() {
                       />
                     </SettingField>
 
-                    <SettingField
-                      label="頁面就緒逾時（秒）"
-                      hint="等待 MediaFire 頁面（含自動通過的人機驗證）出現下載按鈕的上限，10–600 秒。"
-                    >
+                    <SettingField label="頁面就緒逾時（秒）">
                       <Input
                         type="number"
                         value={draft.mediafire_browser_timeout_sec}
@@ -1342,19 +1271,12 @@ export default function SettingsPage() {
                             setDraft({ ...draft, mediafire_chrome_headless: c === true })
                           }
                         />
-                        <span>
-                          {"以無頭模式啟動 Chrome（預設關閉＝有頭模式，由程式自動拉起 Xvfb 虛擬顯示）。"}
-                          <br />
-                          {"Cloudflare 人機驗證對無頭環境的風險評估較嚴，遇到核取方塊挑戰時有頭模式的通過率明顯較高；自動點擊核取方塊的功能兩種模式皆可用。記憶體緊張或無法安裝 Xvfb 時才建議勾選。"}
-                        </span>
+                        <span>以無頭模式啟動 Chrome（預設關閉）</span>
                       </label>
                     </div>
 
                     <div className="md:col-span-2">
-                      <SettingField
-                        label="Chrome 執行檔路徑"
-                        hint="留空自動偵測系統上的 Chrome／Chromium；自動偵測不到時填入完整路徑，或使用上方一鍵安裝。"
-                      >
+                      <SettingField label="Chrome 執行檔路徑">
                         <Input
                           value={draft.mediafire_chrome_path}
                           onChange={(e) => setDraft({ ...draft, mediafire_chrome_path: e.target.value })}
@@ -1387,9 +1309,6 @@ export default function SettingsPage() {
                         <span>{testingBrowser ? "測試中…" : "測試 Chrome"}</span>
                       </Button>
                     </div>
-                    <p className="text-[11px] leading-relaxed text-dim">
-                      {"以表單目前的 Chrome 路徑與所選代理實際啟動瀏覽器並查詢出口 IP，確認執行檔、代理與代理帳密認證都能運作。測試會短暫啟動 Chrome，最長約需「就緒逾時 + 45 秒」。"}
-                    </p>
                     {browserTestResult && <BrowserTestSummary result={browserTestResult} />}
                   </div>
                 </div>
@@ -1397,20 +1316,6 @@ export default function SettingsPage() {
 
               {section === "proxy" && (
                 <div className="space-y-5">
-                  <div className="rounded-xl border border-line bg-panel2/40 px-4 py-3 text-xs leading-relaxed text-soft">
-                    可在此管理多個外部下載出口代理，統一供除 Telegram MTProto 以外的所有下載與解析引擎選用：
-                    <span className="font-medium text-main">
-                      {" "}MediaFire、安全 HTTP 直鏈、Telegraph 圖片、JS 解析器插件、yt-dlp（未設獨立代理池時回退）與 Aria2（HTTP/HTTPS 代理）
-                    </span>
-                    ；絕不影響 Telegram 帳號連線與下載。
-                    <br />
-                    每次建立任務時，可單獨選擇走
-                    <span className="font-medium text-main">「直連」</span>、
-                    <span className="font-medium text-main">「僅解析走代理、下載轉直連」</span>或
-                    <span className="font-medium text-main">「解析與下載全程走代理」</span>
-                    ，並從下方清單任選本次要用的代理節點。
-                  </div>
-
                   {/* 新增 / 編輯代理表單 */}
                   <div className="space-y-3 rounded-xl border border-line bg-panel2/30 p-4">
                     <div className="flex items-center justify-between gap-2">
@@ -1621,9 +1526,6 @@ export default function SettingsPage() {
                         label={settings.telegram.credentials_set ? "已設定" : "未設定"}
                       />
                     </div>
-                    <p className="text-xs text-dim">
-                      API Hash 經 AES-256-GCM 加密儲存於資料庫，可前往「Telegram」頁管理帳號卡片與 Helper Bots 加速池。
-                    </p>
                   </div>
                   <Button
                     size="sm"

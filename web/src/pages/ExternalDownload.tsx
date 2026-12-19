@@ -213,19 +213,17 @@ export default function ExternalDownload({
     }
   };
 
-  const urlFieldMeta: Record<Exclude<ExtKind, "mediafire">, { label: string; hint?: string; placeholder: string }> = {
+  const urlFieldMeta: Record<Exclude<ExtKind, "mediafire">, { label: string; placeholder: string }> = {
     ytdlp: {
       label: "音視頻頁面連結（每行一個）",
       placeholder: "https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV...",
     },
     direct_link: {
       label: "HTTP 直鏈清單（每行一個，可用「URL | 檔名」指定檔名）",
-      hint: "支援 SSRF 安全校驗與斷點續傳；亦可使用下方 JS 插件展開網頁直鏈",
       placeholder: "https://example.com/file.zip | custom_name.zip",
     },
     aria2: {
       label: "磁力連結或直鏈（每行一個）",
-      hint: "交由設定頁指定的 Aria2 JSON-RPC 服務執行下載",
       placeholder: "magnet:?xt=urn:btih:...\nhttps://example.com/archive.7z",
     },
   };
@@ -252,10 +250,7 @@ export default function ExternalDownload({
         <MediaFireDownload onCreated={onCreated} footerSlot={footerSlot} />
       ) : (
         <>
-          <Field
-            label={urlFieldMeta[kind].label}
-            hint={urlFieldMeta[kind].hint}
-          >
+          <Field label={urlFieldMeta[kind].label}>
             <Textarea
               rows={4}
               className="font-mono text-xs"

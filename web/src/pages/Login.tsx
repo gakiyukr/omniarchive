@@ -37,9 +37,6 @@ export default function Login({ onSuccess }: { onSuccess: () => void }) {
           <Card.Title className="text-lg font-semibold">
             tg-archive 管理介面
           </Card.Title>
-          <Card.Description className="text-xs text-dim">
-            請輸入管理員帳號與密碼以繼續
-          </Card.Description>
         </Card.Header>
         <Card.Content>
           <form onSubmit={submit} className="space-y-4">
@@ -75,11 +72,6 @@ export default function Login({ onSuccess }: { onSuccess: () => void }) {
             </Button>
           </form>
         </Card.Content>
-        <Card.Footer className="justify-center">
-          <p className="text-center text-xs text-dim">
-            初始密碼見資料目錄 admin_password.txt 或啟動日誌
-          </p>
-        </Card.Footer>
       </Card>
     </div>
   );

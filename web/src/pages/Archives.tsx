@@ -224,9 +224,6 @@ export default function Archives() {
       <Card className="border border-line bg-panel">
         <Card.Header>
           <Card.Title className="text-base font-semibold">密碼庫</Card.Title>
-          <Card.Description className="text-xs text-dim">
-            AES-GCM 加密落庫，自動解壓時依成功次數優先嘗試。
-          </Card.Description>
         </Card.Header>
         <Card.Content className="space-y-4">
           <div className="flex flex-wrap gap-2 text-sm">

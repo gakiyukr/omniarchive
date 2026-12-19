@@ -239,9 +239,6 @@ export default function NodesPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-semibold text-main">子節點集群</h1>
-          <p className="mt-0.5 text-xs text-dim">
-            在其他 VPS 上部署子節點負責下載、解壓與 rclone 直傳；子節點透過 HTTPS 主動回連中控，無需開放任何公網埠。
-          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="secondary" size="sm" onPress={() => load()}>
@@ -428,9 +425,7 @@ export default function NodesPage() {
                         ))}
                       </div>
                     ) : (
-                      <p className="mt-1 text-[11px] text-dim">
-                        未綁定 Telegram 帳號——此節點目前僅承接 MediaFire、yt-dlp、直鏈、Telegraph 等外部任務；若要執行 Telegram 下載，請在 Telegram 頁面將獨立帳號指派給本節點。
-                      </p>
+                      <p className="mt-1 text-[11px] text-dim">未綁定</p>
                     )}
                   </div>
 
@@ -557,9 +552,6 @@ export default function NodesPage() {
         <div className="space-y-4">
           {!enrollResult ? (
             <>
-              <p className="text-xs text-dim">
-                填寫目標 VPS 的識別名稱與併發槽位後，系統將產生一條 10 分鐘內有效的一次性安裝指令，直接於目標機器以 root／sudo 貼上執行即可上線。
-              </p>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
                   <label className="text-xs font-medium text-soft">

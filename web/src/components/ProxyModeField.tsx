@@ -55,35 +55,13 @@ export function formatProxyOptionLabel(entry: ExternalProxyEntry): string {
 }
 
 function modeHint(value: ProxyMode, hasProxy: boolean): { text: string; warn: boolean } {
-  if (!hasProxy) {
-    if (value !== "direct") {
-      return {
-        text: "尚未在「設定 → 外部下載代理」新增任何代理，此選項將自動退回本機直連。",
-        warn: true,
-      };
-    }
+  if (!hasProxy && value !== "direct") {
     return {
-      text: "尚未新增外部下載代理；如需使用代理，可至設定頁新增一或多個出口代理。",
-      warn: false,
+      text: "尚未設定外部代理，將退回本機直連。",
+      warn: true,
     };
   }
-  switch (value) {
-    case "resolve_only":
-      return {
-        text: "解析頁面／API 取直鏈時走指定代理，大檔本體切換回伺服器本機直連以節省代理流量。",
-        warn: false,
-      };
-    case "all":
-      return {
-        text: "頁面解析與檔案本體下載全程透過指定代理（完全不影響 Telegram 下載）。",
-        warn: false,
-      };
-    default:
-      return {
-        text: "本次解析與下載皆由伺服器本機直連，不經過任何外部代理。",
-        warn: false,
-      };
-  }
+  return { text: "", warn: false };
 }
 
 export function ProxyModeField({
@@ -196,13 +174,11 @@ export function ProxyModeField({
         )}
       </div>
 
-      <p
-        className={`text-[11px] leading-relaxed ${
-          hint.warn ? "text-amber-500" : "text-dim"
-        }`}
-      >
-        {hint.text}
-      </p>
+      {hint.warn && (
+        <p className="text-[11px] leading-relaxed text-amber-500">
+          {hint.text}
+        </p>
+      )}
     </div>
   );
 }

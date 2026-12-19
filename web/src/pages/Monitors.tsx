@@ -274,9 +274,6 @@ export default function MonitorsPage() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">頻道監聽</h1>
-          <p className="mt-1 text-xs text-dim">
-            定期檢查頻道最新訊息，有新媒體時自動增量下載並上傳至遠端
-          </p>
         </div>
         <div className="flex items-center gap-2">
           <Button size="sm" variant="secondary" isDisabled={busy} onPress={() => load()}>
@@ -433,7 +430,6 @@ export default function MonitorsPage() {
         open={modalOpen}
         onClose={() => !busy && setModalOpen(false)}
         title={editing ? "編輯頻道監聽" : "新增頻道監聽"}
-        subtitle="每次檢查到新媒體訊息會自動建立任務進行下載與上傳"
         size="lg"
         footer={
           <>

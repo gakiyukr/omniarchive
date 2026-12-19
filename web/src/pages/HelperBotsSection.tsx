@@ -126,9 +126,6 @@ export default function HelperBotsSection() {
             Helper Bots 中轉頻道分塊加速池（{bots.filter((b) => b.enabled).length}/{bots.length} 啟用）
           </span>
         </Card.Title>
-        <Card.Description>
-          設定一個私有中轉頻道並將下方 ≥ 2 個輔助 Bot 加入為管理員後，超過門檻大小的大檔會先轉發至中轉頻道，由多 Bot 並行分塊下載後自動刪除中轉訊息（禁止轉發的受限頻道將自動回退原單帳號下載）。
-        </Card.Description>
       </Card.Header>
       <Card.Content className="space-y-4">
         <div className="grid gap-3 rounded-xl border border-line bg-panel2/40 p-3.5 sm:grid-cols-3">

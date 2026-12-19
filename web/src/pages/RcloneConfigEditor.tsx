@@ -444,7 +444,6 @@ function RemoteFormModal({
       open={open}
       onClose={() => !busy && onClose()}
       title={title}
-      subtitle="配置將以 0600 權限原子寫入 rclone.conf 並自動建立 .bak 備份，保存後即時生效"
       size="lg"
       footer={
         <>
@@ -465,14 +464,7 @@ function RemoteFormModal({
         )}
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field
-            label="Remote 名稱 *"
-            hint={
-              mode === "edit"
-                ? "僅允許英數、底線、點與連字號；若改名且為預設目標將同步更新"
-                : "例如 R2、gdrive、pikpak（不可用 '-' 開頭）"
-            }
-          >
+          <Field label="Remote 名稱 *">
             <input
               className={inputClass}
               placeholder="例如 R2"
@@ -481,7 +473,7 @@ function RemoteFormModal({
             />
           </Field>
 
-          <Field label="雲端類型模板" hint={template.description}>
+          <Field label="雲端類型模板">
             <CustomSelect
               value={templateId}
               onValueChange={handleTemplateChange}
@@ -491,7 +483,7 @@ function RemoteFormModal({
         </div>
 
         {template.id === "custom" && (
-          <Field label="rclone 後端類型（type）*" hint="與 rclone 官方後端名稱一致，如 dropbox、smb、crypt、union">
+          <Field label="rclone 後端類型（type）*">
             <input
               className={inputClass}
               placeholder="例如 dropbox"
@@ -567,10 +559,9 @@ function RemoteFormModal({
                           setObscureFlags((prev) => ({ ...prev, [tf.key]: v === true }))
                         }
                       />
-                      <span>透過 rclone obscure 自動混淆密碼（若貼入已混淆字串請取消勾選）</span>
+                      <span>透過 rclone obscure 自動混淆密碼</span>
                     </label>
                   )}
-                  {tf.hint && <p className="text-[11px] text-dim">{tf.hint}</p>}
                 </div>
               );
             })}
@@ -580,12 +571,7 @@ function RemoteFormModal({
         {/* 自訂額外 Key-Value 參數區（支援任何進階或非模板內鍵） */}
         <div className="space-y-2 rounded-lg border border-line bg-panel2/30 p-3">
           <div className="flex items-center justify-between">
-            <div>
-              <div className="text-xs font-medium text-soft">進階／自訂參數</div>
-              <p className="text-[11px] text-dim">
-                可自由增減 rclone 支援的任意鍵值對（例如 chunk_size、upload_cutoff、force_path_style）。
-              </p>
-            </div>
+            <div className="text-xs font-medium text-soft">進階／自訂參數</div>
             <Button size="sm" variant="secondary" onPress={addExtra}>
               <Plus className="h-3.5 w-3.5" />
               <span>新增參數</span>
@@ -705,7 +691,7 @@ function RawIniModal({
       open={open}
       onClose={() => !saving && onClose()}
       title="編輯原始 rclone.conf（INI 模式）"
-      subtitle={configPath || "直接編輯完整 INI 內容，適合批次貼入 OAuth Token 或多組配置"}
+      subtitle={configPath || undefined}
       size="xl"
       footer={
         <>

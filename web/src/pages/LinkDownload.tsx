@@ -685,12 +685,7 @@ export default function LinkDownload({
 
   return (
     <div className="space-y-4">
-      <p className="text-xs leading-relaxed text-dim">
-        貼上 t.me 連結（如 https://t.me/example_channel/1001），解析後由你勾選要下載的內容——
-        程式不會自行決定下訊息、評論區還是壓縮包。
-      </p>
-
-      <Field label="Telegram 連結" hint="支援訊息連結、頻道帖連結與單條評論連結">
+      <Field label="Telegram 連結">
         <div className="flex gap-2">
           <input
             className={inputClass}
@@ -942,10 +937,7 @@ export default function LinkDownload({
               )}
           </div>
 
-          <Field
-            label="保存資料夾名"
-            hint="本機與雲端使用同一個資料夾名；自動上傳時必填，避免檔案直接散落在目標根目錄"
-          >
+          <Field label="保存資料夾名">
             <input
               className={inputClass}
               placeholder="如 example_channel-1001"

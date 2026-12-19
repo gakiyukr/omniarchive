@@ -118,9 +118,6 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
       <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-2">
         <div>
           <Card.Title className="text-sm font-medium">上傳目標（預設）</Card.Title>
-          <Card.Description className="text-xs text-dim">
-            選擇下方已設定的 rclone Remote 作為新任務與補上傳的預設目標；支援可視化瀏覽遠端目錄與跨 Remote 互傳。
-          </Card.Description>
         </div>
         <Button
           variant="secondary"
@@ -185,7 +182,6 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
         open={transferOpen}
         onClose={() => setTransferOpen(false)}
         title="Rclone 跨雲互傳（remote → remote）"
-        subtitle="直接以 rclone copy 在兩個遠端儲存之間複製檔案，不經 Telegram 也不佔用磁碟空間。"
         footer={
           <>
             <button
@@ -240,10 +236,7 @@ function UploadTargetSettings({ reloadKey }: { reloadKey: number }) {
             </button>
           </div>
         </Field>
-        <Field
-          label="檔名正則過濾（選填，對應 rclone --include-from / 正則篩選）"
-          hint="留空代表複製來源目錄內全部檔案"
-        >
+        <Field label="檔名正則過濾（選填）">
           <input
             className={inputClass}
             value={transferFilter}

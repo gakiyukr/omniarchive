@@ -604,7 +604,6 @@ export default function TaskDetailModal({
         if (!busy) setRetryPwOpen(false);
       }}
       title={`換密碼重試解壓：任務 #${d?.id ?? ""}`}
-      subtitle="已下載完成的本機檔案會完整保留，僅重跑解壓失敗的項目並接續上傳，絕不重新下載。"
       size="lg"
       zIndex={70}
       footer={

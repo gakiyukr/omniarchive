@@ -134,7 +134,6 @@ export default function TasksPage() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">任務</h1>
-          <p className="mt-1 text-xs text-dim">掃描、下載與上傳任務的執行佇列</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button

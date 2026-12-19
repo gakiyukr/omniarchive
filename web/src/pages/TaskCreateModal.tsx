@@ -33,7 +33,6 @@ export default function TaskCreateModal({
       open={open}
       onClose={onClose}
       title="新增任務"
-      subtitle="從 Telegram 訊息、Telegraph 或外部下載源建立下載任務；任務由調度器自動分派執行。"
       size="lg"
       footer={
         <>
