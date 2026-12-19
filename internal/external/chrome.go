@@ -549,11 +549,14 @@ func (s *chromeSession) WithPage(ctx context.Context, pageURL string, readySelec
 	tabCtx, closeTab := chromedp.NewContext(s.rootCtx)
 	defer closeTab()
 
-	// 分頁的首次 Do 只建立分頁，不綁定瀏覽器壽命，因此可以套用逾時；
-	// 逾時必須從分頁 context 衍生，chromedp 靠 context 值找到目標分頁
-	openCtx, cancelOpen := bindTabContextWithDeadline(ctx, tabCtx, time.Now().Add(chromeTabOpenTimeout))
-	err := chromedp.Do(openCtx)
-	cancelOpen()
+	// 分頁的首次 Do 會以傳入的 context 啟動 c.Target.run 訊息循環，
+	// 絕不可傳入隨即取消的子 context（否則 cancelOpen 會立刻殺死整個分頁的 CDP 讀取協程）；
+	// 必須傳 tabCtx 本身，並以獨立計時器與 AfterFunc 在逾時／取消時關閉分頁。
+	openTimer := time.AfterFunc(chromeTabOpenTimeout, closeTab)
+	stopCancel := context.AfterFunc(ctx, closeTab)
+	err := chromedp.Do(tabCtx)
+	openTimer.Stop()
+	stopCancel()
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
