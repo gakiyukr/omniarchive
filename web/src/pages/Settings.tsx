@@ -511,7 +511,6 @@ export default function SettingsPage() {
         const timeout = parseIntStrict(draft.mediafire_browser_timeout_sec, "頁面就緒逾時");
         if (timeout === null) return;
         payload["mediafire.engine"] = draft.mediafire_engine;
-        payload["mediafire.chrome_mode"] = draft.mediafire_chrome_mode;
         payload["mediafire.chrome_path"] = draft.mediafire_chrome_path.trim();
         payload["mediafire.browser_timeout_sec"] = timeout;
         break;
@@ -1297,8 +1296,8 @@ export default function SettingsPage() {
 
                   <div className="grid gap-x-6 gap-y-5 md:grid-cols-2">
                     <SettingField
-                      label="下載引擎"
-                      hint="chrome：一律以瀏覽器下載；auto：先以 HTTP，遇到人機驗證或取不到直鏈才改用瀏覽器；http：僅 HTTP，遇到驗證會失敗。"
+                      label="預設下載引擎"
+                      hint="新增 MediaFire 任務時的預設選項；建立任務時仍可逐次切換引擎、Chrome 下載方式與代理模式。"
                     >
                       <CustomSelect
                         value={draft.mediafire_engine}
@@ -1308,36 +1307,6 @@ export default function SettingsPage() {
                           { value: "auto", label: "自動（HTTP 失敗才改用 Chrome）" },
                           { value: "http", label: "僅 HTTP（不使用瀏覽器）" },
                         ]}
-                      />
-                    </SettingField>
-
-                    <SettingField
-                      label="下載方式"
-                      hint={
-                        draft.mediafire_chrome_mode === "hybrid"
-                          ? "Chrome 開啟頁面取得直鏈、Cookie 與 UA 後交由 HTTP 下載（保留斷點續傳，可省代理流量）；直鏈被拒時自動改由 Chrome 直接下載。"
-                          : "由 Chrome 直接下載整個檔案。注意：搭配「僅解析走代理」時等同全程走代理；要省代理流量請改用「HTTP 下載」。"
-                      }
-                    >
-                      <CustomSelect
-                        value={draft.mediafire_chrome_mode}
-                        onValueChange={(v) => setDraft({ ...draft, mediafire_chrome_mode: v })}
-                        disabled={draft.mediafire_engine === "http"}
-                        options={[
-                          { value: "browser", label: "Chrome 直接下載（最穩）" },
-                          { value: "hybrid", label: "Chrome 取直鏈後 HTTP 下載（省代理流量）" },
-                        ]}
-                      />
-                    </SettingField>
-
-                    <SettingField
-                      label="Chrome 執行檔路徑"
-                      hint="留空自動偵測系統上的 Chrome／Chromium；自動偵測不到時填入完整路徑。"
-                    >
-                      <Input
-                        value={draft.mediafire_chrome_path}
-                        onChange={(e) => setDraft({ ...draft, mediafire_chrome_path: e.target.value })}
-                        placeholder="/usr/bin/chromium"
                       />
                     </SettingField>
 
@@ -1353,6 +1322,19 @@ export default function SettingsPage() {
                         }
                       />
                     </SettingField>
+
+                    <div className="md:col-span-2">
+                      <SettingField
+                        label="Chrome 執行檔路徑"
+                        hint="留空自動偵測系統上的 Chrome／Chromium；自動偵測不到時填入完整路徑，或使用上方一鍵安裝。"
+                      >
+                        <Input
+                          value={draft.mediafire_chrome_path}
+                          onChange={(e) => setDraft({ ...draft, mediafire_chrome_path: e.target.value })}
+                          placeholder="/usr/bin/chromium"
+                        />
+                      </SettingField>
+                    </div>
                   </div>
 
                   <div className="space-y-3 rounded-xl border border-line bg-panel2/30 p-4">

@@ -109,9 +109,12 @@ type Config struct {
 	// 外部下載源參數（yt-dlp / HTTP 直鏈 / MediaFire / Telegraph / Aria2）
 	// ProxyMode 控制本次任務是否使用外部下載代理：direct（預設直連）| resolve_only（僅解析走代理）| all（全程走代理）
 	// ProxyID 指定使用哪一個已配置的外部代理（留空時於非直連模式下回退第一個代理）
-	ProxyMode    string            `json:"proxy_mode,omitempty"`
-	ProxyID      string            `json:"proxy_id,omitempty"`
-	YtdlpFormat  string            `json:"ytdlp_format,omitempty"`
+	// MediaFireEngine / MediaFireChromeMode 允許逐任務指定下載引擎（chrome / auto / http）與 Chrome 下載方式（browser / hybrid）
+	ProxyMode           string            `json:"proxy_mode,omitempty"`
+	ProxyID             string            `json:"proxy_id,omitempty"`
+	MediaFireEngine     string            `json:"mediafire_engine,omitempty"`
+	MediaFireChromeMode string            `json:"mediafire_chrome_mode,omitempty"`
+	YtdlpFormat         string            `json:"ytdlp_format,omitempty"`
 	ExtractAudio bool              `json:"extract_audio,omitempty"`
 	AudioFormat  string            `json:"audio_format,omitempty"`
 	YtdlpArgs    []string          `json:"ytdlp_args,omitempty"`

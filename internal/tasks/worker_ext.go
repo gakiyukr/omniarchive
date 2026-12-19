@@ -336,7 +336,7 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item, b
 			}
 		}
 		partPath := filepath.Join(w.partDir(t.ID), fmt.Sprintf("mf-%d.part", item.ID))
-		mfSettings := w.mediaFireSettings(ctx)
+		mfSettings := w.mediaFireSettingsForTask(ctx, t.Config)
 		req := external.MediaFireDownloadRequest{
 			PageURL:       item.SourceURL,
 			PartPath:      partPath,
@@ -678,16 +678,31 @@ func (w *Worker) mediaFireSettings(ctx context.Context) external.MediaFireBrowse
 	)
 }
 
-// mediaFireBrowser 依全域設定與任務的解析代理建立 MediaFire 用的瀏覽器工作階段；
+// mediaFireSettingsForTask 合併全域 Chrome 環境設定與單一任務的下載引擎／下載方式覆寫。
+// 若任務未顯式指定 ChromeMode 且代理模式為 resolve_only（僅解析走代理、下載轉直連），
+// 自動改用 hybrid 模式使省代理流量的意圖直接生效。
+func (w *Worker) mediaFireSettingsForTask(ctx context.Context, cfg Config) external.MediaFireBrowserSettings {
+	s := w.mediaFireSettings(ctx)
+	if eng := external.NormalizeMediaFireEngine(cfg.MediaFireEngine); eng != "" {
+		s.Engine = eng
+	}
+	if mode := strings.ToLower(strings.TrimSpace(cfg.MediaFireChromeMode)); mode == external.MediaFireChromeModeBrowser || mode == external.MediaFireChromeModeHybrid {
+		s.ChromeMode = mode
+	} else if strings.EqualFold(strings.TrimSpace(cfg.ProxyMode), ProxyModeResolveOnly) {
+		s.ChromeMode = external.MediaFireChromeModeHybrid
+	}
+	return s
+}
+
+// mediaFireBrowser 依任務有效設定與解析代理建立 MediaFire 用的瀏覽器工作階段；
 // 引擎為 http 或任務不是 MediaFire 時回傳 nil。
-// 瀏覽器的代理在啟動後無法變更，因此以任務開始時的解析代理為準：
-// 「僅解析走代理」在瀏覽器直接下載時等同全程走代理。
+// 瀏覽器的代理在啟動後無法變更，因此以任務開始時的解析代理為準。
 func (w *Worker) mediaFireBrowser(ctx context.Context, t *Task) *external.LazyBrowserSession {
 	if t.Type != TypeMediaFire {
 		return nil
 	}
 	resolveProxy, _ := w.resolveTaskProxy(ctx, t.Config)
-	return w.mediaFireSettings(ctx).NewBrowser(resolveProxy, w.tempDir)
+	return w.mediaFireSettingsForTask(ctx, t.Config).NewBrowser(resolveProxy, w.tempDir)
 }
 
 // recordMediaFireStageEvent 將 MediaFire 下載引擎的階段切換寫入 events 表，

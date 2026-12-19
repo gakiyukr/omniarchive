@@ -17,6 +17,8 @@ import {
 import {
   CONFLICT_POLICY_LABELS,
   formatPeerSource,
+  MEDIAFIRE_CHROME_MODE_LABELS,
+  MEDIAFIRE_ENGINE_LABELS,
   mediaTypeLabel,
   PASSWORD_MODE_LABELS,
   phaseLabel,
@@ -44,6 +46,12 @@ function fmtConfigValue(
   }
   if (key === "proxy_id" && typeof v === "string") {
     return proxyNames[v] ?? v;
+  }
+  if (key === "mediafire_engine" && typeof v === "string") {
+    return MEDIAFIRE_ENGINE_LABELS[v] ?? v;
+  }
+  if (key === "mediafire_chrome_mode" && typeof v === "string") {
+    return MEDIAFIRE_CHROME_MODE_LABELS[v] ?? v;
   }
   if (key === "conflict_policy" && typeof v === "string") {
     return CONFLICT_POLICY_LABELS[v] ?? v;

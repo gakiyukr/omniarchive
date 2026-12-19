@@ -59,9 +59,17 @@ export default function MediaFireDownload({
   const [resolving, setResolving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  // 全域的 MediaFire 下載引擎設定（設定 → MediaFire），用來提示代理會如何被使用
+  // 本次任務的 MediaFire 下載引擎與 Chrome 下載方式（初始從設定頁帶入預設值，可逐任務獨立調整）
   const [engine, setEngine] = useState("chrome");
   const [chromeMode, setChromeMode] = useState("browser");
+
+  const handleProxyModeChange = (next: ProxyMode) => {
+    setProxyMode(next);
+    // 選「僅解析走代理，下載轉直連」時自動切為取直鏈後 HTTP 下載，使省代理流量自然生效
+    if (next === "resolve_only") {
+      setChromeMode("hybrid");
+    }
+  };
 
   useEffect(() => {
     api
@@ -84,12 +92,14 @@ export default function MediaFireDownload({
         setHasDefaultTarget(hasDef);
         if (!hasDef) setUploadChoice("none");
         setEngine(s.external?.mediafire_engine || "chrome");
-        setChromeMode(s.external?.mediafire_chrome_mode || "browser");
         const list = parseProxiesFromSettings(s);
         setProxies(list);
         if (list.length > 0) {
           setProxyID(list[0].id);
           setProxyMode("resolve_only");
+          setChromeMode("hybrid");
+        } else {
+          setChromeMode(s.external?.mediafire_chrome_mode || "browser");
         }
       })
       .catch(() => {
@@ -117,6 +127,7 @@ export default function MediaFireDownload({
         url: raw,
         proxy_mode: proxyMode,
         proxy_id: proxyMode === "direct" ? "" : proxyID,
+        engine,
       });
       const items = res.items ?? [];
       setResolved({ ...res, items });
@@ -181,6 +192,8 @@ export default function MediaFireDownload({
       extract,
       proxy_mode: proxyMode,
       proxy_id: proxyMode === "direct" ? "" : proxyID,
+      mediafire_engine: engine,
+      ...(engine !== "http" ? { mediafire_chrome_mode: chromeMode } : {}),
     };
 
     if (uploadChoice === "none") {
@@ -226,9 +239,7 @@ export default function MediaFireDownload({
         支援 MediaFire 單檔（<code className="rounded bg-panel2 px-1">/file/...</code>）、資料夾（
         <code className="rounded bg-panel2 px-1">/folder/...</code>）以及瀏覽器取得的{" "}
         <code className="rounded bg-panel2 px-1">download*.mediafire.com</code>{" "}
-        {
-          "直鏈；遇到 Cloudflare 驗證時預設由 Chrome 自動通過（可於「設定 → MediaFire」調整），也可改以出口代理避開，再於下方選擇本次代理模式。"
-        }
+        直鏈；本次任務的下載引擎、下載方式與出口代理皆可直接於下方獨立選擇。
       </p>
 
       <Field
@@ -249,41 +260,59 @@ export default function MediaFireDownload({
 
       <ProxyModeField
         value={proxyMode}
-        onChange={setProxyMode}
+        onChange={handleProxyModeChange}
         proxies={proxies}
         proxyID={proxyID}
         onProxyIDChange={setProxyID}
       />
 
-      <div className="rounded-lg border border-line bg-panel2/40 px-3 py-2 text-[11px] leading-relaxed text-dim">
-        {"下載引擎："}
-        <span className="font-medium text-soft">
-          {engine === "auto"
-            ? "自動（先以 HTTP 下載，失敗才改用 Chrome）"
-            : engine === "http"
-              ? "僅 HTTP"
-              : "Chrome"}
-        </span>
-        {engine === "http" ? (
-          "。遇到 Cloudflare 人機驗證時會失敗，可改用 Chrome 通過。"
-        ) : (
-          chromeMode !== "hybrid" &&
-          proxyMode !== "direct" && (
-            <>
-              {"。目前由 Chrome 直接下載，無法只讓解析走代理——"}
-              <span className="font-medium text-soft">本次的流量會全程經過所選代理</span>
-              {"；要省代理流量可改用「Chrome 取直鏈後 HTTP 下載」。"}
-            </>
-          )
-        )}
-        {" "}
-        <button
-          type="button"
-          className="text-primary underline hover:text-btn-hover"
-          onClick={() => navigatePath("/settings/mediafire")}
-        >
-          前往設定
-        </button>
+      <div className="space-y-1.5">
+        <div className={`grid gap-3 ${engine !== "http" ? "sm:grid-cols-2" : ""}`}>
+          <div className="min-w-0 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-main">本次下載引擎</label>
+              <button
+                type="button"
+                className="text-[11px] text-dim hover:text-main hover:underline"
+                onClick={() => navigatePath("/settings/mediafire")}
+              >
+                設定 Chrome
+              </button>
+            </div>
+            <CustomSelect
+              value={engine}
+              onValueChange={setEngine}
+              options={[
+                { value: "chrome", label: "Chrome 瀏覽器" },
+                { value: "auto", label: "自動（HTTP 失敗切 Chrome）" },
+                { value: "http", label: "僅 HTTP（不用瀏覽器）" },
+              ]}
+            />
+          </div>
+
+          {engine !== "http" && (
+            <div className="min-w-0 space-y-1.5">
+              <label className="block text-xs font-medium text-main">Chrome 下載方式</label>
+              <CustomSelect
+                value={chromeMode}
+                onValueChange={setChromeMode}
+                options={[
+                  { value: "hybrid", label: "取直鏈後 HTTP 下載（省代理流量／可續傳）" },
+                  { value: "browser", label: "Chrome 直接下載（最穩）" },
+                ]}
+              />
+            </div>
+          )}
+        </div>
+        <p className="text-[11px] leading-relaxed text-dim">
+          {engine === "http"
+            ? "僅以 HTTP 請求解析與下載，不啟動瀏覽器；若遇人機驗證請切換為 Chrome 或自動。"
+            : chromeMode === "hybrid"
+              ? "由 Chrome 取得直鏈、Cookie 與 UA 後交由 HTTP 續傳下載（選「僅解析走代理」時大檔改走本機直連）；直鏈被拒時自動改由 Chrome 直接下載。"
+              : proxyMode === "resolve_only"
+                ? "注意：Chrome 直接下載無法在下載階段切換出口，實際檔案流量仍會經過所選代理；若要省代理流量請選「取直鏈後 HTTP 下載」。"
+                : "由 Chrome 瀏覽器直接下載整個檔案，穩定度最高。"}
+        </p>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

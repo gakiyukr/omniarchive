@@ -167,6 +167,7 @@ func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) 
 		URLs      []string `json:"urls"`
 		ProxyMode string   `json:"proxy_mode"`
 		ProxyID   string   `json:"proxy_id"`
+		Engine    string   `json:"engine"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
@@ -174,6 +175,11 @@ func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) 
 	}
 	if !tasks.ValidProxyMode(req.ProxyMode) {
 		writeError(w, http.StatusBadRequest, "INVALID", "無效的代理模式（支援 direct / resolve_only / all）")
+		return
+	}
+	engineOverride := strings.TrimSpace(req.Engine)
+	if engineOverride != "" && external.NormalizeMediaFireEngine(engineOverride) == "" {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的 MediaFire 下載引擎（支援 chrome / auto / http）")
 		return
 	}
 	var rawList []string
@@ -198,10 +204,14 @@ func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
 		return
 	}
-	mfOpt, closeBrowser := s.mediaFireResolveOptions(r, extProxy)
+	mfSettings := s.mediaFireSettings(r.Context())
+	if eng := external.NormalizeMediaFireEngine(engineOverride); eng != "" {
+		mfSettings.Engine = eng
+	}
+	mfOpt, closeBrowser := s.mediaFireResolveOptionsWithSettings(mfSettings, extProxy)
 	defer closeBrowser()
 	// 以瀏覽器解析時需容納 Chrome 啟動與頁面就緒，請求逾時跟著放寬
-	rctx, cancel := context.WithTimeout(r.Context(), s.mediaFireSettings(r.Context()).ResolveTimeout(30*time.Second))
+	rctx, cancel := context.WithTimeout(r.Context(), mfSettings.ResolveTimeout(30*time.Second))
 	defer cancel()
 	res, err := external.ResolveMediaFireMany(rctx, rawList, mfOpt)
 	if err != nil {
@@ -214,7 +224,10 @@ func (s *Server) handleMediaFireResolve(w http.ResponseWriter, r *http.Request) 
 // mediaFireResolveOptions 組裝預覽與建任務共用的 MediaFire 解析選項；引擎啟用瀏覽器時
 // 一併建立工作階段，並回傳必須於請求結束時呼叫的清理函式。
 func (s *Server) mediaFireResolveOptions(r *http.Request, proxyURL string) (external.MediaFireOptions, func()) {
-	settings := s.mediaFireSettings(r.Context())
+	return s.mediaFireResolveOptionsWithSettings(s.mediaFireSettings(r.Context()), proxyURL)
+}
+
+func (s *Server) mediaFireResolveOptionsWithSettings(settings external.MediaFireBrowserSettings, proxyURL string) (external.MediaFireOptions, func()) {
 	opt := external.MediaFireOptions{
 		ProxyURL: proxyURL,
 		Engine:   settings.Engine,
@@ -243,9 +256,11 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 		SaveMetadata     bool                 `json:"save_metadata"`
 		ConflictPolicy   string               `json:"conflict_policy"`
 		FilenameTemplate string               `json:"filename_template"`
-		ProxyMode        string               `json:"proxy_mode"`
-		ProxyID          string               `json:"proxy_id"`
-		YtdlpFormat      string               `json:"ytdlp_format"`
+		ProxyMode           string               `json:"proxy_mode"`
+		ProxyID             string               `json:"proxy_id"`
+		MediaFireEngine     string               `json:"mediafire_engine"`
+		MediaFireChromeMode string               `json:"mediafire_chrome_mode"`
+		YtdlpFormat         string               `json:"ytdlp_format"`
 		ExtractAudio     bool                 `json:"extract_audio"`
 		AudioFormat      string               `json:"audio_format"`
 		YtdlpArgs        []string             `json:"ytdlp_args"`
@@ -270,9 +285,23 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	mfEngine := strings.TrimSpace(req.MediaFireEngine)
+	if mfEngine != "" && external.NormalizeMediaFireEngine(mfEngine) == "" {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的 MediaFire 下載引擎（支援 chrome / auto / http）")
+		return
+	}
+	mfChromeMode := strings.ToLower(strings.TrimSpace(req.MediaFireChromeMode))
+	if mfChromeMode != "" && mfChromeMode != external.MediaFireChromeModeBrowser && mfChromeMode != external.MediaFireChromeModeHybrid {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效的 Chrome 下載方式（支援 browser / hybrid）")
+		return
+	}
 	// MediaFire 任務：若使用者直接送入資料夾或未展開連結，自動展開為具體單檔項目清單
 	if req.Type == string(tasks.TypeMediaFire) {
-		mfOpt, closeBrowser := s.mediaFireResolveOptions(r, extProxy)
+		mfSettings := s.mediaFireSettings(r.Context())
+		if eng := external.NormalizeMediaFireEngine(mfEngine); eng != "" {
+			mfSettings.Engine = eng
+		}
+		mfOpt, closeBrowser := s.mediaFireResolveOptionsWithSettings(mfSettings, extProxy)
 		defer closeBrowser()
 		expanded := make([]tasks.ExternalItem, 0, len(req.URLs))
 		for _, it := range req.URLs {
@@ -286,7 +315,7 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 				return
 			}
 			if kind == "folder" || kind == "auto" || len(keys) > 1 {
-				rctx, cancel := context.WithTimeout(r.Context(), s.mediaFireSettings(r.Context()).ResolveTimeout(30*time.Second))
+				rctx, cancel := context.WithTimeout(r.Context(), mfSettings.ResolveTimeout(30*time.Second))
 				res, err := external.ResolveMediaFire(rctx, u, mfOpt)
 				cancel()
 				if err != nil {
@@ -332,9 +361,11 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 			SaveMetadata:     req.SaveMetadata,
 			ConflictPolicy:   req.ConflictPolicy,
 			FilenameTemplate: req.FilenameTemplate,
-			ProxyMode:        strings.TrimSpace(req.ProxyMode),
-			ProxyID:          strings.TrimSpace(req.ProxyID),
-			YtdlpFormat:      req.YtdlpFormat,
+			ProxyMode:           strings.TrimSpace(req.ProxyMode),
+			ProxyID:             strings.TrimSpace(req.ProxyID),
+			MediaFireEngine:     external.NormalizeMediaFireEngine(mfEngine),
+			MediaFireChromeMode: mfChromeMode,
+			YtdlpFormat:         req.YtdlpFormat,
 			ExtractAudio:     req.ExtractAudio,
 			AudioFormat:      req.AudioFormat,
 			YtdlpArgs:        req.YtdlpArgs,

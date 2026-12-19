@@ -75,6 +75,8 @@ export const TASK_CONFIG_LABELS: Record<string, string> = {
   transfer_filter: "互傳過濾規則",
   proxy_mode: "代理模式",
   proxy_id: "選用代理",
+  mediafire_engine: "MediaFire 下載引擎",
+  mediafire_chrome_mode: "Chrome 下載方式",
   ytdlp_format: "下載格式",
   extract_audio: "僅抽取音訊",
   audio_format: "音訊格式",
@@ -143,6 +145,17 @@ export const PROXY_MODE_SHORT_LABELS: Record<string, string> = {
   direct: "直連（不走代理）",
   resolve_only: "僅解析走代理，下載轉直連",
   all: "解析與下載全程走代理",
+};
+
+export const MEDIAFIRE_ENGINE_LABELS: Record<string, string> = {
+  chrome: "Chrome 瀏覽器",
+  auto: "自動（HTTP 優先）",
+  http: "僅 HTTP",
+};
+
+export const MEDIAFIRE_CHROME_MODE_LABELS: Record<string, string> = {
+  browser: "Chrome 直接下載",
+  hybrid: "取直鏈後 HTTP 下載",
 };
 
 export const CONFLICT_POLICY_LABELS: Record<string, string> = {
