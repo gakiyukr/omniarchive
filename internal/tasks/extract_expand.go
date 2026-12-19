@@ -120,13 +120,13 @@ func (s *Service) ExpandExtractedItems(ctx context.Context, parent Item, extract
 	return len(entries), nil
 }
 
-// RegisterExtractedFiles 將純解壓（不自動上傳）產出的所有實體檔案登記入 files 表，
-// 使「本地檔案管理」頁能直接檢視、單獨選擇上傳或清理每一個解壓檔案。
+// RegisterExtractedFiles 將純解壓（不自動上傳）或超大規模壓縮包產出的所有實體檔案全數登記入 files 表，
+// 使「本地檔案管理」頁能直接檢視、單獨選擇上傳或清理每一個解壓檔案（不設檔案數量上限）。
 func (s *Service) RegisterExtractedFiles(ctx context.Context, parent Item, extractDir string) (int, error) {
 	if strings.TrimSpace(extractDir) == "" {
 		return 0, nil
 	}
-	entries, err := collectExtractedEntries(extractDir, MaxExpandedUploadItems)
+	entries, err := collectExtractedEntries(extractDir, 0)
 	if err != nil || len(entries) == 0 {
 		return 0, err
 	}

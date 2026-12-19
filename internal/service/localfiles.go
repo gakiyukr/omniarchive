@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,37 +101,34 @@ type LocalFileList struct {
 }
 
 // List 列出 files 表登記的本地檔案與 task_items.extracted_dir 的解壓
-// 產物目錄（含存在性與可否清理）。
+// 產物目錄（含存在性與可否清理）。呼叫前會自動執行 SyncDiskFiles，
+// 將磁碟上尚未入庫的解壓檔、失敗殘檔與 .part 暫存檔自動補登至 files 表。
 // folder 非空時只回傳該資料夾（相對於 files_dir 的第一層目錄名）。
 func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileList, error) {
-	inUsePaths, err := s.activeTaskPaths(ctx)
+	inUsePaths, activeTaskIDs, err := s.activeTaskUsage(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// 先將磁碟上已落盤卻未入庫的檔案（含解壓殘留、任務失敗半成品、.part 暫存檔）補登進 files 表，
+	// 讓使用者能在「本地檔案」頁完整看見並手動刪除，不再產生無法清理的幽靈磁碟佔用。
+	if syncErr := s.syncDiskFiles(ctx, activeTaskIDs); syncErr != nil && s.log != nil {
+		s.log.Warn("同步磁碟未入庫檔案失敗（不影響已入庫項目顯示）", "error", syncErr)
 	}
 	out := &LocalFileList{Items: []LocalFile{}}
 	folderSet := map[string]bool{}
 	registeredDirs := map[string]bool{}
 	taskFolderCache := map[int64]string{}
 
-	// lookupTaskFolder 為解壓入庫檔案（media_key = extracted:<taskID>:<parentID>:<seq>）推導歸屬資料夾名，
-	// 讓解壓出來的檔案與原壓縮包同屬任務的 dest_name 資料夾，不再全部擠進「其他」。
-	lookupTaskFolder := func(mediaKey string) string {
-		if !strings.HasPrefix(mediaKey, "extracted:") {
-			return ""
-		}
-		parts := strings.Split(mediaKey, ":")
-		if len(parts) < 3 {
-			return "解壓產物"
-		}
-		taskID, err := strconv.ParseInt(parts[1], 10, 64)
-		if err != nil || taskID <= 0 {
-			return "解壓產物"
+	// lookupTaskFolderByID 依任務 ID 推導歸屬資料夾名（dest_name > remote_folder > 預設名稱）。
+	lookupTaskFolderByID := func(taskID int64, fallback string) string {
+		if taskID <= 0 {
+			return fallback
 		}
 		if cached, ok := taskFolderCache[taskID]; ok {
 			return cached
 		}
 		var cfgRaw string
-		folderName := "解壓產物"
+		folderName := fallback
 		if qerr := s.db.QueryRowContext(ctx, "SELECT COALESCE(config,'{}') FROM tasks WHERE id = ?", taskID).Scan(&cfgRaw); qerr == nil {
 			var cfg struct {
 				DestName     string `json:"dest_name"`
@@ -145,6 +144,23 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 		}
 		taskFolderCache[taskID] = folderName
 		return folderName
+	}
+
+	// lookupTaskFolder 為解壓入庫檔案（media_key = extracted:<taskID>:<parentID>:<seq>）推導歸屬資料夾名，
+	// 讓解壓出來的檔案與原壓縮包同屬任務的 dest_name 資料夾，不再全部擠進「其他」。
+	lookupTaskFolder := func(mediaKey string) string {
+		if !strings.HasPrefix(mediaKey, "extracted:") {
+			return ""
+		}
+		parts := strings.Split(mediaKey, ":")
+		if len(parts) < 3 {
+			return "解壓產物"
+		}
+		taskID, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || taskID <= 0 {
+			return "解壓產物"
+		}
+		return lookupTaskFolderByID(taskID, "解壓產物")
 	}
 
 	// record 統一處理資料夾推導、folder 過濾、未上傳資格與統計。
@@ -233,7 +249,7 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 			f.UploadStatus = "none"
 		}
 		_, _, safeErr := s.safeLocalPath(f.EffectivePath)
-		inUse := f.EffectivePath != "" && inUsePaths[filepath.Clean(f.EffectivePath)]
+		inUse := f.EffectivePath != "" && (inUsePaths[filepath.Clean(f.EffectivePath)] || s.isPathUnderActiveTaskRoot(f.EffectivePath, activeTaskIDs))
 		switch {
 		case inUse:
 			f.Reason = "進行中任務正在使用該檔案"
@@ -280,6 +296,11 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 			}
 			if f.Folder == "" {
 				f.Folder = lookupTaskFolder(f.MediaKey)
+			}
+		} else if f.Folder == "" && f.EffectivePath != "" {
+			if taskID, isExtract := s.extractTaskIDOfPath(f.EffectivePath); isExtract {
+				registeredDirs[filepath.Clean(filepath.Dir(f.EffectivePath))] = true
+				f.Folder = lookupTaskFolderByID(taskID, "解壓產物")
 			}
 		}
 		record(f, pf.inUse, pf.safeErr)
@@ -371,23 +392,40 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 	return out, nil
 }
 
-// activeTaskPaths 回傳所有進行中任務所引用的本地檔案與解壓目錄路徑集合，
-// 避免清理誤刪使用中產物。
-func (s *LocalFileService) activeTaskPaths(ctx context.Context) (map[string]bool, error) {
+// activeTaskUsage 回傳所有進行中任務所引用的本地檔案／解壓目錄路徑集合，
+// 以及進行中任務 ID 集合（用於保護正在下載或解壓中的 tmp/<task_id> 與 extract/<task_id> 目錄）。
+func (s *LocalFileService) activeTaskUsage(ctx context.Context) (map[string]bool, map[int64]bool, error) {
+	activeIDs := make(map[int64]bool)
+	idRows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM tasks WHERE status IN ('pending','scanning','downloading','extracting','uploading')`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("查詢進行中任務失敗: %w", err)
+	}
+	for idRows.Next() {
+		var id int64
+		if scanErr := idRows.Scan(&id); scanErr == nil {
+			activeIDs[id] = true
+		}
+	}
+	_ = idRows.Close()
+	if err := idRows.Err(); err != nil {
+		return nil, nil, err
+	}
+
 	rows, err := s.db.QueryContext(ctx, `SELECT COALESCE(ti.local_path,''), COALESCE(ti.extracted_dir,'')
 		FROM task_items ti
 		JOIN tasks t ON t.id = ti.task_id
 		WHERE t.status IN ('pending','scanning','downloading','extracting','uploading')
 		  AND (COALESCE(ti.local_path, '') <> '' OR COALESCE(ti.extracted_dir, '') <> '')`)
 	if err != nil {
-		return nil, fmt.Errorf("查詢進行中任務檔案失敗: %w", err)
+		return nil, nil, fmt.Errorf("查詢進行中任務檔案失敗: %w", err)
 	}
 	defer rows.Close()
 	paths := make(map[string]bool)
 	for rows.Next() {
 		var localPath, extractedDir string
 		if err := rows.Scan(&localPath, &extractedDir); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if localPath != "" {
 			paths[filepath.Clean(localPath)] = true
@@ -396,7 +434,204 @@ func (s *LocalFileService) activeTaskPaths(ctx context.Context) (map[string]bool
 			paths[filepath.Clean(extractedDir)] = true
 		}
 	}
-	return paths, rows.Err()
+	return paths, activeIDs, rows.Err()
+}
+
+// isPathUnderActiveTaskRoot 判斷路徑是否位於進行中任務的 tmp/<task_id>/ 或 extract/<task_id>/ 目錄內。
+func (s *LocalFileService) isPathUnderActiveTaskRoot(p string, activeTaskIDs map[int64]bool) bool {
+	if len(activeTaskIDs) == 0 || strings.TrimSpace(p) == "" {
+		return false
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	abs = filepath.Clean(abs)
+	for _, root := range s.roots {
+		base := strings.ToLower(filepath.Base(root))
+		if base != "tmp" && base != "extract" && base != "downloads" {
+			continue
+		}
+		rel, relErr := filepath.Rel(root, abs)
+		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		firstSeg := strings.Split(rel, string(os.PathSeparator))[0]
+		if taskID, perr := strconv.ParseInt(firstSeg, 10, 64); perr == nil && activeTaskIDs[taskID] {
+			return true
+		}
+	}
+	return false
+}
+
+// extractTaskIDOfPath 若路徑位於 extract 根目錄的 <task_id>/... 下，回傳 (taskID, true)。
+func (s *LocalFileService) extractTaskIDOfPath(p string) (int64, bool) {
+	if strings.TrimSpace(p) == "" {
+		return 0, false
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return 0, false
+	}
+	abs = filepath.Clean(abs)
+	for _, root := range s.roots {
+		if !strings.EqualFold(filepath.Base(root), "extract") {
+			continue
+		}
+		rel, relErr := filepath.Rel(root, abs)
+		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		firstSeg := strings.Split(rel, string(os.PathSeparator))[0]
+		taskID, _ := strconv.ParseInt(firstSeg, 10, 64)
+		return taskID, true
+	}
+	return 0, false
+}
+
+// syncDiskFiles 掃描全部受管資料根目錄（files / downloads / extract / tmp），
+// 將磁碟上實際存在但資料庫 files 表尚未登記的常規檔案（包含解壓後未入庫檔案、
+// 下載失敗或中斷殘留的 .part 暫存檔、任務清除後的孤兒檔案等）自動補登進 files 表，
+// 使「本地檔案」頁完整呈現並允許手動刪除或再處理。
+// 已由 task_items.extracted_dir 以目錄層級追蹤、或正在執行中任務的暫存／解壓檔案會略過不重複登記。
+func (s *LocalFileService) syncDiskFiles(ctx context.Context, activeTaskIDs map[int64]bool) error {
+	if len(s.roots) == 0 {
+		return nil
+	}
+	knownFiles := make(map[string]bool)
+	knownExtractedDirs := make([]string, 0)
+
+	// 1. 收集已知檔案路徑（files.local_path + task_items.local_path）
+	if rows, err := s.db.QueryContext(ctx, `SELECT local_path FROM files WHERE COALESCE(local_path,'') <> ''`); err == nil {
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil && p != "" {
+				knownFiles[filepath.Clean(p)] = true
+			}
+		}
+		_ = rows.Close()
+	}
+	if rows, err := s.db.QueryContext(ctx, `SELECT local_path FROM task_items WHERE COALESCE(local_path,'') <> ''`); err == nil {
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil && p != "" {
+				knownFiles[filepath.Clean(p)] = true
+			}
+		}
+		_ = rows.Close()
+	}
+	// 2. 收集目前正由 task_items.extracted_dir 管理的解壓目錄，避免與目錄視圖重複建檔
+	if rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT extracted_dir FROM task_items WHERE COALESCE(extracted_dir,'') <> ''`); err == nil {
+		for rows.Next() {
+			var d string
+			if rows.Scan(&d) == nil && d != "" {
+				knownExtractedDirs = append(knownExtractedDirs, filepath.Clean(d))
+			}
+		}
+		_ = rows.Close()
+	}
+
+	isInsideKnownExtractedDir := func(absPath string) bool {
+		for _, dir := range knownExtractedDirs {
+			rel, err := filepath.Rel(dir, absPath)
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	type discovered struct {
+		mediaKey string
+		fileName string
+		fileSize int64
+		absPath  string
+	}
+	var toInsert []discovered
+	seenDiscovered := make(map[string]bool)
+
+	for _, root := range s.roots {
+		if root == "" {
+			continue
+		}
+		st, err := os.Lstat(root)
+		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			// 拒絕跟隨任何符號連結（目錄與檔案皆略過）
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				// 進行中任務的 tmp/<task_id> 與 extract/<task_id> 暫時略過，等結束／失敗後再入庫
+				if p != root && s.isPathUnderActiveTaskRoot(p, activeTaskIDs) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			name := d.Name()
+			// 忽略元資料 Sidecar 與系統內部隱藏鎖檔
+			if strings.HasSuffix(strings.ToLower(name), ".meta.json") || strings.HasPrefix(name, ".tg-move-") {
+				return nil
+			}
+			cleanPath := filepath.Clean(p)
+			if knownFiles[cleanPath] || seenDiscovered[cleanPath] {
+				return nil
+			}
+			if isInsideKnownExtractedDir(cleanPath) {
+				return nil
+			}
+			if s.isPathUnderActiveTaskRoot(cleanPath, activeTaskIDs) {
+				return nil
+			}
+			info, infoErr := d.Info()
+			if infoErr != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+			sum := sha256.Sum256([]byte(cleanPath))
+			mk := "disk:" + hex.EncodeToString(sum[:12])
+			seenDiscovered[cleanPath] = true
+			toInsert = append(toInsert, discovered{
+				mediaKey: mk,
+				fileName: name,
+				fileSize: info.Size(),
+				absPath:  cleanPath,
+			})
+			return nil
+		})
+	}
+
+	if len(toInsert) == 0 {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	return s.db.WithTx(func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO files
+			(media_key, content_hash, file_name, file_size, mime_type, local_path, upload_status, ref_count, created_at, updated_at)
+			VALUES (?, '', ?, ?, '', ?, 'none', 1, ?, ?)
+			ON CONFLICT(media_key) DO UPDATE SET
+				file_name  = excluded.file_name,
+				file_size  = excluded.file_size,
+				local_path = excluded.local_path,
+				updated_at = excluded.updated_at`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, item := range toInsert {
+			if _, err := stmt.ExecContext(ctx, item.mediaKey, item.fileName, item.fileSize, item.absPath, now, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // CleanupParams 為清理請求參數。
@@ -497,7 +732,7 @@ func (s *LocalFileService) Cleanup(ctx context.Context, p CleanupParams) (*Clean
 					res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 刪除失敗: %v", f.FileName, err))
 					continue
 				}
-				// 解壓入庫單檔清理後若父解壓目錄已空，順手移除空目錄並清空對應父項引用
+				// 解壓入庫單檔清理後若父解壓目錄已空，清空對應父項引用；並統一向上清理空子目錄（絕不刪除根目錄）。
 				if strings.HasPrefix(f.MediaKey, "extracted:") {
 					parentDir := filepath.Dir(abs)
 					if remErr := os.Remove(parentDir); remErr == nil {
@@ -506,6 +741,7 @@ func (s *LocalFileService) Cleanup(ctx context.Context, p CleanupParams) (*Clean
 							time.Now().UnixMilli(), parentDir)
 					}
 				}
+				s.pruneEmptyParentDirs(filepath.Dir(abs))
 			}
 			if size == 0 {
 				size = f.FileSize
@@ -562,7 +798,41 @@ func (s *LocalFileService) Cleanup(ctx context.Context, p CleanupParams) (*Clean
 	return res, nil
 }
 
-// folderOf 由本地路徑推導資料夾名：files_dir 下取第一層目錄，其餘標為「其他」。
+// pruneEmptyParentDirs 由指定目錄起向上逐層移除空目錄，直到觸及受管根目錄前停止（絕不移除根目錄本身）。
+func (s *LocalFileService) pruneEmptyParentDirs(startDir string) {
+	dir := filepath.Clean(startDir)
+	for {
+		if dir == "" || dir == "." || dir == string(os.PathSeparator) {
+			return
+		}
+		insideRoot := false
+		for _, root := range s.roots {
+			if dir == root {
+				return
+			}
+			rel, err := filepath.Rel(root, dir)
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				insideRoot = true
+				break
+			}
+		}
+		if !insideRoot {
+			return
+		}
+		if err := os.Remove(dir); err != nil {
+			// 目錄非空或權限限制即停止向上清理
+			return
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return
+		}
+		dir = parent
+	}
+}
+
+// folderOf 由本地路徑推導資料夾名：files_dir 下取第一層目錄，
+// tmp 下歸「暫存／未完成檔」，extract 下歸「解壓產物」，downloads 下歸「下載目錄」，其餘標為「其他」。
 func (s *LocalFileService) folderOf(localPath string) string {
 	if localPath == "" || s.filesDir == "" {
 		return ""
@@ -571,13 +841,28 @@ func (s *LocalFileService) folderOf(localPath string) string {
 	if err != nil {
 		return "其他"
 	}
+	abs = filepath.Clean(abs)
 	rel, err := filepath.Rel(s.filesDir, abs)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		parts := strings.Split(rel, string(os.PathSeparator))
+		if len(parts) > 1 {
+			return parts[0]
+		}
 		return "其他"
 	}
-	parts := strings.Split(rel, string(os.PathSeparator))
-	if len(parts) > 1 {
-		return parts[0]
+	for _, root := range s.roots[1:] {
+		rrel, rerr := filepath.Rel(root, abs)
+		if rerr != nil || rrel == "." || rrel == ".." || strings.HasPrefix(rrel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		switch strings.ToLower(filepath.Base(root)) {
+		case "tmp":
+			return "暫存／未完成檔"
+		case "extract":
+			return "解壓產物"
+		case "downloads":
+			return "下載目錄"
+		}
 	}
 	return "其他"
 }

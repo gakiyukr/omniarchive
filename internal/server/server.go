@@ -120,7 +120,7 @@ func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySi
 		Monitors: s.monitors, Plugins: s.parsers, Log: log,
 	})
 	s.localFiles = service.NewLocalFileService(db, log,
-		cfg.Paths.Files, cfg.Paths.Downloads, cfg.Paths.Extract)
+		cfg.Paths.Files, cfg.Paths.Downloads, cfg.Paths.Extract, cfg.Paths.Temp)
 	s.nodes = nodes.NewService(db, key, cfg, s.taskSvc, s.accounts,
 		service.NewPasswordService(db, key, log), log)
 	if err := s.ensureAdminPassword(); err != nil {

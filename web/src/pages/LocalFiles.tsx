@@ -48,8 +48,9 @@ export default function LocalFiles() {
   const [extraConfirmOpen, setExtraConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  // 本地檔案單獨解壓／上傳任務狀態
+  // 本地檔案單獨解壓／上傳與手動刪除狀態
   const [selectedIDs, setSelectedIDs] = useState<number[]>([]);
+  const [deleteTargets, setDeleteTargets] = useState<LocalFileRow[]>([]);
   const [processOpen, setProcessOpen] = useState(false);
   const [processTargets, setProcessTargets] = useState<LocalFileRow[]>([]);
   const [procExtract, setProcExtract] = useState(true);
@@ -97,7 +98,7 @@ export default function LocalFiles() {
       const data = await api.get<LocalFileList>(`/api/local-files${q}`);
       if (reqId !== reqIdRef.current) return;
       setList(data);
-      const validSet = new Set((data.items ?? []).filter((x) => x.exists).map((x) => x.id));
+      const validSet = new Set((data.items ?? []).map((x) => x.id));
       setSelectedIDs((prev) => prev.filter((id) => validSet.has(id)));
       if (folder && !(data.folders ?? []).includes(folder)) {
         setFolder("");
@@ -165,6 +166,40 @@ export default function LocalFiles() {
     }
   };
 
+  const executeDeleteTargets = async () => {
+    if (deleteTargets.length === 0) return;
+    const hasUnuploaded = deleteTargets.some((f) => f.unuploaded === true && !f.deletable);
+    setBusy(true);
+    try {
+      const res = await api.post<CleanupResult>("/api/local-files/cleanup", {
+        ids: deleteTargets.map((f) => f.id),
+        confirm: true,
+        dry_run: false,
+        include_unuploaded: hasUnuploaded,
+        confirm_unuploaded: hasUnuploaded,
+      });
+      notify.success(
+        `已刪除 ${res.deleted} 個項目，釋放 ${humanBytes(res.freed_bytes)}` +
+          (res.errors.length ? `（${res.errors.length} 筆失敗）` : ""),
+      );
+      if (res.errors.length) {
+        notify.error(res.errors.join("；"));
+      }
+      if (res.deleted === 0 && res.skipped.length > 0) {
+        notify.info(`已略過：${res.skipped.map((s) => s.reason).join("；")}`);
+      }
+      const deletedIDs = new Set(res.candidates.map((c) => c.id));
+      setSelectedIDs((prev) => prev.filter((id) => !deletedIDs.has(id)));
+      setDeleteTargets([]);
+      setPreview(null);
+      await load();
+    } catch (e: any) {
+      notify.error(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const folderOptions = [
     { value: "", label: "全部資料夾" },
     ...(list?.folders ?? []).map((name) => ({ value: name, label: name })),
@@ -175,10 +210,15 @@ export default function LocalFiles() {
     list?.unuploaded_bytes ??
     unuploadedItems.reduce((sum, f) => sum + (f.file_size || 0), 0);
 
-  const actionableItems = (list?.items ?? []).filter((f) => f.exists);
-  const allActionableSelected =
-    actionableItems.length > 0 &&
-    actionableItems.every((f) => selectedIDs.includes(f.id));
+  const allItems = list?.items ?? [];
+  const allItemsSelected =
+    allItems.length > 0 && allItems.every((f) => selectedIDs.includes(f.id));
+  const selectedExistingItems = allItems.filter(
+    (f) => selectedIDs.includes(f.id) && f.exists,
+  );
+  const selectedCleanableItems = allItems.filter(
+    (f) => selectedIDs.includes(f.id) && (f.deletable || f.unuploaded === true),
+  );
 
   const openProcessModal = (targets: LocalFileRow[]) => {
     const valid = targets.filter((f) => f.exists);
@@ -284,7 +324,7 @@ export default function LocalFiles() {
       <div className="space-y-1">
         <h1 className="text-lg font-semibold">本地檔案</h1>
         <p className="text-xs text-dim">
-          預設僅清理「已上傳」的本地檔案以釋放空間；刪除已上傳或未上傳檔案時，將同步刪除對應的資料庫記錄（含殘留的無本地路徑記錄）。
+          系統會自動掃描磁碟中的解壓產物與失敗暫存檔並同步入庫；支援單筆／勾選刪除與整批清理，刪除時會同步移除本機檔案、空目錄與資料庫記錄。
         </p>
       </div>
 
@@ -320,16 +360,25 @@ export default function LocalFiles() {
               <Button
                 size="sm"
                 variant="primary"
-                isDisabled={busy || selectedIDs.length === 0}
-                onPress={() =>
-                  openProcessModal(
-                    actionableItems.filter((f) => selectedIDs.includes(f.id)),
-                  )
-                }
+                isDisabled={busy || selectedExistingItems.length === 0}
+                onPress={() => openProcessModal(selectedExistingItems)}
               >
                 <Archive className="h-3.5 w-3.5" />
                 <span>
-                  解壓／上傳已選{selectedIDs.length > 0 ? ` (${selectedIDs.length})` : ""}
+                  解壓／上傳已選
+                  {selectedExistingItems.length > 0 ? ` (${selectedExistingItems.length})` : ""}
+                </span>
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                isDisabled={busy || selectedCleanableItems.length === 0}
+                onPress={() => setDeleteTargets(selectedCleanableItems)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>
+                  刪除已選
+                  {selectedCleanableItems.length > 0 ? ` (${selectedCleanableItems.length})` : ""}
                 </span>
               </Button>
               <Button size="sm" variant="secondary" isDisabled={busy} onPress={() => load()}>
@@ -497,6 +546,33 @@ export default function LocalFiles() {
         onClose={() => setExtraConfirmOpen(false)}
       />
 
+      <ConfirmDialog
+        open={deleteTargets.length > 0}
+        title={
+          deleteTargets.length === 1
+            ? "確認刪除本地檔案"
+            : `確認刪除所選 ${deleteTargets.length} 個項目`
+        }
+        description={(() => {
+          const totalBytes = deleteTargets.reduce((s, f) => s + (f.file_size || 0), 0);
+          const unupCnt = deleteTargets.filter((f) => f.unuploaded === true && !f.deletable).length;
+          const label =
+            deleteTargets.length === 1
+              ? `「${deleteTargets[0].file_name || deleteTargets[0].local_path}」（${humanBytes(totalBytes)}）`
+              : `這 ${deleteTargets.length} 個項目（共 ${humanBytes(totalBytes)}）`;
+          return (
+            `確定要刪除 ${label} 並同步清理資料庫記錄嗎？` +
+            (unupCnt > 0 ? `（內含 ${unupCnt} 個尚未上傳檔案，刪除後無法復原）` : "此動作無法復原。")
+          );
+        })()}
+        confirmLabel="確認刪除"
+        busy={busy}
+        onConfirm={executeDeleteTargets}
+        onClose={() => {
+          if (!busy) setDeleteTargets([]);
+        }}
+      />
+
       <Modal
         open={processOpen}
         onClose={() => {
@@ -645,12 +721,10 @@ export default function LocalFiles() {
               <tr>
                 <th className="w-10 px-3 py-3 text-center">
                   <Checkbox
-                    checked={allActionableSelected}
-                    disabled={actionableItems.length === 0}
+                    checked={allItemsSelected}
+                    disabled={allItems.length === 0}
                     onCheckedChange={(c) =>
-                      setSelectedIDs(
-                        c === true ? actionableItems.map((f) => f.id) : [],
-                      )
+                      setSelectedIDs(c === true ? allItems.map((f) => f.id) : [])
                     }
                   />
                 </th>
@@ -660,68 +734,78 @@ export default function LocalFiles() {
                 <th className="w-24 px-3 py-3 font-medium">上傳狀態</th>
                 <th className="w-16 px-3 py-3 font-medium">可清理</th>
                 <th className="w-40 px-3 py-3 font-medium">備註</th>
-                <th className="w-28 px-3 py-3 text-right font-medium">操作</th>
+                <th className="w-44 px-3 py-3 text-right font-medium">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {(list?.items ?? []).map((f) => (
-                <tr key={f.id}>
-                  <td className="px-3 py-2.5 text-center">
-                    <Checkbox
-                      checked={selectedIDs.includes(f.id)}
-                      disabled={!f.exists}
-                      onCheckedChange={(c) =>
-                        setSelectedIDs((prev) =>
-                          c === true
-                            ? prev.includes(f.id)
-                              ? prev
-                              : [...prev, f.id]
-                            : prev.filter((id) => id !== f.id),
-                        )
-                      }
-                    />
-                  </td>
-                  <td className="truncate px-3 py-2.5 text-soft">
-                    {f.folder || "-"}
-                  </td>
-                  <td
-                    className="truncate px-3 py-2.5"
-                    title={f.effective_path || f.local_path}
-                  >
-                    {f.kind === "dir" ? "[目錄] " : ""}
-                    {f.file_name || "-"}
-                  </td>
-                  <td className="px-3 py-2.5 text-soft">
-                    {humanBytes(f.file_size)}
-                  </td>
-                  <td className="px-3 py-2.5">
-                    <StatusChip status={f.upload_status} />
-                  </td>
-                  <td className="px-3 py-2.5">
-                    <StatusChip
-                      status={f.deletable ? "enabled" : "disabled"}
-                      label={f.deletable ? "是" : "否"}
-                    />
-                  </td>
-                  <td className="truncate px-3 py-2.5 text-dim" title={f.reason}>
-                    {f.reason || f.remote_path || "-"}
-                  </td>
-                  <td className="px-3 py-2.5 text-right">
-                    {f.exists ? (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        isDisabled={busy}
-                        onPress={() => openProcessModal([f])}
-                      >
-                        解壓／上傳
-                      </Button>
-                    ) : (
-                      <span className="text-xs text-dim">-</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {allItems.map((f) => {
+                const canDelete = f.deletable || f.unuploaded === true;
+                return (
+                  <tr key={f.id}>
+                    <td className="px-3 py-2.5 text-center">
+                      <Checkbox
+                        checked={selectedIDs.includes(f.id)}
+                        onCheckedChange={(c) =>
+                          setSelectedIDs((prev) =>
+                            c === true
+                              ? prev.includes(f.id)
+                                ? prev
+                                : [...prev, f.id]
+                              : prev.filter((id) => id !== f.id),
+                          )
+                        }
+                      />
+                    </td>
+                    <td className="truncate px-3 py-2.5 text-soft">
+                      {f.folder || "-"}
+                    </td>
+                    <td
+                      className="truncate px-3 py-2.5"
+                      title={f.effective_path || f.local_path}
+                    >
+                      {f.kind === "dir" ? "[目錄] " : ""}
+                      {f.file_name || "-"}
+                    </td>
+                    <td className="px-3 py-2.5 text-soft">
+                      {humanBytes(f.file_size)}
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <StatusChip status={f.upload_status} />
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <StatusChip
+                        status={f.deletable ? "enabled" : "disabled"}
+                        label={f.deletable ? "是" : "否"}
+                      />
+                    </td>
+                    <td className="truncate px-3 py-2.5 text-dim" title={f.reason}>
+                      {f.reason || f.remote_path || "-"}
+                    </td>
+                    <td className="px-3 py-2.5 text-right">
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {f.exists && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            isDisabled={busy}
+                            onPress={() => openProcessModal([f])}
+                          >
+                            解壓／上傳
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          isDisabled={busy || !canDelete}
+                          onPress={() => setDeleteTargets([f])}
+                        >
+                          刪除
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
               {(list?.items.length ?? 0) === 0 && (
                 <tr>
                   <td colSpan={8} className="px-4 py-6 text-center text-dim">

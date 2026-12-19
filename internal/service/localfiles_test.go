@@ -534,3 +534,96 @@ func TestCleanupRemovesStaleDatabaseOnlyRows(t *testing.T) {
 		t.Fatalf("files 表應全部清空，得 total=%d (%v)", total, err)
 	}
 }
+
+// 磁碟上未入庫的解壓殘留檔、失敗任務 .part 暫存檔與孤兒下載檔應自動補登入 files 表並允許手動刪除，
+// 同時保護進行中任務正在寫入的 tmp/<active_task_id> 目錄，且刪除後自動清理空子目錄。
+func TestLocalFileSyncDiskDiscoversOrphanExtractedAndFailedTempFiles(t *testing.T) {
+	base := t.TempDir()
+	db, err := database.Open(filepath.Join(base, "sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	filesDir := filepath.Join(base, "files")
+	dlDir := filepath.Join(base, "downloads")
+	extractDir := filepath.Join(base, "extract")
+	tmpDir := filepath.Join(base, "tmp")
+	for _, d := range []string{filesDir, dlDir, extractDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := NewLocalFileService(db, nil, filesDir, dlDir, extractDir, tmpDir)
+
+	// 建立一筆進行中任務 #77，保護其 tmp/77 目錄不被提前入庫或誤刪
+	if _, err := db.ExecContext(ctx, `INSERT INTO tasks
+		(id, type, title, status, total_items, created_at, updated_at)
+		VALUES (77, 'mediafire', 'running', 'downloading', 1, 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	activePart := filepath.Join(tmpDir, "77", "mf-1.part")
+	failedPart := filepath.Join(tmpDir, "88", "mf-2.part")
+	orphanExtracted := filepath.Join(extractDir, "99", "200", "pic.jpg")
+	orphanDownload := filepath.Join(filesDir, "FailedPack", "broken.rar")
+	for _, p := range []string{activePart, failedPart, orphanExtracted, orphanDownload} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("abcdef"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	list, err := svc.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list.TotalCount != 3 {
+		t.Fatalf("應自動補登 3 個非使用中檔案（略過進行中 tmp/77），得 %d: %+v", list.TotalCount, list.Items)
+	}
+	byName := map[string]LocalFile{}
+	for _, it := range list.Items {
+		byName[it.FileName] = it
+	}
+	if f, ok := byName["mf-2.part"]; !ok || f.Folder != "暫存／未完成檔" || !f.Unuploaded {
+		t.Errorf("失敗暫存檔歸類或狀態不符: %+v", f)
+	}
+	if f, ok := byName["pic.jpg"]; !ok || f.Folder != "解壓產物" || !f.Unuploaded {
+		t.Errorf("孤兒解壓檔歸類或狀態不符: %+v", f)
+	}
+	if f, ok := byName["broken.rar"]; !ok || f.Folder != "FailedPack" || !f.Unuploaded {
+		t.Errorf("孤兒下載檔歸類或狀態不符: %+v", f)
+	}
+	if _, ok := byName["mf-1.part"]; ok {
+		t.Error("進行中任務的 .part 暫存檔不應提前入庫")
+	}
+
+	// 手動指定刪除全部 3 個補登檔案
+	res, err := svc.Cleanup(ctx, CleanupParams{
+		IDs:               []int64{byName["mf-2.part"].ID, byName["pic.jpg"].ID, byName["broken.rar"].ID},
+		Confirm:           true,
+		IncludeUnuploaded: true,
+		ConfirmUnuploaded: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Deleted != 3 {
+		t.Fatalf("應成功刪除 3 個補登檔案，得 %+v", res)
+	}
+	// 空子目錄應一併被清理，根目錄與進行中暫存檔應完好保留
+	for _, goneDir := range []string{filepath.Join(tmpDir, "88"), filepath.Join(extractDir, "99"), filepath.Join(filesDir, "FailedPack")} {
+		if _, err := os.Stat(goneDir); !os.IsNotExist(err) {
+			t.Errorf("空子目錄 %s 應已清理，stat err=%v", goneDir, err)
+		}
+	}
+	if _, err := os.Stat(activePart); err != nil {
+		t.Errorf("進行中任務暫存檔不應受影響: %v", err)
+	}
+}

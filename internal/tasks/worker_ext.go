@@ -273,6 +273,17 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item, b
 		}
 		finalPath = produced[0]
 		fileName = filepath.Base(finalPath)
+		// yt-dlp 若同次產出多個檔案（例如字幕／音視訊分檔），其餘檔案同步登記入 files 表便於管理清理
+		for idx, extraPath := range produced[1:] {
+			if est, eerr := os.Stat(extraPath); eerr == nil && est.Mode().IsRegular() {
+				_ = w.registerFile(ctx, telegram.MediaInfo{
+					Key:      fmt.Sprintf("%s:extra:%d", item.MediaKey, idx+1),
+					Kind:     telegram.MediaDocument,
+					FileName: filepath.Base(extraPath),
+					Size:     est.Size(),
+				}, extraPath, "")
+			}
+		}
 
 	case TypeDirectLink:
 		partPath := filepath.Join(w.partDir(t.ID), fmt.Sprintf("ext-%d.part", item.ID))
@@ -322,6 +333,17 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item, b
 		}
 		finalPath = files[0]
 		fileName = filepath.Base(finalPath)
+		// Aria2（特別是磁力／種子多檔任務）產出的其餘檔案同步登記入 files 表，避免漏入庫無法清理
+		for idx, extraPath := range files[1:] {
+			if est, eerr := os.Stat(extraPath); eerr == nil && est.Mode().IsRegular() {
+				_ = w.registerFile(ctx, telegram.MediaInfo{
+					Key:      fmt.Sprintf("%s:extra:%d", item.MediaKey, idx+1),
+					Kind:     telegram.MediaDocument,
+					FileName: filepath.Base(extraPath),
+					Size:     est.Size(),
+				}, extraPath, "")
+			}
+		}
 
 	case TypeMediaFire:
 		policy := w.effectiveConflictPolicy(ctx, t.Config)

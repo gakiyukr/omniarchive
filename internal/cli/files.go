@@ -13,7 +13,7 @@ import (
 // localFileService 由啟動配置組裝本地檔案服務（允許的刪除根目錄）。
 func (a *App) localFileService() *service.LocalFileService {
 	return service.NewLocalFileService(a.DB, a.Log,
-		a.Cfg.Paths.Files, a.Cfg.Paths.Downloads, a.Cfg.Paths.Extract)
+		a.Cfg.Paths.Files, a.Cfg.Paths.Downloads, a.Cfg.Paths.Extract, a.Cfg.Paths.Temp)
 }
 
 // newFilesCmd 本地檔案管理命令組。
