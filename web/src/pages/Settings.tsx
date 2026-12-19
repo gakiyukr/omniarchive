@@ -50,6 +50,7 @@ interface SettingsView {
     mediafire_chrome_mode?: string;
     mediafire_chrome_path?: string;
     mediafire_browser_timeout_sec?: number;
+    mediafire_chrome_headless?: boolean;
   };
 }
 
@@ -287,6 +288,7 @@ export default function SettingsPage() {
     mediafire_chrome_mode: "browser",
     mediafire_chrome_path: "",
     mediafire_browser_timeout_sec: "90",
+    mediafire_chrome_headless: false,
   });
 
   // MediaFire「測試 Chrome」：以目前的 Chrome 路徑與所選代理實際啟動瀏覽器並查詢出口
@@ -345,6 +347,7 @@ export default function SettingsPage() {
       mediafire_chrome_mode: s.external?.mediafire_chrome_mode || "browser",
       mediafire_chrome_path: s.external?.mediafire_chrome_path ?? "",
       mediafire_browser_timeout_sec: String(s.external?.mediafire_browser_timeout_sec ?? 90),
+      mediafire_chrome_headless: s.external?.mediafire_chrome_headless ?? false,
     });
     setExternalProxies(parseProxiesFromSettings(s));
   };
@@ -513,6 +516,7 @@ export default function SettingsPage() {
         payload["mediafire.engine"] = draft.mediafire_engine;
         payload["mediafire.chrome_path"] = draft.mediafire_chrome_path.trim();
         payload["mediafire.browser_timeout_sec"] = timeout;
+        payload["mediafire.chrome_headless"] = draft.mediafire_chrome_headless;
         break;
       }
       default:
@@ -1322,6 +1326,22 @@ export default function SettingsPage() {
                         }
                       />
                     </SettingField>
+
+                    <div className="md:col-span-2 space-y-1.5">
+                      <label className="flex items-start gap-2.5 text-xs leading-relaxed text-soft">
+                        <Checkbox
+                          checked={draft.mediafire_chrome_headless}
+                          onCheckedChange={(c) =>
+                            setDraft({ ...draft, mediafire_chrome_headless: c === true })
+                          }
+                        />
+                        <span>
+                          {"以無頭模式啟動 Chrome（預設關閉＝有頭模式，由程式自動拉起 Xvfb 虛擬顯示）。"}
+                          <br />
+                          {"Cloudflare 人機驗證對無頭環境的風險評估較嚴，遇到核取方塊挑戰時有頭模式的通過率明顯較高；自動點擊核取方塊的功能兩種模式皆可用。記憶體緊張或無法安裝 Xvfb 時才建議勾選。"}
+                        </span>
+                      </label>
+                    </div>
 
                     <div className="md:col-span-2">
                       <SettingField

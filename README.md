@@ -14,7 +14,7 @@
 | 檔名模板與衝突策略 | 自訂檔名模板（`{date}`/`{time}`/`{msg_id}`/`{name}`/`{ext}`/`{caption}`）與三種衝突策略（`rename` / `overwrite` / `skip`） |
 | 連結下載 | 貼 `t.me/...` 連結即解析（公開 username 經 resolveUsername、私有 `c/<id>` 直查）；解析後由使用者**手動勾選**下載範圍：訊息媒體 / 評論區 / 訊息＋評論區（**單一任務**混合兩個 peer，產物落同一資料夾） / 壓縮文件（下載後解壓），程式不自行判斷；**轉發消息**顯示 fwd 溯源並可**反查原消息與原帖評論區**（原頻道可達時）；**相冊組**自動探測整組消息 ID 支援下載整組 |
 | 外部下載源 | 內建 **yt-dlp**（含安全旗標黑名單與多代理自動輪換）、**安全 HTTP 直鏈**（SSRF 防護 + `.part` Range 續傳）與 **Aria2 JSON-RPC**（支援磁力連結與直鏈），並無縫銜接解壓與 Rclone 上傳 |
-| MediaFire 下載 | 貼 `mediafire.com` 單檔／資料夾連結（或 `download*.mediafire.com` 直鏈）即展開並下載；**遇 Cloudflare 人機驗證時以無頭 Chrome 自動通過**（chromedp，純 Go），可由 Chrome 直接下載，或取直鏈＋Cookie／UA 後交 HTTP 續傳（被拒自動回退）；沿用外部代理清單與任務級代理模式，代理帳密經 CDP 回覆、不進命令列 |
+| MediaFire 下載 | 貼 `mediafire.com` 單檔／資料夾連結（或 `download*.mediafire.com` 直鏈）即展開並下載；**遇 Cloudflare 人機驗證時以 Chrome 自動通過，Turnstile 核取方塊自動點擊**（chromedp，純 Go，有頭模式走 Xvfb），可由 Chrome 直接下載，或取直鏈＋Cookie／UA 後交 HTTP 續傳（被拒自動回退）；沿用外部代理清單與任務級代理模式，代理帳密經 CDP 回覆、不進命令列 |
 | JS 解析器插件 | 內建純 Go 沙盒（`goja`，零 CGO），相容 ABI v1（`registerParser` / `ghttp` / `console`），15 秒執行逾時保護，內建 FxTwitter 範例，支援 Web 即時試跑與一鍵建任務 |
 | Telegraph 圖片 | 貼 `telegra.ph/<頁面>` 連結，經官方 `api.telegra.ph/getPage` 解析頁面並下載**全部圖片**（jpg/png/gif/webp）；不需 Telegram 帳號，`.part` 續傳 + SHA-256 去重，可選下載後上傳 |
 | 目標資料夾 | `config.dest_name` 將產物落入 `files/<名稱>/`；去重命中時複製既有檔案而非重新下載，確保檔案確實落在指定資料夾 |
@@ -205,13 +205,13 @@ tg-archive run --web                   # http://127.0.0.1:8080
 貼 `mediafire.com` 的單檔（`/file/...`）、資料夾（`/folder/...`）連結，或瀏覽器取得的
 `download*.mediafire.com` 直鏈，即可展開並下載（Web「新增任務 → MediaFire」，或於 Telegram Bot
 直接傳連結），並無縫銜接解壓與上傳。解析優先走 MediaFire API；**遇到 Cloudflare 人機驗證時，
-改以無頭 Chrome 開啟頁面自動通過**（[chromedp](https://github.com/chromedp/chromedp)，純 Go 實作）。
+改以 Chrome 開啟頁面自動通過**（[chromedp](https://github.com/chromedp/chromedp)，純 Go 實作）。
 
 **部署需求**：伺服器需安裝 Chrome／Chromium。每個 Chrome 實例約需數百 MB 記憶體，
 全系統同時最多執行一個實例（多個任務需要時依序排隊）。
 
 ```bash
-apt install chromium        # Debian／Ubuntu；亦支援 google-chrome、headless-shell
+apt install chromium xvfb    # Debian／Ubuntu；亦支援 google-chrome、headless-shell
 ```
 
 > **升級注意**：既有安裝升級後，MediaFire 下載**預設改走 Chrome**。未安裝 Chrome 時任務會得到
@@ -227,6 +227,7 @@ apt install chromium        # Debian／Ubuntu；亦支援 google-chrome、headle
 | 下載方式 `mediafire.chrome_mode` | `browser` | `browser`：由 Chrome 直接下載整個檔案；`hybrid`：Chrome 取得直鏈、Cookie 與 UA 後交 HTTP 下載（保留斷點續傳、省代理流量），直鏈被拒時自動回退 `browser` |
 | Chrome 路徑 `mediafire.chrome_path` | 自動偵測 | 留空時依序尋找 `headless_shell`、`chromium`、`google-chrome` 等；偵測不到再填完整路徑 |
 | 頁面就緒逾時 `mediafire.browser_timeout_sec` | `90` | 等待頁面（含自動通過的人機驗證）出現下載按鈕的上限，10–600 秒 |
+| 無頭模式 `mediafire.chrome_headless` | 關閉（有頭） | 關閉時程式自動拉起 Xvfb 虛擬顯示走有頭模式，Cloudflare 的風險評估對有頭環境明顯寬鬆；開啟為無頭（省記憶體、不需 Xvfb，但通過率較差） |
 
 **代理**：沿用「外部下載代理」清單與每次建任務時選擇的代理模式。有代理時 Chrome 以該代理連線；
 代理的帳號密碼**不進命令列**，改經 CDP 回覆。Chrome 不支援帶帳密的 SOCKS 代理，請改用 HTTP 代理。
@@ -237,8 +238,15 @@ apt install chromium        # Debian／Ubuntu；亦支援 google-chrome、headle
 `apt install chromium` 取得的是 snap 版本；若它在「測試 Chrome」中啟動失敗，可改裝 Google Chrome
 的 `.deb` 套件（會被自動偵測）。
 
-**限制**：需要點選的互動式驗證在無頭瀏覽器中仍無法完成，會以逾時收場；`hybrid` 帶了 Cookie
-與 UA 仍可能因 TLS 指紋被拒，這種情況會自動回退 `browser`。
+**人機驗證的自動點擊**：頁面就緒等待期間若出現 Cloudflare Turnstile 核取方塊，程式會以
+CDP 輸入管道派發帶隨機偏移與中繼軌跡的「真實」滑鼠事件（`isTrusted=true`，無需 X11 實體滑鼠）
+點擊核取方塊，最多重試 3 次，每次嘗試都會寫入任務事件（日誌頁可見「偵測到人機驗證，自動點擊
+核取方塊（第 N 次）」）。點擊仍無法通過時靜待挑戰自行完成至逾時。
+
+**限制**：自動點擊能處理的是「核取方塊」級別的挑戰；需要圈選圖片等進階互動的挑戰無法完成，
+會以逾時收場。**代理出口的 IP 質量仍是第一決定因素**——風控高的機房 IP 連真人手動瀏覽都過不去，
+這種情況換優質代理比任何自動化都有效。`hybrid` 帶了 Cookie 與 UA 仍可能因 TLS 指紋被拒，
+這種情況會自動回退 `browser`。
 
 ## 配置補充
 

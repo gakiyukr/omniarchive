@@ -682,6 +682,7 @@ type settingsData struct {
 		MediaFireChromeMode     string `json:"mediafire_chrome_mode"`
 		MediaFireChromePath     string `json:"mediafire_chrome_path"`
 		MediaFireBrowserTimeout int    `json:"mediafire_browser_timeout_sec"`
+		MediaFireHeadless       bool   `json:"mediafire_chrome_headless"`
 	} `json:"external"`
 }
 
@@ -760,6 +761,7 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.External.MediaFireChromeMode = mfSettings.ChromeMode
 	v.External.MediaFireChromePath = mfSettings.ExecPath
 	v.External.MediaFireBrowserTimeout = int(mfSettings.ReadyTimeout / time.Second)
+	v.External.MediaFireHeadless = mfSettings.Headless
 	return v
 }
 
@@ -849,6 +851,7 @@ const (
 	keyMediaFireChromeMode   = "mediafire.chrome_mode"
 	keyMediaFireChromePath   = "mediafire.chrome_path"
 	keyMediaFireReadyTimeout = "mediafire.browser_timeout_sec"
+	keyMediaFireHeadless     = "mediafire.chrome_headless"
 )
 
 // mediaFireSettings 讀取 MediaFire 以下載引擎為主的執行期設定。
@@ -858,6 +861,7 @@ func (s *Server) mediaFireSettings(ctx context.Context) external.MediaFireBrowse
 		s.settingString(ctx, keyMediaFireChromeMode),
 		s.settingString(ctx, keyMediaFireChromePath),
 		s.settingInt(ctx, keyMediaFireReadyTimeout, 0),
+		s.settingString(ctx, keyMediaFireHeadless),
 	)
 }
 
@@ -1197,7 +1201,7 @@ func validateSettingEntry(key string, raw json.RawMessage) (string, error) {
 		return decodeInt64(0, 0)
 	case "limits.events_retention_days":
 		return decodeInt64(1, 0)
-	case "archive.save_metadata", "relay.keep_messages", "external.proxy_download", "mediafire.proxy_download":
+	case "archive.save_metadata", "relay.keep_messages", "external.proxy_download", "mediafire.proxy_download", "mediafire.chrome_headless":
 		var b bool
 		if err := json.Unmarshal(raw, &b); err == nil {
 			out, _ := json.Marshal(fmt.Sprint(b))

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/url"
 	"os"
 	"os/exec"
@@ -19,6 +20,7 @@ import (
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/fetch"
+	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 )
@@ -62,6 +64,9 @@ type BrowserOptions struct {
 	ProxyURL     string        // 出口代理（http/https/socks5/socks5h，可含帳密）；帳密不進命令列
 	DataDir      string        // 暫存使用者資料目錄的上層目錄；空值使用系統暫存目錄
 	ReadyTimeout time.Duration // 頁面就緒（含通過人機驗證）的等待上限；空值 90 秒
+	// Headless 為 false 時以有頭模式啟動（Cloudflare Turnstile 對無頭環境的
+	// 風險評分較差）；Linux 上由本程序自動拉起 Xvfb 虛擬顯示。
+	Headless bool
 }
 
 func (o BrowserOptions) readyTimeout() time.Duration {
@@ -71,11 +76,20 @@ func (o BrowserOptions) readyTimeout() time.Duration {
 	return chromeDefaultReadyTimeout
 }
 
+// WithPageOptions 描述開啟分頁時的就緒等待與挑戰處理。
+type WithPageOptions struct {
+	// ReadySelector 為代表頁面就緒的元素；空值僅等待載入完成。
+	ReadySelector string
+	// OnChallenge 在每次自動點擊人機驗證前回報（attempt 從 1 起）；可為 nil。
+	OnChallenge func(attempt int)
+}
+
 // BrowserSession 為已啟動的瀏覽器工作階段。實作必須允許同時只有一個 WithPage 執行。
 type BrowserSession interface {
-	// WithPage 開啟新分頁載入 pageURL，等到 readySelector 出現（空值僅等待載入完成）後呼叫 fn；
+	// WithPage 開啟新分頁載入 pageURL，等到就緒元素出現（空值僅等待載入完成）後呼叫 fn；
 	// fn 回傳後關閉分頁。fn 內取得的 *BrowserPage 在 WithPage 返回後即不可使用。
-	WithPage(ctx context.Context, pageURL string, readySelector string, fn func(p *BrowserPage) error) error
+	// 等待期間出現 Cloudflare 人機驗證時自動點擊核取方塊，並以 opts.OnChallenge 回報。
+	WithPage(ctx context.Context, pageURL string, opts WithPageOptions, fn func(p *BrowserPage) error) error
 	// Version 回報瀏覽器版本（例如 Chrome/131.0.6778.86）；未啟動時為空字串。
 	Version() string
 	// Close 關閉瀏覽器並釋放資源；可重複呼叫。
@@ -90,6 +104,109 @@ type BrowserDownload struct {
 	ClickSelector string
 	DestDir       string
 	OnProgress    func(done, total int64)
+}
+
+// challengeClicker 在頁面出現 Cloudflare 人機驗證（Turnstile）時自動點擊核取方塊。
+// 點擊走 CDP 的輸入管道（Input.dispatchMouseEvent），事件 isTrusted=true，
+// 瀏覽器會自動把視口座標命中測試到 cross-origin 的挑戰 iframe 內，無需穿透其 shadow DOM。
+type challengeClicker struct {
+	attempts int
+}
+
+// challengeSelectors 列出 Cloudflare 挑戰頁的容器特徵；命中任一即代表需要點擊。
+var challengeSelectors = []string{
+	".cf-turnstile",                            // 內嵌式 Turnstile 小工具
+	"#challenge-running",                       // 全頁挑戰（「正在驗證您是否是真人」）
+	"#challenge-stage",                         // 挑戰仍未通過（可能已自動失敗待重試）
+	"iframe[src*='challenges.cloudflare.com']", // 挑戰 iframe 直接出現
+}
+
+// challengeProbeScript 在頁面尋找挑戰特徵，回傳核取方塊的視口座標；
+// 挑戰容器存在但取不到座標時回傳 present:true 與空的 rect。
+// 座標以主框架視口為準（CDP 輸入事件的座標系），往後續 iframe 內核取方塊的
+// 左側區域點擊；Turnstile 的核取方塊位於小工具的左端，右端為文字與狀態圖示。
+const challengeProbeScript = `(() => {
+	const selectors = %s;
+	for (const sel of selectors) {
+		const el = document.querySelector(sel);
+		if (!el) continue;
+		const r = el.getBoundingClientRect();
+		if (r.width > 0 && r.height > 0) {
+			return {present: true, x: r.x, y: r.y, w: r.width, h: r.height};
+		}
+	}
+	return {present: false};
+})()`
+
+// challengeRect 為挑戰容器的視口座標（CSS 像素）。
+type challengeRect struct {
+	Present bool    `json:"present"`
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	W       float64 `json:"w"`
+	H       float64 `json:"h"`
+}
+
+// probeChallenge 以就緒輪詢的同一個求值視窗探測挑戰；求值失敗（導航中）回傳未出現。
+func probeChallenge(ctx context.Context, p *BrowserPage) challengeRect {
+	var rect challengeRect
+	sel, _ := json.Marshal(challengeSelectors)
+	// 求值失敗屬預期（頁面正導向到挑戰頁），以零值視同未出現
+	_ = p.EvalJSON(ctx, fmt.Sprintf(challengeProbeScript, sel), &rect)
+	return rect
+}
+
+// clickChallenge 以帶人味的滑鼠軌跡點擊挑戰核取方塊：先以數個帶抖動的中繼點
+// 移向目標（快速直線是自動化特徵），在核取方塊內帶偏置隨機的偏移處按下再放開。
+// 點擊後不立即判斷成敗，交回就緒輪詢觀察挑戰是否消失。
+func (c *challengeClicker) clickChallenge(ctx context.Context, tabCtx context.Context, p *BrowserPage, rect challengeRect) error {
+	tgt := chromedp.FromContext(tabCtx).Target
+	clickCtx, cancel := bindTabContextWithDeadline(ctx, tabCtx, time.Now().Add(15*time.Second))
+	defer cancel()
+
+	// 核取方塊位於容器左端；點在左側 1/5–2/5 寬、垂直中央的區域內，並以
+	// 偏置隨機偏移模擬真人點擊（絕不會點在同一個像素上）。
+	x := rect.X + rect.W*(0.10+0.20*randRatio()) + 2
+	y := rect.Y + rect.H*(0.35+0.30*randRatio()) + 2
+
+	// 從視口左上角附近出發，以 3–5 個中繼點趨近目標；每段間隔 20–70 毫秒
+	startX, startY := 40.0+60.0*randRatio(), 30.0+40.0*randRatio()
+	steps := 3 + randRatio()*2
+	send := func(t input.DispatchMouseEventType, px, py float64, button input.MouseButton, count int64) error {
+		_, err := cdp.Call(clickCtx, tgt, input.DispatchMouseEvent, input.DispatchMouseEventParams{
+			Type:       t,
+			X:          px,
+			Y:          py,
+			Button:     button,
+			ClickCount: count,
+		})
+		return err
+	}
+	for i := 1.0; i <= steps; i++ {
+		// 貝茲式趨近：每個中繼點落在起點與目標的插值附近，帶垂直抖動
+		t2 := i / steps
+		mx := startX + (x-startX)*t2 + (randRatio()-0.5)*14
+		my := startY + (y-startY)*t2 + (randRatio()-0.5)*14
+		if err := send(input.DispatchMouseEventTypeMouseMoved, mx, my, input.MouseButtonNone, 0); err != nil {
+			return err
+		}
+		time.Sleep(time.Duration(20+randRatio()*50) * time.Millisecond)
+	}
+	// 最後一段精確落在目標上再按下；放開前的短暫停留模擬真人按住時長
+	if err := send(input.DispatchMouseEventTypeMouseMoved, x, y, input.MouseButtonNone, 0); err != nil {
+		return err
+	}
+	time.Sleep(time.Duration(60+randRatio()*120) * time.Millisecond)
+	if err := send(input.DispatchMouseEventTypeMousePressed, x, y, input.MouseButtonLeft, 1); err != nil {
+		return err
+	}
+	time.Sleep(time.Duration(40+randRatio()*80) * time.Millisecond)
+	return send(input.DispatchMouseEventTypeMouseReleased, x, y, input.MouseButtonLeft, 1)
+}
+
+// randRatio 回傳 [0,1) 的偽隨機數，供點擊軌跡的偏移與等待時長取樣。
+func randRatio() float64 {
+	return rand.Float64()
 }
 
 // BrowserDownloadResult 為瀏覽器完成下載後的檔案資訊。
@@ -119,7 +236,7 @@ func NewLazyBrowserSession(opt BrowserOptions) *LazyBrowserSession {
 }
 
 // WithPage 實作 BrowserSession。
-func (l *LazyBrowserSession) WithPage(ctx context.Context, pageURL string, readySelector string, fn func(p *BrowserPage) error) error {
+func (l *LazyBrowserSession) WithPage(ctx context.Context, pageURL string, opts WithPageOptions, fn func(p *BrowserPage) error) error {
 	if l == nil {
 		return errors.New("external: 未建立瀏覽器工作階段（下載引擎未啟用瀏覽器）")
 	}
@@ -127,7 +244,7 @@ func (l *LazyBrowserSession) WithPage(ctx context.Context, pageURL string, ready
 	if err != nil {
 		return err
 	}
-	return sess.WithPage(ctx, pageURL, readySelector, fn)
+	return sess.WithPage(ctx, pageURL, opts, fn)
 }
 
 // Version 實作 BrowserSession；尚未啟動時回傳空字串而不觸發啟動。
@@ -235,7 +352,7 @@ func ProbeChrome(ctx context.Context, opt BrowserOptions, probeURL string) Chrom
 // probeChromeExit 讓瀏覽器載入出口查詢頁並讀取其 JSON 內容。
 func probeChromeExit(ctx context.Context, sess *chromeSession, probeURL string) (*ChromeExitInfo, error) {
 	var text string
-	err := sess.WithPage(ctx, probeURL, "", func(p *BrowserPage) error {
+	err := sess.WithPage(ctx, probeURL, WithPageOptions{}, func(p *BrowserPage) error {
 		raw, err := p.eval(ctx, "(document.querySelector('pre') || document.body).innerText")
 		if err != nil {
 			return err
@@ -285,6 +402,23 @@ func DescribeChromePath(execPath string) string {
 		}
 	}
 	return "google-chrome"
+}
+
+// lookupChromeExec 確認瀏覽器執行檔存在：指定路徑時只認該路徑，
+// 空值時按候選清單逐一探找；皆不可用時回 exec.ErrNotFound 供上游轉成安裝提示。
+func lookupChromeExec(execPath string) (string, error) {
+	if p := strings.TrimSpace(execPath); p != "" {
+		if found, err := exec.LookPath(p); err == nil {
+			return found, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	for _, cand := range chromeCandidates {
+		if found, err := exec.LookPath(cand); err == nil {
+			return found, nil
+		}
+	}
+	return "", exec.ErrNotFound
 }
 
 // chromeCandidates 依序列出 Linux 上自動偵測的瀏覽器，順序與 chromedp 內建的一致
@@ -338,6 +472,7 @@ type chromeSession struct {
 	opts        BrowserOptions
 	proxy       *chromeProxy
 	dataDir     string
+	display     *xvfbDisplay
 	allocCtx    context.Context
 	allocCancel context.CancelFunc
 	rootCtx     context.Context
@@ -354,31 +489,50 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 	if err != nil {
 		return nil, err
 	}
+	// 有頭模式的顯示準備放在執行檔確認之後：Chrome 不存在時優先回報「找不到執行檔」，
+	// 不讓「缺 Xvfb」掩蓋更根本的安裝問題
+	var display *xvfbDisplay
+	if !opt.Headless {
+		if _, err := lookupChromeExec(opt.ExecPath); err != nil {
+			return nil, chromeStartError(opt.ExecPath, err, "")
+		}
+		display, err = startChromeDisplay(runtime.GOOS)
+		if err != nil {
+			return nil, err
+		}
+	}
 	base := strings.TrimSpace(opt.DataDir)
 	if base == "" {
 		base = os.TempDir()
 	}
 	dataDir, err := os.MkdirTemp(base, "tg-archive-chrome-")
 	if err != nil {
+		display.stop()
 		return nil, fmt.Errorf("external: 建立瀏覽器暫存目錄失敗: %w", err)
 	}
 	profileDir := filepath.Join(dataDir, "profile")
 	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		display.stop()
 		_ = os.RemoveAll(dataDir)
 		return nil, fmt.Errorf("external: 建立瀏覽器設定檔目錄失敗: %w", err)
 	}
 	envVars, err := chromeSessionEnvForOS(runtime.GOOS, dataDir)
 	if err != nil {
+		display.stop()
 		_ = os.RemoveAll(dataDir)
 		return nil, fmt.Errorf("external: 初始化瀏覽器執行環境失敗: %w", err)
 	}
+	if display != nil {
+		envVars = append(envVars, "DISPLAY="+display.name)
+	}
 
-	s := &chromeSession{opts: opt, proxy: proxy, dataDir: dataDir}
+	s := &chromeSession{opts: opt, proxy: proxy, dataDir: dataDir, display: display}
 	if takeSlot {
 		select {
 		case chromeSlot <- struct{}{}:
 			s.release = func() { <-chromeSlot }
 		case <-ctx.Done():
+			display.stop()
 			_ = os.RemoveAll(dataDir)
 			return nil, ctx.Err()
 		}
@@ -395,6 +549,11 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 		chromedp.UserDataDir(profileDir),
 		chromedp.CombinedOutput(output),
 	)
+	if !opt.Headless {
+		// 有頭模式：Turnstile 的風險評估對真實窗口較寬鬆。Xvfb 提供虛擬顯示，
+		// 缺少時 chromedp 以 ErrNoDisplay 明確失敗而不會退回無頭。
+		allocOpts = append(allocOpts, chromedp.VisibleWindow)
+	}
 	if len(envVars) > 0 {
 		allocOpts = append(allocOpts, chromedp.Env(envVars...))
 	}
@@ -462,6 +621,79 @@ func chromeSessionEnvForOS(goos, dataDir string) ([]string, error) {
 	}, nil
 }
 
+// ErrChromeNoDisplay 表示有頭模式無法建立顯示：系統缺少 Xvfb，且未設定 DISPLAY／WAYLAND_DISPLAY。
+var ErrChromeNoDisplay = errors.New("external: 有頭瀏覽器無法取得顯示")
+
+// xvfbDisplay 為本程序自行拉起的 Xvfb 虛擬顯示。Linux VPS 沒有實體顯示器，
+// 有頭 Chrome 需要一個 X server 才能開窗；Cloudflare 的風險評估對有頭環境明顯寬鬆。
+type xvfbDisplay struct {
+	cmd  *exec.Cmd
+	lock string // 使用的 X lock 檔（/tmp/.X<N>-lock）
+	name string // DISPLAY 值（:<N>）
+}
+
+// xvfbDisplayRange 為願意嘗試的 X 顯示編號範圍；避開常見的 :0（實體顯示）與 :99
+// （多數發行版的 xvfb 服務慣例），減少與既有 X server 相撞的機會。
+var xvfbDisplayRange = [2]int{100, 147}
+
+// startChromeDisplay 為有頭模式準備顯示：已可用的 DISPLAY／WAYLAND_DISPLAY 直接沿用；
+// 否則在 Linux 上拉起一個 Xvfb。Windows 不支援有頭服務行程，直接回 ErrChromeNoDisplay。
+func startChromeDisplay(goos string) (*xvfbDisplay, error) {
+	if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
+		return nil, nil // 沿用外部提供的顯示（Xvfb 服務或桌面環境）
+	}
+	if goos != "linux" {
+		return nil, ErrChromeNoDisplay
+	}
+	xvfbPath, err := exec.LookPath("Xvfb")
+	if err != nil {
+		return nil, fmt.Errorf("%w：找不到 Xvfb，請安裝（Debian／Ubuntu：apt install xvfb），或改用無頭模式", ErrChromeNoDisplay)
+	}
+	for n := xvfbDisplayRange[0]; n <= xvfbDisplayRange[1]; n++ {
+		lock := filepath.Join(os.TempDir(), fmt.Sprintf(".X%d-lock", n))
+		if _, err := os.Stat(lock); err == nil {
+			continue
+		}
+		// -nolisten tcp：僅本機 socket，不對外監聽；-noreset：最後一個客戶端斷開後不重置
+		cmd := exec.Command(xvfbPath, fmt.Sprintf(":%d", n),
+			"-screen", "0", "1280x900x24", "-nolisten", "tcp", "-noreset")
+		if err := cmd.Start(); err != nil {
+			continue
+		}
+		// 等 X socket 出現，確認這個編號確實可用而不是啟動後隨即退出
+		sock := filepath.Join(os.TempDir(), fmt.Sprintf("X%d", n))
+		ok := false
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if cmd.ProcessState != nil { // Xvfb 已退出，編號被佔用或參數問題
+				break
+			}
+			if _, err := os.Stat(sock); err == nil {
+				ok = true
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !ok {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+			continue
+		}
+		return &xvfbDisplay{cmd: cmd, lock: lock, name: fmt.Sprintf(":%d", n)}, nil
+	}
+	return nil, fmt.Errorf("%w：Xvfb 啟動失敗，找不到可用的顯示編號", ErrChromeNoDisplay)
+}
+
+// stop 關閉 Xvfb 並清理 lock 檔；Xvfb 退出時通常會自行清除，殘留時補刪。
+func (d *xvfbDisplay) stop() {
+	if d == nil || d.cmd == nil || d.cmd.Process == nil {
+		return
+	}
+	_ = d.cmd.Process.Kill()
+	_, _ = d.cmd.Process.Wait()
+	_ = os.Remove(d.lock)
+}
+
 // chromeStartError 把啟動失敗轉成帶安裝提示的錯誤；瀏覽器輸出保留尾段供診斷（例如缺少共享庫）。
 func chromeStartError(execPath string, err error, output string) error {
 	reason := err.Error()
@@ -502,6 +734,7 @@ func (s *chromeSession) Close() error {
 		}
 		s.allocCancel()
 		removeAllRetry(s.dataDir)
+		s.display.stop()
 		if s.release != nil {
 			s.release()
 		}
@@ -542,7 +775,7 @@ func bindTabContextWithDeadline(callerCtx, tabCtx context.Context, deadline time
 }
 
 // WithPage 實作 BrowserSession。
-func (s *chromeSession) WithPage(ctx context.Context, pageURL string, readySelector string, fn func(p *BrowserPage) error) error {
+func (s *chromeSession) WithPage(ctx context.Context, pageURL string, opts WithPageOptions, fn func(p *BrowserPage) error) error {
 	if s.closed.Load() {
 		return ErrBrowserClosed
 	}
@@ -579,20 +812,21 @@ func (s *chromeSession) WithPage(ctx context.Context, pageURL string, readySelec
 		if navErr != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if navErr != nil && readySelector == "" {
+		if navErr != nil && opts.ReadySelector == "" {
 			return fmt.Errorf("external: 瀏覽器無法載入頁面: %w", navErr)
 		}
 		// 人機驗證頁常以指令稿重新導向而中斷導航，有就緒元素可等時不在此回報導航錯誤
 	}
-	if readySelector != "" {
-		if err := waitPageReady(ctx, tabCtx, p, readySelector, deadline); err != nil {
+	if opts.ReadySelector != "" {
+		clicker := &challengeClicker{}
+		if err := waitPageReady(ctx, tabCtx, p, opts.ReadySelector, opts.OnChallenge, clicker, deadline); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			descCtx, cancelDesc := context.WithTimeout(tabCtx, 5*time.Second)
 			desc := describePage(descCtx, p)
 			cancelDesc()
-			return fmt.Errorf("%w：等待 %s 出現超過 %s（%s）%s", ErrBrowserPageNotReady, readySelector,
+			return fmt.Errorf("%w：等待 %s 出現超過 %s（%s）%s", ErrBrowserPageNotReady, opts.ReadySelector,
 				s.opts.readyTimeout(), desc, navNote(navErr))
 		}
 	}
@@ -955,10 +1189,16 @@ func (p *BrowserPage) Download(ctx context.Context, req BrowserDownload) (Browse
 	return p.download(ctx, req)
 }
 
-// waitPageReady 輪詢到就緒元素出現。輪詢由這端發起而不交給頁面內的指令稿，
+// waitPageReady 輪詢到就緒元素出現，期間自動處理 Cloudflare 人機驗證：
+// 偵測到挑戰容器時以 CDP 輸入事件點擊核取方塊（最多 challengeClickAttempts 次），
+// 點擊後回到就緒輪詢觀察挑戰是否消失。輪詢由這端發起而不交給頁面內的指令稿，
 // 因此能跨越人機驗證通過後的重新導向；導航期間的求值失敗屬預期而予以忽略。
-func waitPageReady(ctx context.Context, tabCtx context.Context, p *BrowserPage, selector string, deadline time.Time) error {
+func waitPageReady(ctx context.Context, tabCtx context.Context, p *BrowserPage, selector string,
+	onChallenge func(attempt int), clicker *challengeClicker, deadline time.Time) error {
 	expr := "!!document.querySelector(" + jsString(selector) + ")"
+	// 已達點擊上限仍存在挑戰：不再點擊，靜待其自行通過或逾時（Turnstile 常在
+	// 數次失敗後改為無需點擊的循環檢查）
+	clickedOut := false
 	for {
 		rem := time.Until(deadline)
 		if rem <= 0 {
@@ -969,6 +1209,9 @@ func waitPageReady(ctx context.Context, tabCtx context.Context, p *BrowserPage, 
 		var ok bool
 		err := p.EvalJSON(evalCtx, expr, &ok)
 		cancelEval()
+		probeCtx, cancelProbe := context.WithTimeout(ctx, min(rem, 5*time.Second))
+		rect := probeChallenge(probeCtx, p)
+		cancelProbe()
 		if err == nil && ok {
 			return nil
 		}
@@ -977,6 +1220,30 @@ func waitPageReady(ctx context.Context, tabCtx context.Context, p *BrowserPage, 
 		}
 		if err := tabCtx.Err(); err != nil {
 			return fmt.Errorf("external: 瀏覽器工作階段已中止: %w", err)
+		}
+		if rect.Present && !clickedOut {
+			if clicker.attempts >= challengeClickAttempts {
+				clickedOut = true
+			} else {
+				clicker.attempts++
+				if onChallenge != nil {
+					onChallenge(clicker.attempts)
+				}
+				// 點擊前先稍作停頓：挑戰剛出現時核取方塊可能尚未就緒
+				waitCtx, cancelWait := context.WithTimeout(ctx, time.Duration(800+randRatio()*2200)*time.Millisecond)
+				<-waitCtx.Done()
+				cancelWait()
+				clkCtx, cancelClk := context.WithTimeout(ctx, 20*time.Second)
+				if cerr := clicker.clickChallenge(clkCtx, tabCtx, p, rect); cerr != nil {
+					cancelClk()
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					// 點擊派發失敗不視為致命：挑戰可能自行通過或下次輪詢再試
+				}
+				cancelClk()
+				continue
+			}
 		}
 		if !time.Now().Before(deadline) {
 			return ErrBrowserPageNotReady
@@ -988,6 +1255,10 @@ func waitPageReady(ctx context.Context, tabCtx context.Context, p *BrowserPage, 
 		}
 	}
 }
+
+// challengeClickAttempts 為單次頁面就緒等待內的自動點擊上限；超過後靜待挑戰
+// 自行完成（Turnstile 通過一次點擊通常即結案，連續失敗多為 IP 風控問題）。
+const challengeClickAttempts = 3
 
 // describePage 取得頁面標題與位址，供就緒逾時的錯誤訊息指出停在哪個畫面。
 func describePage(ctx context.Context, p *BrowserPage) string {

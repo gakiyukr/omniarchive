@@ -666,6 +666,7 @@ const (
 	settingMediaFireChromeMode   = "mediafire.chrome_mode"
 	settingMediaFireChromePath   = "mediafire.chrome_path"
 	settingMediaFireReadyTimeout = "mediafire.browser_timeout_sec"
+	settingMediaFireHeadless     = "mediafire.chrome_headless"
 )
 
 // mediaFireSettings 讀取 MediaFire 以下載引擎為主的執行期設定；每個項目重新讀取，設定變更即時生效。
@@ -675,6 +676,7 @@ func (w *Worker) mediaFireSettings(ctx context.Context) external.MediaFireBrowse
 		w.readSettingString(ctx, settingMediaFireChromeMode),
 		w.readSettingString(ctx, settingMediaFireChromePath),
 		w.readSettingInt(ctx, settingMediaFireReadyTimeout),
+		w.readSettingString(ctx, settingMediaFireHeadless),
 	)
 }
 

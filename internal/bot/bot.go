@@ -850,6 +850,7 @@ func (c *Controller) mediaFireSettings(ctx context.Context) external.MediaFireBr
 		c.readSettingString(ctx, "mediafire.chrome_mode"),
 		c.readSettingString(ctx, "mediafire.chrome_path"),
 		c.readSettingInt(ctx, "mediafire.browser_timeout_sec"),
+		c.readSettingString(ctx, "mediafire.chrome_headless"),
 	)
 }
 

@@ -69,17 +69,19 @@ const (
 )
 
 // MediaFireBrowserSettings 為 MediaFire 以瀏覽器下載的執行期設定，
-// 由設定頁的 mediafire.engine / chrome_mode / chrome_path / browser_timeout_sec 彙整而來。
+// 由設定頁的 mediafire.engine / chrome_mode / chrome_path / browser_timeout_sec /
+// chrome_headless 彙整而來。
 type MediaFireBrowserSettings struct {
 	Engine       string        // 下載引擎：chrome / auto / http
 	ChromeMode   string        // chrome 引擎的作法：browser / hybrid
 	ExecPath     string        // Chrome 執行檔；空值自動偵測
 	ReadyTimeout time.Duration // 頁面就緒的等待上限
+	Headless     bool          // 以無頭模式啟動 Chrome；false 時自動拉起 Xvfb 走有頭模式
 }
 
 // ParseMediaFireBrowserSettings 正規化設定值：無法辨識的引擎與方式採用預設的 chrome / browser，
-// 就緒逾時夾在允許範圍內，timeoutSec 未設定（<= 0）時為預設值。
-func ParseMediaFireBrowserSettings(engine, chromeMode, execPath string, timeoutSec int) MediaFireBrowserSettings {
+// 就緒逾時夾在允許範圍內，timeoutSec 未設定（<= 0）時為預設值。headless 僅接受字串 "true"。
+func ParseMediaFireBrowserSettings(engine, chromeMode, execPath string, timeoutSec int, headless string) MediaFireBrowserSettings {
 	ready := timeoutSec
 	if ready <= 0 {
 		ready = MediaFireDefaultReadyTimeoutSec
@@ -89,6 +91,7 @@ func ParseMediaFireBrowserSettings(engine, chromeMode, execPath string, timeoutS
 		ChromeMode:   NormalizeMediaFireChromeMode(chromeMode),
 		ExecPath:     strings.TrimSpace(execPath),
 		ReadyTimeout: time.Duration(min(max(ready, MediaFireMinReadyTimeoutSec), MediaFireMaxReadyTimeoutSec)) * time.Second,
+		Headless:     strings.EqualFold(strings.TrimSpace(headless), "true"),
 	}
 }
 
@@ -104,6 +107,7 @@ func (s MediaFireBrowserSettings) BrowserOptions(proxyURL, dataDir string) Brows
 		ProxyURL:     proxyURL,
 		DataDir:      dataDir,
 		ReadyTimeout: s.ReadyTimeout,
+		Headless:     s.Headless,
 	}
 }
 
@@ -174,6 +178,17 @@ func redactProxyError(err error, proxyURL string) error {
 func reportMediaFireStage(req MediaFireDownloadRequest, stage string) {
 	if req.OnStage != nil {
 		req.OnStage(stage)
+	}
+}
+
+// mediaFireChallengeReporter 把瀏覽器的自動點擊挑戰轉成任務事件，讓日誌看得出
+// 任務在哪個檔案上被人機驗證攔下、自動點擊了幾次。
+func mediaFireChallengeReporter(req MediaFireDownloadRequest) func(attempt int) {
+	if req.OnStage == nil {
+		return nil
+	}
+	return func(attempt int) {
+		reportMediaFireStage(req, fmt.Sprintf("偵測到人機驗證，自動點擊核取方塊（第 %d 次）", attempt))
 	}
 }
 
@@ -259,7 +274,10 @@ func downloadMediaFireHybrid(ctx context.Context, req MediaFireDownloadRequest, 
 	}
 	reportMediaFireStage(req, "以瀏覽器開啟頁面取得直鏈")
 	var info mediaFirePageInfo
-	err := sess.WithPage(ctx, req.PageURL, mediaFireReadySelector, func(p *BrowserPage) error {
+	err := sess.WithPage(ctx, req.PageURL, WithPageOptions{
+		ReadySelector: mediaFireReadySelector,
+		OnChallenge:   mediaFireChallengeReporter(req),
+	}, func(p *BrowserPage) error {
 		if err := p.EvalJSON(ctx, mediaFirePageScript, &info); err != nil {
 			return err
 		}
@@ -357,7 +375,10 @@ func downloadMediaFireBrowser(ctx context.Context, req MediaFireDownloadRequest,
 		info mediaFirePageInfo
 		dl   BrowserDownloadResult
 	)
-	err := sess.WithPage(ctx, pageURL, readySelector, func(p *BrowserPage) error {
+	err := sess.WithPage(ctx, pageURL, WithPageOptions{
+		ReadySelector: readySelector,
+		OnChallenge:   mediaFireChallengeReporter(req),
+	}, func(p *BrowserPage) error {
 		direct := req.PageURL
 		if kind != "direct" {
 			if err := p.EvalJSON(ctx, mediaFirePageScript, &info); err != nil {
@@ -402,7 +423,9 @@ func resolveMediaFireNameViaBrowser(ctx context.Context, pageURL string, opt Med
 		}
 	}
 	var info mediaFirePageInfo
-	err := opt.Browser.WithPage(ctx, pageURL, mediaFireReadySelector, func(p *BrowserPage) error {
+	err := opt.Browser.WithPage(ctx, pageURL, WithPageOptions{
+		ReadySelector: mediaFireReadySelector,
+	}, func(p *BrowserPage) error {
 		return p.EvalJSON(ctx, mediaFirePageScript, &info)
 	})
 	if err != nil {

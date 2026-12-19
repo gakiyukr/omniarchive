@@ -16,13 +16,30 @@ import (
 
 // chromeIntegrationSite 提供貼近 MediaFire 的測試站台：頁面先顯示檢查畫面，
 // 由指令稿在延遲後才插入下載按鈕，模擬人機驗證通過後才出現可下載元素；
-// neverReady 為 true 時按鈕永遠不出現。
-func chromeIntegrationSite(t *testing.T, authMode string, neverReady bool) *httptest.Server {
+// neverReady 為 true 時按鈕永遠不出現；challenge 為 true 時先插入 Cloudflare
+// Turnstile 風格的挑戰容器，收到真實滑鼠點擊後才視為通過並插入下載按鈕。
+func chromeIntegrationSite(t *testing.T, authMode string, neverReady, challenge bool) *httptest.Server {
 	t.Helper()
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 24<<10) // 384 KiB，足以產生進度事件
 	insert := `document.body.innerHTML = '<a id="downloadButton" href="/cdn/report.bin"><span class="dl-btn-label" title="report.zip">Download</span></a>';`
 	if neverReady {
 		insert = `/* 人機驗證始終未通過 */`
+	}
+	if challenge {
+		// 挑戰容器：真實滑鼠事件（isTrusted）按下核取方塊區域才通過；
+		// 以 pointerdown 記錄座標，供斷言點擊落在核取方塊的預期區域內
+		insert = `window.__clicks = [];
+			const box = document.createElement('div');
+			box.className = 'cf-turnstile';
+			box.style.cssText = 'width:300px;height:65px;margin:40px';
+			box.addEventListener('pointerdown', function (e) { window.__clicks.push([e.clientX, e.clientY, e.isTrusted]); });
+			document.body.appendChild(box);
+			document.addEventListener('pointerdown', function (e) {
+				if (e.isTrusted && e.target === box) {
+					box.remove();
+					document.body.innerHTML = '<a id="downloadButton" href="/cdn/report.bin"><span class="dl-btn-label" title="report.zip">Download</span></a>';
+				}
+			});`
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -124,7 +141,7 @@ func TestChromeIntegration(t *testing.T) {
 	}
 
 	// 1. browser：頁面在指令稿執行後才出現按鈕，檔案由瀏覽器下載後落地
-	open := chromeIntegrationSite(t, "", false)
+	open := chromeIntegrationSite(t, "", false, false)
 	first, firstData := download("browser", open, MediaFireChromeModeBrowser)
 
 	// 2. 同一工作階段再開一個分頁：分頁關閉後瀏覽器仍可繼續使用
@@ -146,15 +163,46 @@ func TestChromeIntegration(t *testing.T) {
 	}
 
 	// 3. hybrid：以頁面 Cookie 與 navigator.userAgent 送 HTTP 下載
-	download("hybrid", chromeIntegrationSite(t, "cookie", false), MediaFireChromeModeHybrid)
+	download("hybrid", chromeIntegrationSite(t, "cookie", false, false), MediaFireChromeModeHybrid)
 
 	// 4. hybrid 被拒後回退 browser：CDN 只接受瀏覽器才會送出的 Sec-Fetch 標頭
-	download("hybrid-fallback", chromeIntegrationSite(t, "browser", false), MediaFireChromeModeHybrid)
+	download("hybrid-fallback", chromeIntegrationSite(t, "browser", false, false), MediaFireChromeModeHybrid)
+
+	// 4b. Cloudflare 挑戰：頁面先出現 Turnstile 風格容器，自動點擊後才插入下載按鈕
+	challengeSite := chromeIntegrationSite(t, "browser", false, true)
+	challengeStages := []string{}
+	challengePart := filepath.Join(t.TempDir(), "challenge.part")
+	if _, err := DownloadMediaFire(ctx, MediaFireDownloadRequest{
+		PageURL:      challengeSite.URL + "/file/chlng00000001",
+		PartPath:     challengePart,
+		AllowPrivate: true,
+		Engine:       MediaFireEngineChrome,
+		ChromeMode:   MediaFireChromeModeBrowser,
+		Browser:      sess,
+		OnStage:      func(stage string) { challengeStages = append(challengeStages, stage) },
+	}); err != nil {
+		t.Fatalf("挑戰自動點擊流程失敗: %v", err)
+	}
+	if raw, err := os.ReadFile(challengePart); err != nil || len(raw) < 300<<10 {
+		t.Fatalf("挑戰流程應完成下載: read err=%v len=%d", err, len(raw))
+	}
+	// 就緒輪詢探測到 .cf-turnstile 容器 → 派發真實滑鼠事件 → 頁面插入下載按鈕。
+	// 通過的證據就是下載本身：容器不點掉，下載按鈕永遠不會出現。
+	var sawChallengeStage bool
+	for _, s := range challengeStages {
+		if strings.Contains(s, "自動點擊核取方塊") {
+			sawChallengeStage = true
+		}
+	}
+	if !sawChallengeStage {
+		t.Fatalf("挑戰流程應回報自動點擊階段，得 stages=%v", challengeStages)
+	}
+	t.Logf("挑戰流程完成: stages=%v", challengeStages)
 
 	// 5. 人機驗證始終未通過：回報未就緒並指出停在哪個畫面
 	part := filepath.Join(t.TempDir(), "never.part")
 	_, err = DownloadMediaFire(ctx, MediaFireDownloadRequest{
-		PageURL:      chromeIntegrationSite(t, "", true).URL + "/file/never00000001",
+		PageURL:      chromeIntegrationSite(t, "", true, false).URL + "/file/never00000001",
 		PartPath:     part,
 		AllowPrivate: true,
 		Engine:       MediaFireEngineChrome,
@@ -176,7 +224,7 @@ func TestChromeIntegration(t *testing.T) {
 	if err := sess.Close(); err != nil {
 		t.Fatalf("關閉工作階段失敗: %v", err)
 	}
-	if err := sess.WithPage(ctx, "", "", func(*BrowserPage) error { return nil }); !errors.Is(err, ErrBrowserClosed) {
+	if err := sess.WithPage(ctx, "", WithPageOptions{}, func(*BrowserPage) error { return nil }); !errors.Is(err, ErrBrowserClosed) {
 		t.Fatalf("關閉後應拒絕開啟分頁，得: %v", err)
 	}
 	// select 取號不得受阻：名額已歸還

@@ -75,6 +75,10 @@ if [[ -z "$CHROME_BIN" ]]; then
   echo "提示：未安裝 Chrome／Chromium（MediaFire 下載預設需要；apt install chromium，"
   echo "      或安裝後於 Web「設定 → MediaFire」指定執行檔路徑，或將下載引擎改為 http）"
 fi
+# 有頭模式的虛擬顯示：未安裝 Xvfb 時 MediaFire 會退回無頭模式（通過率較差）
+if ! command -v Xvfb >/dev/null; then
+  echo "提示：未安裝 Xvfb（MediaFire 有頭模式需要；apt install xvfb，或於「設定 → MediaFire」勾選無頭模式）"
+fi
 
 echo ""
 echo "部署完成。後續步驟："

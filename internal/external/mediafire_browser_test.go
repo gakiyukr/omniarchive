@@ -117,12 +117,13 @@ type fakeBrowserSession struct {
 	pageErr  error  // WithPage 直接回報的錯誤（模擬人機驗證未通過）
 	dlErr    error  // Download 直接回報的錯誤
 
-	mu        sync.Mutex
-	pages     []string
-	selectors []string
-	dlURLs    []string
-	clicks    int
-	closed    bool
+	mu         sync.Mutex
+	pages      []string
+	selectors  []string
+	challenges []int // OnChallenge 收到的嘗試編號
+	dlURLs     []string
+	clicks     int
+	closed     bool
 }
 
 func newFakeBrowser(site *mfTestSite) *fakeBrowserSession {
@@ -138,9 +139,12 @@ func newFakeBrowser(site *mfTestSite) *fakeBrowserSession {
 	}
 }
 
-func (f *fakeBrowserSession) WithPage(ctx context.Context, pageURL string, readySelector string, fn func(p *BrowserPage) error) error {
+func (f *fakeBrowserSession) WithPage(ctx context.Context, pageURL string, opts WithPageOptions, fn func(p *BrowserPage) error) error {
 	f.mu.Lock()
-	f.pages, f.selectors = append(f.pages, pageURL), append(f.selectors, readySelector)
+	f.pages, f.selectors = append(f.pages, pageURL), append(f.selectors, opts.ReadySelector)
+	if opts.OnChallenge != nil {
+		f.challenges = append(f.challenges, 1) // fake 不模擬挑戰頁；僅記錄回調存在
+	}
 	f.mu.Unlock()
 	if f.pageErr != nil {
 		return f.pageErr
@@ -739,7 +743,7 @@ func TestLazyBrowserSessionLifecycle(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatalf("關閉未啟動的工作階段應成功，得: %v", err)
 	}
-	if err := l.WithPage(context.Background(), "", "", func(*BrowserPage) error { return nil }); !errors.Is(err, ErrBrowserClosed) {
+	if err := l.WithPage(context.Background(), "", WithPageOptions{}, func(*BrowserPage) error { return nil }); !errors.Is(err, ErrBrowserClosed) {
 		t.Fatalf("關閉後應拒絕開啟分頁，得: %v", err)
 	}
 }
@@ -752,7 +756,7 @@ func TestLazyBrowserSessionTypedNilIsSafe(t *testing.T) {
 	if sess == nil {
 		t.Skip("此 Go 版本對 nil 具體型別的介面判斷為 nil")
 	}
-	if err := sess.WithPage(context.Background(), "", "", func(*BrowserPage) error { return nil }); err == nil {
+	if err := sess.WithPage(context.Background(), "", WithPageOptions{}, func(*BrowserPage) error { return nil }); err == nil {
 		t.Fatal("未建立的工作階段應回報錯誤")
 	}
 	if v := sess.Version(); v != "" {
@@ -765,32 +769,38 @@ func TestLazyBrowserSessionTypedNilIsSafe(t *testing.T) {
 
 // 設定型別是 Worker、設定頁、解析入口與 Bot 共用的唯一來源：預設值與範圍夾取只能在此定義。
 func TestParseMediaFireBrowserSettings(t *testing.T) {
-	def := ParseMediaFireBrowserSettings("", "", "", 0)
+	def := ParseMediaFireBrowserSettings("", "", "", 0, "")
 	if def.Engine != MediaFireEngineChrome || def.ChromeMode != MediaFireChromeModeBrowser ||
-		def.ExecPath != "" || def.ReadyTimeout != 90*time.Second || !def.UsesBrowser() {
+		def.ExecPath != "" || def.ReadyTimeout != 90*time.Second || !def.UsesBrowser() || def.Headless {
 		t.Fatalf("預設設定不符: %+v", def)
 	}
 
-	got := ParseMediaFireBrowserSettings(" AUTO ", " Hybrid ", "  /usr/bin/chromium  ", 120)
+	got := ParseMediaFireBrowserSettings(" AUTO ", " Hybrid ", "  /usr/bin/chromium  ", 120, " true ")
 	if got.Engine != MediaFireEngineAuto || got.ChromeMode != MediaFireChromeModeHybrid ||
-		got.ExecPath != "/usr/bin/chromium" || got.ReadyTimeout != 120*time.Second {
+		got.ExecPath != "/usr/bin/chromium" || got.ReadyTimeout != 120*time.Second || !got.Headless {
 		t.Fatalf("設定應正規化: %+v", got)
+	}
+	// headless 僅接受字串 "true"；其他值一律有頭（有頭為預設，不明確關閉不視為啟用）
+	for _, v := range []string{"", "false", "False", "0", "yes"} {
+		if s := ParseMediaFireBrowserSettings("", "", "", 0, v); s.Headless {
+			t.Errorf("headless=%q 應為有頭模式", v)
+		}
 	}
 
 	for _, c := range []struct {
 		timeoutSec int
 		want       time.Duration
 	}{{5, 10 * time.Second}, {99999, 600 * time.Second}, {-1, 90 * time.Second}, {0, 90 * time.Second}} {
-		if got := ParseMediaFireBrowserSettings("", "", "", c.timeoutSec).ReadyTimeout; got != c.want {
+		if got := ParseMediaFireBrowserSettings("", "", "", c.timeoutSec, "").ReadyTimeout; got != c.want {
 			t.Errorf("逾時設定 %d 應得 %v，得 %v", c.timeoutSec, c.want, got)
 		}
 	}
 
 	// 無法辨識的值視為預設，http 引擎不使用瀏覽器
-	if bad := ParseMediaFireBrowserSettings("bogus", "nope", "", 0); bad.Engine != MediaFireEngineChrome || bad.ChromeMode != MediaFireChromeModeBrowser {
+	if bad := ParseMediaFireBrowserSettings("bogus", "nope", "", 0, ""); bad.Engine != MediaFireEngineChrome || bad.ChromeMode != MediaFireChromeModeBrowser {
 		t.Fatalf("無法辨識的值應採用預設: %+v", bad)
 	}
-	httpOnly := ParseMediaFireBrowserSettings("HTTP", "", "", 0)
+	httpOnly := ParseMediaFireBrowserSettings("HTTP", "", "", 0, "")
 	if httpOnly.UsesBrowser() || httpOnly.NewBrowser("", t.TempDir()) != nil {
 		t.Fatalf("http 引擎不應建立瀏覽器: %+v", httpOnly)
 	}
