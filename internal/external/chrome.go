@@ -488,15 +488,19 @@ func (s *chromeSession) Version() string {
 func (s *chromeSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		// 先請瀏覽器優雅退出；若超過寬限時間仍未結束，由 AfterFunc 取消 allocator 強制終止程序，
-		// 確保 chromedp.Cancel 與 s.cancel 絕不會永久阻塞在等待程序退出。
+		// 先請瀏覽器優雅退出；若超過寬限時間仍未結束，由 AfterFunc 取消 allocator 強制終止程序。
+		// 注意：chromedp.Cancel 內部已會呼叫根 context 的 cancel 並等待 c.allocated；
+		// 瀏覽器從未啟動成功時 c.allocated 不會關閉而僅含 1 個權杖，不可再重複呼叫 s.cancel()，
+		// 否則第二次讀取 c.allocated 會永久死鎖。
 		cctx, cancel := context.WithTimeout(s.rootCtx, chromeCloseGrace)
 		stopKill := context.AfterFunc(cctx, s.allocCancel)
-		_ = chromedp.Cancel(cctx)
+		err := chromedp.Cancel(cctx)
 		stopKill()
 		cancel()
+		if errors.Is(err, chromedp.ErrInvalidContext) {
+			s.cancel()
+		}
 		s.allocCancel()
-		s.cancel()
 		removeAllRetry(s.dataDir)
 		if s.release != nil {
 			s.release()
