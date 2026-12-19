@@ -53,10 +53,28 @@ echo "── systemd ──"
 cp deploy/tg-archive.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable tg-archive
+# 硬化設定只在程序啟動時套用：沿用的舊程序仍受 MemoryDenyWriteExecute 限制，Chrome 無法啟動
+if systemctl is-active --quiet tg-archive; then
+  echo "注意：tg-archive 正在運行，請執行 systemctl restart tg-archive 套用新的 systemd 設定（MediaFire 的 Chrome 下載需要）。"
+fi
 
 echo "── 依賴檢查 ──"
 command -v rclone >/dev/null || echo "提示：未安裝 rclone（上傳功能需要；apt install rclone）"
 command -v 7zz >/dev/null || echo "提示：未安裝 7zz（解壓功能需要；apt install 7zip 或官方靜態二進位）"
+# MediaFire 的預設下載引擎以無頭 Chrome 通過 Cloudflare 驗證；候選清單與執行期的自動偵測一致
+# （含 snap 等不在服務預設 PATH 中的絕對路徑）
+CHROME_BIN=""
+for c in headless_shell headless-shell chromium chromium-browser google-chrome google-chrome-stable \
+         google-chrome-beta /usr/bin/google-chrome /usr/local/bin/chrome /snap/bin/chromium chrome; do
+  if command -v "$c" >/dev/null; then
+    CHROME_BIN="$c"
+    break
+  fi
+done
+if [[ -z "$CHROME_BIN" ]]; then
+  echo "提示：未安裝 Chrome／Chromium（MediaFire 下載預設需要；apt install chromium，"
+  echo "      或安裝後於 Web「設定 → MediaFire」指定執行檔路徑，或將下載引擎改為 http）"
+fi
 
 echo ""
 echo "部署完成。後續步驟："

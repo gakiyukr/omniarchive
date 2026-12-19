@@ -30,8 +30,11 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/var/lib/tg-archive /var/log/tg-archive
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-MemoryDenyWriteExecute=yes
+# AF_NETLINK：MediaFire 的 Chrome 下載引擎以 netlink 列舉網路介面
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# MemoryDenyWriteExecute=yes 會讓 Chrome（V8 JIT 與軟體渲染）無法啟動，
+# 而 MediaFire 的預設下載引擎需要它。不使用該功能時可改回 yes 以取得較強防護。
+# MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 
 # 日誌交由 journald（另可配置 logging.dir 落檔）

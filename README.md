@@ -14,6 +14,7 @@
 | 檔名模板與衝突策略 | 自訂檔名模板（`{date}`/`{time}`/`{msg_id}`/`{name}`/`{ext}`/`{caption}`）與三種衝突策略（`rename` / `overwrite` / `skip`） |
 | 連結下載 | 貼 `t.me/...` 連結即解析（公開 username 經 resolveUsername、私有 `c/<id>` 直查）；解析後由使用者**手動勾選**下載範圍：訊息媒體 / 評論區 / 訊息＋評論區（**單一任務**混合兩個 peer，產物落同一資料夾） / 壓縮文件（下載後解壓），程式不自行判斷；**轉發消息**顯示 fwd 溯源並可**反查原消息與原帖評論區**（原頻道可達時）；**相冊組**自動探測整組消息 ID 支援下載整組 |
 | 外部下載源 | 內建 **yt-dlp**（含安全旗標黑名單與多代理自動輪換）、**安全 HTTP 直鏈**（SSRF 防護 + `.part` Range 續傳）與 **Aria2 JSON-RPC**（支援磁力連結與直鏈），並無縫銜接解壓與 Rclone 上傳 |
+| MediaFire 下載 | 貼 `mediafire.com` 單檔／資料夾連結（或 `download*.mediafire.com` 直鏈）即展開並下載；**遇 Cloudflare 人機驗證時以無頭 Chrome 自動通過**（chromedp，純 Go），可由 Chrome 直接下載，或取直鏈＋Cookie／UA 後交 HTTP 續傳（被拒自動回退）；沿用外部代理清單與任務級代理模式，代理帳密經 CDP 回覆、不進命令列 |
 | JS 解析器插件 | 內建純 Go 沙盒（`goja`，零 CGO），相容 ABI v1（`registerParser` / `ghttp` / `console`），15 秒執行逾時保護，內建 FxTwitter 範例，支援 Web 即時試跑與一鍵建任務 |
 | Telegraph 圖片 | 貼 `telegra.ph/<頁面>` 連結，經官方 `api.telegra.ph/getPage` 解析頁面並下載**全部圖片**（jpg/png/gif/webp）；不需 Telegram 帳號，`.part` 續傳 + SHA-256 去重，可選下載後上傳 |
 | 目標資料夾 | `config.dest_name` 將產物落入 `files/<名稱>/`；去重命中時複製既有檔案而非重新下載，確保檔案確實落在指定資料夾 |
@@ -61,7 +62,7 @@ cd web && npm ci && npm run build && cd .. && go build -o bin/tg-archive ./cmd/t
 ```bash
 # 於 VPS 以 root 執行
 sudo bash deploy/install.sh bin/tg-archive-linux-amd64
-# 依賴：apt install rclone 7zip（7zz）
+# 依賴：apt install rclone 7zip（7zz）；MediaFire 的預設下載引擎另需 chromium
 ```
 
 或手動：
@@ -169,11 +170,11 @@ tg-archive run --web                   # http://127.0.0.1:8080
 | 總覽 | 統計、任務 / 上傳概況（3s 輪詢） |
 | Telegram | 賬號卡片管理：每張卡對應一個賬號（啟用/停用、同步聊天、獨立 API 憑證、移除）；「+ 新增賬號」手機號 / QR / tdata 登入；聊天同步 |
 | 頻道監聽 | 新增／編輯／啟停頻道監聽規則（自訂輪詢間隔、目標資料夾、解壓與上傳目標）、即時檢視游標與最近任務、手動觸發檢查 |
-| 任務 | 概況卡片 + 任務隊列；「+ 新增任務」彈窗（Telegram 連結 / Telegraph 圖片兩個頁籤）、點列開啟詳情彈窗（進度 / 設定 / 項目明細 / 暫停 / 繼續 / 取消 / 重試 / 補上傳 / 下載賬號） |
+| 任務 | 概況卡片 + 任務隊列；「+ 新增任務」彈窗（Telegram 連結 / Telegraph 圖片 / MediaFire / 外部下載 / 插件頁籤）、點列開啟詳情彈窗（進度 / 設定 / 項目明細 / 暫停 / 繼續 / 取消 / 重試 / 補上傳 / 下載賬號） |
 | 壓縮包 | 解壓記錄與密碼庫 |
 | 上傳 | **預設上傳目標**、**可視化 rclone 配置編輯器**（新增／編輯／複製／刪除 Remote、一鍵測試連線、原始 INI 編輯）、上傳記錄、重試 / 補上傳 |
 | 本地檔案 | 本地產物清單與上傳狀態、清理預覽、勾選確認後刪除已上傳檔案（另支援經額外二次確認框刪除未上傳檔案） |
-| 設定 | 運行時設置熱更新（鍵白名單與數值範圍校驗）、憑證脫敏顯示 |
+| 設定 | 運行時設置熱更新（鍵白名單與數值範圍校驗）、憑證脫敏顯示、外部下載代理（含連通測試）、MediaFire 下載引擎（含 Chrome 測試） |
 | 日誌 | 事件等級過濾 |
 
 **本地檔案清理流程**：在「本地檔案」頁檢視每個檔案的上傳狀態 →
@@ -199,11 +200,52 @@ tg-archive run --web                   # http://127.0.0.1:8080
 **本地檔案保留**：新建任務的 `keep_local` 預設為 `true`（可顯式傳 `false`），
 上傳成功也不自動刪除本機檔案；清理一律走上一節的顯式確認流程。
 
+### 6. MediaFire 下載（Chrome 引擎）
+
+貼 `mediafire.com` 的單檔（`/file/...`）、資料夾（`/folder/...`）連結，或瀏覽器取得的
+`download*.mediafire.com` 直鏈，即可展開並下載（Web「新增任務 → MediaFire」，或於 Telegram Bot
+直接傳連結），並無縫銜接解壓與上傳。解析優先走 MediaFire API；**遇到 Cloudflare 人機驗證時，
+改以無頭 Chrome 開啟頁面自動通過**（[chromedp](https://github.com/chromedp/chromedp)，純 Go 實作）。
+
+**部署需求**：伺服器需安裝 Chrome／Chromium。每個 Chrome 實例約需數百 MB 記憶體，
+全系統同時最多執行一個實例（多個任務需要時依序排隊）。
+
+```bash
+apt install chromium        # Debian／Ubuntu；亦支援 google-chrome、headless-shell
+```
+
+> **升級注意**：既有安裝升級後，MediaFire 下載**預設改走 Chrome**。未安裝 Chrome 時任務會得到
+> 含安裝提示的明確錯誤——可先安裝，或於「設定 → MediaFire」把下載引擎改為 `http`。
+> systemd unit 已移除 `MemoryDenyWriteExecute=yes`（它會讓 Chrome 無法啟動）並開放
+> `AF_NETLINK`；自行維護 unit 者請比照調整。硬化設定只在程序啟動時套用，**必須重啟服務**才生效。
+
+**設定（設定 → MediaFire，保存後即時生效）**：
+
+| 設定 | 預設 | 說明 |
+|---|---|---|
+| 下載引擎 `mediafire.engine` | `chrome` | `chrome`：一律以瀏覽器；`auto`：先以 HTTP，遇人機驗證或取不到直鏈才改用瀏覽器；`http`：僅 HTTP（遇驗證會失敗） |
+| 下載方式 `mediafire.chrome_mode` | `browser` | `browser`：由 Chrome 直接下載整個檔案；`hybrid`：Chrome 取得直鏈、Cookie 與 UA 後交 HTTP 下載（保留斷點續傳、省代理流量），直鏈被拒時自動回退 `browser` |
+| Chrome 路徑 `mediafire.chrome_path` | 自動偵測 | 留空時依序尋找 `headless_shell`、`chromium`、`google-chrome` 等；偵測不到再填完整路徑 |
+| 頁面就緒逾時 `mediafire.browser_timeout_sec` | `90` | 等待頁面（含自動通過的人機驗證）出現下載按鈕的上限，10–600 秒 |
+
+**代理**：沿用「外部下載代理」清單與每次建任務時選擇的代理模式。有代理時 Chrome 以該代理連線；
+代理的帳號密碼**不進命令列**，改經 CDP 回覆。Chrome 不支援帶帳密的 SOCKS 代理，請改用 HTTP 代理。
+`browser` 方式無法只讓解析走代理——選「僅解析走代理」等同全程走代理；要省代理流量請用 `hybrid`。
+
+**測試 Chrome**：設定頁的「測試 Chrome」會以目前的路徑與所選代理實際啟動瀏覽器並查詢出口 IP，
+一次確認執行檔、代理與代理帳密認證都能運作（Chrome 能啟動不代表能連外）。Ubuntu 的
+`apt install chromium` 取得的是 snap 版本；若它在「測試 Chrome」中啟動失敗，可改裝 Google Chrome
+的 `.deb` 套件（會被自動偵測）。
+
+**限制**：需要點選的互動式驗證在無頭瀏覽器中仍無法完成，會以逾時收場；`hybrid` 帶了 Cookie
+與 UA 仍可能因 TLS 指紋被拒，這種情況會自動回退 `browser`。
+
 ## 配置補充
 
 YAML 僅為**啟動引導**，運行時設置存於 SQLite `settings` 表。即時生效的項目：
 API 憑證、預設上傳目標、rclone 傳輸參數（`config_mode` / `transfers` / `bwlimit` /
-`retries`，Worker 每次上傳前讀取）。`limits.*` 與 `extract.*` 仍屬啟動引導項，
+`retries`，Worker 每次上傳前讀取）、MediaFire 下載引擎（`mediafire.*`，每次解析與下載前讀取）。
+`limits.*` 與 `extract.*` 仍屬啟動引導項，
 修改後需重啟服務。`rclone_config_path` 為啟動引導項，可由
 `TG_ARCHIVE_RCLONE_CONFIG_PATH` 環境變數注入，並由所有 rclone 呼叫一致套用。
 
@@ -309,7 +351,7 @@ deploy/                systemd unit / 安裝腳本 / 配置示例
 
 ### 已知限制
 
-目前仍可持續增強的項目包括：SQLite 單連線在高併發下的效能調優、失敗任務自動指數退避重試、SSE 逐塊（per-chunk）即時進度推送，以及啟動引導項（`limits.*` / `extract.*`）修改後仍需重啟服務。
+目前仍可持續增強的項目包括：SQLite 單連線在高併發下的效能調優、失敗任務自動指數退避重試、SSE 逐塊（per-chunk）即時進度推送，以及啟動引導項（`limits.*` / `extract.*`）修改後仍需重啟服務。MediaFire 的 Chrome 下載引擎受限於瀏覽器本身的資源需求：每個 Chrome 實例約需數百 MB 記憶體，且全系統同時只執行一個實例。
 
 ## License
 
