@@ -10,23 +10,35 @@ import (
 	"github.com/gakiyukr/tg-archive/internal/errcode"
 )
 
-func TestMultipartGroupIndexBlocksMissingVolumes(t *testing.T) {
+func TestMultipartPlanWaitsForAllDownloadsAndBlocksRawUpload(t *testing.T) {
 	items := []Item{
 		{ID: 1, FileName: "Pack.part1.rar", Status: ItemDownloaded},
 		{ID: 2, FileName: "Pack.part2.rar", Status: ItemDownloaded},
-		{ID: 3, FileName: "Pack.part3.rar", Status: ItemFailedDL},
+		// 模擬未預覽連結下載失敗：檔名仍為 item_003，尚未取得真實檔名
+		{ID: 3, FileName: "item_003", SourceURL: "https://www.mediafire.com/file/abc/Pack.part3.rar/file", Status: ItemFailedDL},
 		{ID: 4, FileName: "Solo.rar", Status: ItemDownloaded},
 	}
-	groups := buildMultipartGroupIndex(items)
+	plan := buildMultipartPlan(items)
 
-	if blocked, missing := isBlockedByMissingVolume(items[0], groups); !blocked || len(missing) != 1 || missing[0] != "Pack.part3.rar" {
-		t.Fatalf("缺卷首卷應被暫緩：blocked=%v missing=%v", blocked, missing)
+	if waiting, missing := plan.isWaitingForAllDownloads(items[0]); !waiting || len(missing) != 1 {
+		t.Fatalf("任務尚有未完成下載項目時，分卷主卷必須等待全部下載完成：waiting=%v missing=%v", waiting, missing)
 	}
-	if blocked, _ := isBlockedByMissingVolume(items[1], groups); !blocked {
-		t.Fatalf("缺卷續卷亦應被暫緩")
+	if waiting, _ := plan.isWaitingForAllDownloads(items[1]); !waiting {
+		t.Fatalf("分卷續卷亦必須等待全部下載完成")
 	}
-	if blocked, _ := isBlockedByMissingVolume(items[3], groups); blocked {
-		t.Fatalf("同任務獨立單卷不應受缺卷組影響")
+	if waiting, _ := plan.isWaitingForAllDownloads(items[3]); waiting {
+		t.Fatalf("非分卷獨立壓縮包不應被分卷等待條件卡住")
+	}
+
+	// 啟用解壓的任務中：無論缺卷還是主卷密碼錯，分卷原檔（主卷與續卷）都絕不可直接當單檔上傳
+	extractTask := &Task{ID: 1, Type: TypeMediaFire, Config: Config{Extract: true, AutoUpload: true}}
+	if !plan.shouldDeferRawMultipartUpload(extractTask, items[0]) || !plan.shouldDeferRawMultipartUpload(extractTask, items[1]) {
+		t.Fatalf("解壓任務中的分卷原檔不可偷跑上傳")
+	}
+	// 純下載不上傳解壓（Extract=false）時：允許正常上傳原檔
+	rawBackupTask := &Task{ID: 2, Type: TypeMediaFire, Config: Config{Extract: false, AutoUpload: true}}
+	if plan.shouldDeferRawMultipartUpload(rawBackupTask, items[0]) {
+		t.Fatalf("未啟用解壓的純備份任務應允許直接上傳分卷原檔")
 	}
 }
 
@@ -39,9 +51,9 @@ func TestExtractItemSecondaryWithoutPrimaryReturnsTGAARC7002(t *testing.T) {
 	w := &Worker{extractDir: filepath.Join(dir, "ex")}
 	task := &Task{ID: 1, Type: TypeMediaFire, Config: Config{Extract: true}}
 	item := Item{ID: 10, TaskID: 1, FileName: "OnlyPart2.part2.rar", LocalPath: secPath, Status: ItemDownloaded}
-	groups := buildMultipartGroupIndex([]Item{item})
+	plan := buildMultipartPlan([]Item{item})
 
-	err := w.extractItem(context.Background(), task, item, groups)
+	err := w.extractItem(context.Background(), task, item, plan)
 	if err == nil {
 		t.Fatalf("缺少首卷時不應靜默略過，應回傳錯誤")
 	}

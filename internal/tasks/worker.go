@@ -768,30 +768,64 @@ type multipartGroupState struct {
 	members        []Item   // 屬於該分卷組的全部項目
 }
 
+// multipartPlan 彙總整個任務的分卷狀態與下載完成門檻：
+// 只要任務內含分卷壓縮包，必須等全任務下載階段全部完成（無任何 pending/downloading/failed_dl），
+// 才由主卷統一執行解壓，主卷成功後再一次性將同組續卷結算為 skipped(multipart_secondary)。
+type multipartPlan struct {
+	hasIncompleteDownloads  bool
+	incompleteDownloadNames []string
+	groups                  map[string]*multipartGroupState
+}
+
+// itemVolumeCheckName 推導項目的分卷比對檔名：
+// 依序取 FileName（排除尚未下載落盤的 item_NNN 佔位名）> LocalPath 基名 > SourceURL 路徑檔名。
 func itemVolumeCheckName(it Item) string {
-	if name := strings.TrimSpace(it.FileName); name != "" {
+	if name := strings.TrimSpace(it.FileName); name != "" && !strings.HasPrefix(name, "item_") {
 		return name
 	}
 	if it.LocalPath != "" {
 		return filepath.Base(it.LocalPath)
 	}
-	return ""
+	if rawURL := strings.TrimSpace(it.SourceURL); rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
+			segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+			if len(segs) > 0 {
+				cand := segs[len(segs)-1]
+				if strings.EqualFold(cand, "file") && len(segs) >= 2 {
+					cand = segs[len(segs)-2]
+				}
+				if unesc, uerr := url.PathUnescape(cand); uerr == nil {
+					cand = unesc
+				}
+				if clean := strings.TrimSpace(path.Base(cand)); clean != "" {
+					return clean
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(it.FileName)
 }
 
-// buildMultipartGroupIndex 依分卷組鍵掃描任務項目，供解壓階段避開缺卷硬解、
-// 防止未解壓分卷提前上傳，以及於清理原壓縮包時一併移除同組續卷。
-func buildMultipartGroupIndex(items []Item) map[string]*multipartGroupState {
-	groups := make(map[string]*multipartGroupState)
+// buildMultipartPlan 掃描任務全量項目，建立分卷組索引與全任務未完成下載標記。
+func buildMultipartPlan(items []Item) *multipartPlan {
+	plan := &multipartPlan{
+		groups: make(map[string]*multipartGroupState),
+	}
 	for _, it := range items {
 		name := itemVolumeCheckName(it)
+		switch it.Status {
+		case ItemPending, ItemDownloading, ItemFailedDL:
+			plan.hasIncompleteDownloads = true
+			plan.incompleteDownloadNames = append(plan.incompleteDownloadNames, name)
+		}
 		gk, isPrimary, _ := archive.VolumeGroupKeyForFile(name)
 		if gk == "" {
 			continue
 		}
-		st := groups[gk]
+		st := plan.groups[gk]
 		if st == nil {
 			st = &multipartGroupState{}
-			groups[gk] = st
+			plan.groups[gk] = st
 		}
 		st.members = append(st.members, it)
 		if isPrimary {
@@ -802,20 +836,59 @@ func buildMultipartGroupIndex(items []Item) map[string]*multipartGroupState {
 			st.missingVolumes = append(st.missingVolumes, name)
 		}
 	}
-	return groups
+	return plan
 }
 
-// isBlockedByMissingVolume 判斷需要解壓的項目是否屬於「同組仍有分卷未下載完成」的分卷壓縮包。
-func isBlockedByMissingVolume(it Item, groups map[string]*multipartGroupState) (bool, []string) {
+// isMultipartItem 判斷項目是否為分卷壓縮包成員（明確分卷格式，或同任務含 ≥2 個成員的舊式 .rar+.r00 / .zip+.z01）。
+func (p *multipartPlan) isMultipartItem(it Item) bool {
+	if p == nil {
+		return false
+	}
+	name := itemVolumeCheckName(it)
+	if archive.IsMultipartVolume(name) {
+		return true
+	}
+	gk, _, _ := archive.VolumeGroupKeyForFile(name)
+	if gk == "" {
+		return false
+	}
+	st := p.groups[gk]
+	return st != nil && len(st.members) > 1
+}
+
+// isWaitingForAllDownloads 回報分卷項目是否必須等待任務內所有下載項目全部完成後才能解壓。
+func (p *multipartPlan) isWaitingForAllDownloads(it Item) (bool, []string) {
+	if p == nil || !p.isMultipartItem(it) {
+		return false, nil
+	}
+	if p.hasIncompleteDownloads {
+		return true, p.incompleteDownloadNames
+	}
+	return false, nil
+}
+
+// hasGroupPrimary 回報同任務內是否存在與該項目同分卷組的入口主卷。
+func (p *multipartPlan) hasGroupPrimary(it Item) bool {
+	if p == nil {
+		return false
+	}
 	gk, _, _ := archive.VolumeGroupKeyForFile(itemVolumeCheckName(it))
 	if gk == "" {
-		return false, nil
+		return false
 	}
-	st := groups[gk]
-	if st == nil || len(st.missingVolumes) == 0 {
-		return false, nil
+	st := p.groups[gk]
+	return st != nil && st.hasPrimary
+}
+
+// shouldDeferRawMultipartUpload 在啟用解壓的任務中，任何分卷原檔（不論主卷或續卷）皆不得在未解壓狀態下被直接上傳。
+func (p *multipartPlan) shouldDeferRawMultipartUpload(t *Task, it Item) bool {
+	if p == nil || t == nil || it.Status != ItemDownloaded || it.ArchiveFormat == "none" {
+		return false
 	}
-	return true, st.missingVolumes
+	if !shouldExtractTask(t.Type, t.Config) {
+		return false
+	}
+	return p.isMultipartItem(it)
 }
 
 // maybeExtractPhase 下載階段結束後：允許解壓的任務且存在待解壓項目時進入解壓階段。
@@ -832,7 +905,7 @@ func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
 	if err != nil {
 		return err
 	}
-	groups := buildMultipartGroupIndex(items)
+	plan := buildMultipartPlan(items)
 	forceExtract := shouldExtractTask(t.Type, t.Config)
 	hasExtractWork := false
 	for _, it := range items {
@@ -840,7 +913,11 @@ func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
 		if (forceExtract || it.MediaType == string(telegram.MediaArchive)) &&
 			it.ArchiveFormat != "none" &&
 			(it.Status == ItemDownloaded || it.Status == ItemFailedEX || it.Status == ItemExtracting) {
-			if blocked, _ := isBlockedByMissingVolume(it, groups); blocked {
+			if waiting, _ := plan.isWaitingForAllDownloads(it); waiting {
+				continue
+			}
+			// 有對應主卷的續卷只隨主卷一起結算，不單獨觸發解壓階段
+			if archive.IsSecondaryVolume(itemVolumeCheckName(it)) && plan.hasGroupPrimary(it) {
 				continue
 			}
 			hasExtractWork = true
@@ -863,6 +940,8 @@ func (w *Worker) maybeExtractPhase(ctx context.Context, t *Task) error {
 }
 
 // runExtractPhase 執行解壓階段（逐項：magic bytes 驗證 → 預檢 → 密碼候選 → 記錄）。
+// 分卷規則：全任務有任一未完成下載時暫緩全部分卷解壓；全部下載完成後僅解主卷，
+// 主卷解壓成功時一併結算同組續卷為 skipped(multipart_secondary)。
 func (w *Worker) runExtractPhase(ctx context.Context, t *Task) error {
 	if w.taskStopped(ctx, t.ID) {
 		return nil
@@ -871,7 +950,7 @@ func (w *Worker) runExtractPhase(ctx context.Context, t *Task) error {
 	if err != nil {
 		return err
 	}
-	groups := buildMultipartGroupIndex(items)
+	plan := buildMultipartPlan(items)
 
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
@@ -893,16 +972,20 @@ func (w *Worker) runExtractPhase(ctx context.Context, t *Task) error {
 			continue
 		}
 
-		// 若同分卷組仍有其他分卷未下載成功（pending/downloading/failed_dl），
-		// 暫緩解壓並保留當前已下載分卷狀態，避免貿然執行 7z 連坐產生假 failed_ex 與垃圾解壓失敗記錄。
-		if blocked, missing := isBlockedByMissingVolume(item, groups); blocked {
-			w.log.Info("同組分卷尚未完整下載，暫緩解壓等待補齊",
+		// 鐵律 1：只要偵測到是分卷壓縮包且任務內仍有未完成下載項目，一律等待全部下載完成後再解壓主卷。
+		if waiting, pendingNames := plan.isWaitingForAllDownloads(item); waiting {
+			w.log.Info("任務尚有未完成下載項目，分卷壓縮包等待全部下載完成後再解壓主卷",
 				"task_id", t.ID, "item_id", item.ID, "file_name", itemVolumeCheckName(item),
-				"missing_volumes", strings.Join(missing, ", "))
+				"pending_downloads", strings.Join(pendingNames, ", "))
 			continue
 		}
 
-		if err := w.extractItem(ctx, t, item, groups); err != nil {
+		// 鐵律 2：有對應主卷的續卷絕不單獨進入解壓流程，待主卷解壓成功後統一結算。
+		if archive.IsSecondaryVolume(itemVolumeCheckName(item)) && plan.hasGroupPrimary(item) {
+			continue
+		}
+
+		if err := w.extractItem(ctx, t, item, plan); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil
 			}
@@ -939,17 +1022,14 @@ func (w *Worker) maybeUploadPhase(ctx context.Context, t *Task) error {
 	if err != nil {
 		return err
 	}
-	groups := buildMultipartGroupIndex(items)
-	forceExtract := shouldExtractTask(t.Type, t.Config)
+	plan := buildMultipartPlan(items)
 	hasUploadWork := false
 	for _, it := range items {
 		switch it.Status {
 		case ItemDownloaded:
-			// 需解壓但因缺卷而暫緩解壓的分卷原檔，絕不可提前當普通單檔上傳
-			if (forceExtract || it.MediaType == string(telegram.MediaArchive)) && it.ArchiveFormat != "none" {
-				if blocked, _ := isBlockedByMissingVolume(it, groups); blocked {
-					continue
-				}
+			// 鐵律 3：解壓任務中的分卷原檔（主卷或續卷）永不直接上傳，須等解壓完成後上傳解壓產物
+			if plan.shouldDeferRawMultipartUpload(t, it) {
+				continue
 			}
 			hasUploadWork = true
 		case ItemExtracted, ItemFailedUP, ItemUploading:
@@ -1040,17 +1120,14 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 	// 上傳來源必須存在：downloaded 用 local_path、extracted 用 extracted_dir，
 	// failed_up（僅重跑上傳階段）兩者任一即可。舊邏輯對 failed_up 要求兩個
 	// 路徑同時存在，會把單檔重試項目整批跳過。
-	groups := buildMultipartGroupIndex(items)
-	forceExtract := shouldExtractTask(t.Type, t.Config)
+	plan := buildMultipartPlan(items)
 	pending := make([]Item, 0, len(items))
 	for _, item := range items {
 		switch item.Status {
 		case ItemDownloaded:
-			// 缺卷暫緩解壓的分卷原檔不得於解壓前偷跑上傳
-			if (forceExtract || item.MediaType == string(telegram.MediaArchive)) && item.ArchiveFormat != "none" {
-				if blocked, _ := isBlockedByMissingVolume(item, groups); blocked {
-					continue
-				}
+			// 鐵律 3：解壓任務中的分卷原檔絕不偷跑當普通單檔上傳
+			if plan.shouldDeferRawMultipartUpload(t, item) {
+				continue
 			}
 		case ItemExtracted, ItemFailedUP, ItemUploading:
 		default:
@@ -1655,7 +1732,7 @@ func (w *Worker) finalizeTask(ctx context.Context, taskID int64) error {
 }
 
 // extractItem 執行單項解壓：magic bytes 驗證 → ZipSlip/限額預檢 → 密碼候選迭代 → 記錄。
-func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, groups map[string]*multipartGroupState) error {
+func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, plan *multipartPlan) error {
 	// 1. crash 殘留清理：曾解壓到一半的產物目錄清空重來
 	extractDir := item.ExtractedDir
 	if extractDir == "" {
@@ -1669,25 +1746,18 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, groups map
 		return fmt.Errorf("項目缺少下載產物（local_path 為空），無法解壓")
 	}
 
-	// 1.5 分卷壓縮包非首卷（例如 .part2.rar / .7z.002 / .r00 / .z01）：
-	// 僅在同任務確實存在對應入口首卷時才略過（7z 解壓首卷時會自動合併讀取全部續卷）；
-	// 若同任務中根本沒有首卷，絕不可靜默標為 skipped 誤判任務已完成，須明確回報錯誤（TGA-ARC-7002）。
+	// 1.5 分卷壓縮包非首卷（例如 .part2.rar / .7z.002 / .r00 / .z01 / .002）：
+	// 正常情況由 runExtractPhase 跳過並在主卷解壓成功時一併結算；
+	// 僅在同任務中根本沒有首卷時會進入此處，直接回報 TGA-ARC-7002（缺少第一分卷），絕不靜默標為已完成。
 	checkName := itemVolumeCheckName(item)
 	if archive.IsSecondaryVolume(checkName) {
-		gk, _, _ := archive.VolumeGroupKeyForFile(checkName)
-		hasTaskPrimary := gk != "" && groups[gk] != nil && groups[gk].hasPrimary
-		if !hasTaskPrimary {
+		if !plan.hasGroupPrimary(item) {
 			if archive.HasPrimaryVolumeOnDisk(item.LocalPath) {
 				return fmt.Errorf("archive: 所選項目僅包含分卷續卷 %s，未納入第一分卷（missing volume）；請改選首卷發起解壓", checkName)
 			}
 			return fmt.Errorf("archive: 缺少第一分卷（missing volume），無法單獨解壓續卷 %s；請補齊首卷後再試", checkName)
 		}
-		w.log.Info("略過分卷壓縮包續卷（隨首卷自動合併解壓）",
-			"task_id", t.ID, "item_id", item.ID, "file_name", checkName)
-		return w.settleItem(ctx, item, ItemUpdate{
-			Status:     ItemSkipped,
-			SkipReason: SkipReasonMultipartSecondary,
-		})
+		return nil
 	}
 
 	// 2. Magic Bytes 驗證（架構 §7.6：副檔名僅作候選，此處為最終判定）
@@ -1792,10 +1862,12 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, groups map
 				result.FileCount = flatCount
 			}
 			w.recordExtraction(ctx, t.ID, item.ID, format.String(), result, nil, a.id)
-			// 成功：密碼使用統計 + 項目結算
+			// 成功：密碼使用統計 + 結算同組續卷 + 項目結算
 			if a.id > 0 && w.pw != nil {
 				w.pw.MarkPasswordSuccess(ctx, a.id)
 			}
+			// 主卷解壓成功後，將同分卷組的所有續卷一次性結算為 skipped(multipart_secondary)
+			w.settleSecondaryVolumes(ctx, t.ID, item, plan)
 			// 若配置自動上傳：立即將解壓出的所有實體檔案展開為獨立待上傳子項目，
 			// 讓任務詳情與進度條即時呈現逐檔上傳明細，並支援單檔失敗重試。
 			if t.Config.AutoUpload && strings.TrimSpace(t.Config.TargetRemote) != "" {
@@ -1853,6 +1925,41 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, groups map
 		})
 	}
 	return fmt.Errorf("解壓失敗: %w", lastFailure)
+}
+
+// settleSecondaryVolumes 在主卷成功解壓後，將同分卷組的所有續卷項目統一結算為 skipped(multipart_secondary)。
+func (w *Worker) settleSecondaryVolumes(ctx context.Context, taskID int64, primary Item, plan *multipartPlan) {
+	if plan == nil {
+		return
+	}
+	gk, _, _ := archive.VolumeGroupKeyForFile(itemVolumeCheckName(primary))
+	if gk == "" {
+		return
+	}
+	st := plan.groups[gk]
+	if st == nil {
+		return
+	}
+	for _, member := range st.members {
+		if member.ID == primary.ID {
+			continue
+		}
+		if !archive.IsSecondaryVolume(itemVolumeCheckName(member)) {
+			continue
+		}
+		if member.Status == ItemSkipped && member.SkipReason == SkipReasonMultipartSecondary {
+			continue
+		}
+		if w.log != nil {
+			w.log.Info("主卷已解壓完成，自動結算分卷續卷",
+				"task_id", taskID, "primary_item_id", primary.ID,
+				"secondary_item_id", member.ID, "file_name", itemVolumeCheckName(member))
+		}
+		_ = w.settleItem(ctx, member, ItemUpdate{
+			Status:     ItemSkipped,
+			SkipReason: SkipReasonMultipartSecondary,
+		})
+	}
 }
 
 // recordExtraction 寫入 extractions 表（每次嘗試一條；error 永不含密碼內容）。
