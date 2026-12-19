@@ -17,6 +17,9 @@ func openLocalProcessTestDB(t *testing.T) *database.DB {
 		t.Fatalf("開啟測試資料庫失敗: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatalf("執行資料庫遷移失敗: %v", err)
+	}
 	return db
 }
 
