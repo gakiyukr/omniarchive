@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Sparkles } from "lucide-react";
-import { api, ParseResult } from "../api";
+import { api, ParseResult, PasswordRow } from "../api";
+import {
+  buildPasswordPayload,
+  EMPTY_PASSWORD_PICKER,
+  ExtractPasswordPicker,
+  PasswordPickerValue,
+} from "../components/ExtractPasswordPicker";
 import { Field } from "../components/Modal";
 import {
   ExternalProxyEntry,
@@ -41,6 +47,8 @@ export default function ExternalDownload({
   const [proxies, setProxies] = useState<ExternalProxyEntry[]>([]);
   const [proxyMode, setProxyMode] = useState<ProxyMode>("direct");
   const [proxyID, setProxyID] = useState("");
+  const [passwords, setPasswords] = useState<PasswordRow[]>([]);
+  const [pwPicker, setPwPicker] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
 
   useEffect(() => {
     api
@@ -57,6 +65,10 @@ export default function ExternalDownload({
         if (list.length > 0) setProxyID(list[0].id);
       })
       .catch(() => setProxies([]));
+    api
+      .get<{ items: PasswordRow[] }>("/api/passwords")
+      .then((d) => setPasswords(d.items ?? []))
+      .catch(() => setPasswords([]));
   }, []);
 
   // 透過已啟用的 JS 解析器插件預先展開單一網址
@@ -123,6 +135,7 @@ export default function ExternalDownload({
 
     setBusy(true);
     try {
+      const pw = extract ? buildPasswordPayload(pwPicker) : null;
       await api.post("/api/external/tasks", {
         type: kind,
         dest_name: destName.trim(),
@@ -130,6 +143,12 @@ export default function ExternalDownload({
         auto_upload: autoUpload,
         keep_local: keepLocal,
         extract,
+        ...(pw && pw.password_mode ? { password_mode: pw.password_mode } : {}),
+        ...(pw && pw.password_ids.length > 0 ? { password_ids: pw.password_ids } : {}),
+        ...(pw && pw.manual_passwords.length > 0 ? { manual_passwords: pw.manual_passwords } : {}),
+        ...(pw && pw.save_to_vault
+          ? { save_to_vault: true, ...(pw.save_label ? { save_label: pw.save_label } : {}) }
+          : {}),
         proxy_mode: proxyMode,
         proxy_id: proxyMode === "direct" ? "" : proxyID,
         ytdlp_format: kind === "ytdlp" ? ytdlpFormat.trim() : "",
@@ -257,6 +276,14 @@ export default function ExternalDownload({
           <span>若為壓縮包自動解壓</span>
         </label>
       </div>
+
+      {extract && (
+        <ExtractPasswordPicker
+          value={pwPicker}
+          onChange={setPwPicker}
+          passwords={passwords}
+        />
+      )}
 
       {(() => {
         const submitBtn = (

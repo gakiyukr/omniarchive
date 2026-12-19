@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
 	"github.com/gakiyukr/tg-archive/internal/telegram"
 	"github.com/gakiyukr/tg-archive/internal/telegraph"
@@ -50,6 +51,8 @@ const (
 	TypeDirectLink TaskType = "direct_link"
 	TypeAria2      TaskType = "aria2"
 	TypeMediaFire  TaskType = "mediafire"
+	// TypeLocalProcess 為本地檔案管理頁發起的單獨解壓／上傳任務（免下載、免 Telegram）。
+	TypeLocalProcess TaskType = "local_process"
 )
 
 // ProxyMode 定義非 Telegram 外部下載任務的代理使用策略。
@@ -83,8 +86,10 @@ type Config struct {
 
 	// 解壓配置（archive 類任務；架構 §7.6）
 	Extract                   bool    `json:"extract,omitempty"`       // 下載後執行解壓
-	PasswordMode              string  `json:"password_mode,omitempty"` // 空=無密碼 | "vault"=密碼庫候選
-	PasswordIDs               []int64 `json:"password_ids,omitempty"`  // vault 模式：候選順序
+	PasswordMode              string  `json:"password_mode,omitempty"` // 空=無密碼 | "vault"=密碼庫候選 | "manual"=手動輸入 | "mixed"=手動+密碼庫
+	PasswordIDs               []int64 `json:"password_ids,omitempty"`  // vault/mixed 模式：候選順序
+	ManualPasswordsEnc        string  `json:"manual_passwords_enc,omitempty"`
+	ManualPasswordCount       int     `json:"manual_password_count,omitempty"`
 	DeleteArchiveAfterExtract bool    `json:"delete_archive_after_extract,omitempty"`
 	MaxExtractSize            int64   `json:"max_extract_size,omitempty"` // 覆蓋全域上限（0 = 用全域）
 	MaxFileCount              int     `json:"max_file_count,omitempty"`   // 同上
@@ -921,7 +926,65 @@ func (s *Service) Cancel(ctx context.Context, id int64) error {
 	return nil
 }
 
-// Retry 重試失敗/取消的任務。
+// EncryptManualPasswords 將使用者手動輸入的解壓密碼清單去重後以 masterKey 加密，
+// 確保 SQLite tasks.config 絕不落明文密碼。
+func EncryptManualPasswords(key [crypt.KeySize]byte, raw []string) (enc string, count int, err error) {
+	seen := make(map[string]bool, len(raw))
+	cleaned := make([]string, 0, len(raw))
+	for _, s := range raw {
+		p := strings.TrimSpace(s)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		cleaned = append(cleaned, p)
+	}
+	if len(cleaned) == 0 {
+		return "", 0, nil
+	}
+	b, err := json.Marshal(cleaned)
+	if err != nil {
+		return "", 0, err
+	}
+	enc, err = crypt.EncryptBase64(key, b)
+	if err != nil {
+		return "", 0, err
+	}
+	return enc, len(cleaned), nil
+}
+
+// DecryptManualPasswords 解密任務配置中的手動輸入密碼清單。
+func DecryptManualPasswords(key [crypt.KeySize]byte, enc string) ([]string, error) {
+	enc = strings.TrimSpace(enc)
+	if enc == "" {
+		return nil, nil
+	}
+	plain, err := crypt.DecryptBase64(key, enc)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	if err := json.Unmarshal(plain, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RetryOptions 控制重試任務時是否一併更新解壓密碼配置（例如已下載完成但密碼錯誤時直接換密碼重試解壓）。
+type RetryOptions struct {
+	UpdatePasswords     bool
+	PasswordMode        string
+	PasswordIDs         []int64
+	ManualPasswordsEnc  string
+	ManualPasswordCount int
+}
+
+// Retry 重試失敗/取消的任務（維持既有配置）。
+func (s *Service) Retry(ctx context.Context, id int64) error {
+	return s.RetryWithOptions(ctx, id, RetryOptions{})
+}
+
+// RetryWithOptions 重試失敗/取消的任務，可選擇在重試前更新解壓密碼設定。
 //
 // 規則 R1（架構 v1.1 §6.5）：僅將 failed_dl/failed_ex/failed_up 與
 // crash 殘留的 downloading/extracting/uploading 項目重排為該階段的
@@ -930,7 +993,7 @@ func (s *Service) Cancel(ctx context.Context, id int64) error {
 // 例外：舊版把「密碼候選耗盡」標為 skipped 且任務誤判 completed 的資料，
 // 允許對含有該項目的 completed 任務執行 Retry（該項目重排回 downloaded
 // 重新解壓）。
-func (s *Service) Retry(ctx context.Context, id int64) error {
+func (s *Service) RetryWithOptions(ctx context.Context, id int64, opt RetryOptions) error {
 	t, err := s.Get(ctx, id)
 	if err != nil {
 		return err
@@ -956,6 +1019,12 @@ func (s *Service) Retry(ctx context.Context, id int64) error {
 	// 任務整體重試要清除「只重試單一項目」的標記，恢復為重跑所有失敗項。
 	cfg := t.Config
 	cfg.RetryItemID = 0
+	if opt.UpdatePasswords {
+		cfg.PasswordMode = opt.PasswordMode
+		cfg.PasswordIDs = opt.PasswordIDs
+		cfg.ManualPasswordsEnc = opt.ManualPasswordsEnc
+		cfg.ManualPasswordCount = opt.ManualPasswordCount
+	}
 	cfgJSON, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -978,13 +1047,17 @@ func (s *Service) Retry(ctx context.Context, id int64) error {
 				WHEN status = 'skipped' AND skip_reason IN ('duplicate','duplicate_content') THEN 'pending'
 				ELSE status
 			END,
+			skip_reason = CASE
+				WHEN status = 'skipped' AND skip_reason IN ('duplicate','duplicate_content','password_candidates_exhausted') THEN ''
+				ELSE skip_reason
+			END,
 			attempts = attempts + 1,
-			error = CASE WHEN status IN ('failed_dl','downloading') THEN '' ELSE error END,
+			error = '',
 			updated_at = ?
 			WHERE task_id = ?
-			  AND status IN ('failed_dl','failed_ex','failed_up','downloading','extracting','uploading')
-			     OR (task_id = ? AND status = 'skipped' AND skip_reason IN ('duplicate','duplicate_content','password_candidates_exhausted'))`,
-			now, id, id)
+			  AND (status IN ('failed_dl','failed_ex','failed_up','downloading','extracting','uploading')
+			       OR (status = 'skipped' AND skip_reason IN ('duplicate','duplicate_content','password_candidates_exhausted')))`,
+			now, id)
 		if err != nil {
 			return err
 		}
@@ -1512,6 +1585,181 @@ func (s *Service) PurgeByStatus(ctx context.Context, statuses []Status) (PurgeRe
 		_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	}
 	return res, nil
+}
+
+// LocalProcessItem 描述由「本地檔案管理」選取、待單獨解壓或上傳的單一實體檔案／目錄。
+type LocalProcessItem struct {
+	Kind      string // "file" | "dir"
+	FileName  string
+	FileSize  int64
+	MediaKey  string
+	LocalPath string // 檔案或目錄的已驗證絕對路徑
+	Folder    string // 所屬第一層資料夾名（供自動推導雲端資料夾）
+}
+
+// CreateLocalProcessParams 建立「本地解壓／上傳」任務的參數。
+type CreateLocalProcessParams struct {
+	Title  string
+	Items  []LocalProcessItem
+	Config Config
+}
+
+// CreateLocalProcess 針對已落盤的本地檔案／目錄建立單獨解壓與／或上傳任務（免重新下載、免 Telegram）。
+//   - 若僅解壓不上傳：項目由 extracting 階段解壓至 extract/<task_id>/<item_id>，完成後於本地檔案頁可見；
+//   - 若僅上傳不解壓：檔案項以 downloaded、目錄項以 extracted 進入 uploading 階段直接 rclone 上傳；
+//   - 若解壓並上傳：檔案項先解壓為 extracted，再自動進入 uploading 階段上傳解壓結果。
+func (s *Service) CreateLocalProcess(ctx context.Context, p CreateLocalProcessParams) (*Task, error) {
+	if len(p.Items) == 0 {
+		return nil, errors.New("請至少選擇一個本地檔案或目錄")
+	}
+	if !p.Config.Extract && (!p.Config.AutoUpload || strings.TrimSpace(p.Config.TargetRemote) == "") {
+		return nil, errors.New("請至少啟用「解壓壓縮包」或「上傳至雲端」其中一項")
+	}
+
+	type prepared struct {
+		item          LocalProcessItem
+		status        ItemStatus
+		localPath     string
+		extractedDir  string
+		archiveFormat string
+	}
+	list := make([]prepared, 0, len(p.Items))
+	fileCount := 0
+	for _, it := range p.Items {
+		path := strings.TrimSpace(it.LocalPath)
+		if path == "" {
+			continue
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if it.Kind == "dir" || st.IsDir() {
+			// 已解壓目錄不可再解壓；僅在啟用上傳時納入上傳清單
+			if !p.Config.AutoUpload || strings.TrimSpace(p.Config.TargetRemote) == "" {
+				continue
+			}
+			list = append(list, prepared{
+				item:          it,
+				status:        ItemExtracted,
+				extractedDir:  path,
+				archiveFormat: "none",
+			})
+			continue
+		}
+		fileCount++
+		list = append(list, prepared{
+			item:      it,
+			status:    ItemDownloaded,
+			localPath: path,
+		})
+	}
+	if len(list) == 0 {
+		if p.Config.Extract && !p.Config.AutoUpload {
+			return nil, errors.New("所選項目皆為已解壓目錄或已不存在，無可解壓的壓縮包檔案")
+		}
+		return nil, errors.New("所選本地檔案已不存在，請重新整理後再試")
+	}
+	if p.Config.Extract && fileCount == 0 && !p.Config.AutoUpload {
+		return nil, errors.New("所選項目中沒有可解壓的檔案")
+	}
+
+	cfg := p.Config
+	// 自動推導雲端資料夾名：使用者填寫 > dest_name > 第一個項目的資料夾名 > 父目錄名
+	if cfg.AutoUpload && strings.TrimSpace(cfg.RemoteFolder) == "" && strings.TrimSpace(cfg.DestName) == "" {
+		for _, pr := range list {
+			if f := strings.TrimSpace(pr.item.Folder); f != "" && !isNumericName(f) {
+				cfg.RemoteFolder = f
+				break
+			}
+			basePath := pr.localPath
+			if basePath == "" {
+				basePath = pr.extractedDir
+			}
+			if basePath != "" {
+				parent := filepath.Base(filepath.Dir(basePath))
+				if parent != "" && !isNumericName(parent) {
+					cfg.RemoteFolder = parent
+					break
+				}
+			}
+		}
+		if strings.TrimSpace(cfg.RemoteFolder) == "" {
+			// 若所有項目皆為單獨壓縮包且無父資料夾名，取第一個檔名去副檔名作為雲端資料夾名
+			first := strings.TrimSuffix(list[0].item.FileName, filepath.Ext(list[0].item.FileName))
+			if strings.TrimSpace(first) != "" {
+				cfg.RemoteFolder = first
+			}
+		}
+	}
+
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	title := strings.TrimSpace(p.Title)
+	if title == "" {
+		action := "本地上傳"
+		if cfg.Extract && cfg.AutoUpload {
+			action = "本地解壓並上傳"
+		} else if cfg.Extract {
+			action = "本地解壓"
+		}
+		if len(list) == 1 {
+			title = fmt.Sprintf("%s：%s", action, list[0].item.FileName)
+		} else {
+			title = fmt.Sprintf("%s（%d 個項目）", action, len(list))
+		}
+	}
+
+	now := time.Now().UnixMilli()
+	var taskID int64
+	err = s.db.WithTx(func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO tasks
+			(type, peer_type, peer_id, title, status, phase, config, total_items, created_at, updated_at)
+			VALUES (?, 'local', 0, ?, 'pending', '', ?, ?, ?, ?)`,
+			string(TypeLocalProcess), title, string(cfgJSON), len(list), now, now)
+		if err != nil {
+			return err
+		}
+		taskID, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO task_items
+			(task_id, peer_type, peer_id, message_id, media_type, file_name, file_size, mime_type, media_key,
+			 status, local_path, extracted_dir, archive_format, created_at, updated_at)
+			VALUES (?, 'local', 0, ?, 'document', ?, ?, '', ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for idx, pr := range list {
+			name := strings.TrimSpace(pr.item.FileName)
+			if name == "" {
+				if pr.localPath != "" {
+					name = filepath.Base(pr.localPath)
+				} else {
+					name = filepath.Base(pr.extractedDir)
+				}
+			}
+			mk := strings.TrimSpace(pr.item.MediaKey)
+			if mk == "" {
+				mk = fmt.Sprintf("local:%d:%d", taskID, idx+1)
+			}
+			if _, err := stmt.ExecContext(ctx,
+				taskID, int64(idx+1), name, pr.item.FileSize, mk,
+				string(pr.status), pr.localPath, pr.extractedDir, pr.archiveFormat, now, now,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("建立本地解壓／上傳任務失敗: %w", err)
+	}
+	return s.Get(ctx, taskID)
 }
 
 // UserRefText 任務來源 peer 的顯示字串（無來源回空）。

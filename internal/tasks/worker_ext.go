@@ -147,7 +147,7 @@ func (s *Service) CreateTransfer(ctx context.Context, srcRemotePath, dstRemotePa
 // IsNonMTProtoTask 回報任務類型是否不需要 Telegram MTProto 連線。
 func IsNonMTProtoTask(t TaskType) bool {
 	switch t {
-	case TypeTelegraph, TypeUpload, TypeTransfer, TypeYtdlp, TypeDirectLink, TypeAria2, TypeMediaFire:
+	case TypeTelegraph, TypeUpload, TypeTransfer, TypeYtdlp, TypeDirectLink, TypeAria2, TypeMediaFire, TypeLocalProcess:
 		return true
 	default:
 		return false

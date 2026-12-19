@@ -280,9 +280,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/settings/browser/install/cancel", s.requireAuthCSRF(s.handleSettingsBrowserInstallCancel))
 	mux.Handle("DELETE /api/settings/browser/managed", s.requireAuthCSRF(s.handleSettingsBrowserManagedDelete))
 	mux.Handle("GET /api/logs", s.requireAuth(s.handleLogs))
-	// 本地檔案管理：清理屬狀態變更，需 CSRF + 請求內的明確確認
+	// 本地檔案管理：清理與單獨解壓／上傳任務皆屬狀態變更，需 CSRF 防護
 	mux.Handle("GET /api/local-files", s.requireAuth(s.handleLocalFilesList))
 	mux.Handle("POST /api/local-files/cleanup", s.requireAuthCSRF(s.handleLocalFilesCleanup))
+	mux.Handle("POST /api/local-files/tasks", s.requireAuthCSRF(s.handleLocalFilesCreateTask))
 
 	// 頻道增量監聽
 	mux.Handle("GET /api/monitors", s.requireAuth(s.handleMonitorsList))

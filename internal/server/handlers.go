@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -112,11 +113,14 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 			AutoUpload *bool `json:"auto_upload"`
 			// KeepLocal 省略時預設 true：上傳成功不應自動刪除使用者已下載的
 			// 檔案，清理權交給「本地檔案」頁的顯式確認流程。
-			KeepLocal        *bool   `json:"keep_local"`
-			Extract          bool    `json:"extract"`
-			PasswordMode     string  `json:"password_mode"`
-			PasswordIDs      []int64 `json:"password_ids"`
-			DestName         string  `json:"dest_name"`
+			KeepLocal        *bool    `json:"keep_local"`
+			Extract          bool     `json:"extract"`
+			PasswordMode     string   `json:"password_mode"`
+			PasswordIDs      []int64  `json:"password_ids"`
+			ManualPasswords  []string `json:"manual_passwords"`
+			SaveToVault      bool     `json:"save_to_vault"`
+			SaveLabel        string   `json:"save_label"`
+			DestName         string   `json:"dest_name"`
 			Stream           bool    `json:"stream"`
 			SaveMetadata     bool    `json:"save_metadata"`
 			ConflictPolicy   string  `json:"conflict_policy"`
@@ -171,6 +175,12 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		keepLocal = *req.Config.KeepLocal
 	}
 
+	pwCfg, err := s.prepareTaskPasswords(r.Context(), req.Config.PasswordMode, req.Config.PasswordIDs, req.Config.ManualPasswords, req.Config.SaveToVault, req.Config.SaveLabel, req.Config.DestName)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+
 	svc := s.taskService()
 	task, err := svc.Create(r.Context(), tasks.CreateParams{
 		Type:       taskType,
@@ -178,17 +188,19 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		MessageIDs: req.MessageIDs,
 		Groups:     groups,
 		Config: tasks.Config{
-			TargetRemote:     targetRemote,
-			AutoUpload:       autoUpload,
-			KeepLocal:        keepLocal,
-			Extract:          req.Config.Extract,
-			PasswordMode:     req.Config.PasswordMode,
-			PasswordIDs:      req.Config.PasswordIDs,
-			DestName:         req.Config.DestName,
-			Stream:           req.Config.Stream,
-			SaveMetadata:     req.Config.SaveMetadata,
-			ConflictPolicy:   req.Config.ConflictPolicy,
-			FilenameTemplate: req.Config.FilenameTemplate,
+			TargetRemote:        targetRemote,
+			AutoUpload:          autoUpload,
+			KeepLocal:           keepLocal,
+			Extract:             req.Config.Extract,
+			PasswordMode:        pwCfg.mode,
+			PasswordIDs:         pwCfg.ids,
+			ManualPasswordsEnc:  pwCfg.manualEnc,
+			ManualPasswordCount: pwCfg.manualCount,
+			DestName:            req.Config.DestName,
+			Stream:              req.Config.Stream,
+			SaveMetadata:        req.Config.SaveMetadata,
+			ConflictPolicy:      req.Config.ConflictPolicy,
+			FilenameTemplate:    req.Config.FilenameTemplate,
 		},
 	})
 	if errors.Is(err, tasks.ErrDuplicate) {
@@ -339,9 +351,136 @@ func (s *Server) handleTasksPurge(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type preparedPasswords struct {
+	mode        string
+	ids         []int64
+	manualEnc   string
+	manualCount int
+}
+
+// prepareTaskPasswords 統一處理手動輸入密碼（加密儲存、可選同步保存至密碼庫）與密碼庫勾選清單。
+func (s *Server) prepareTaskPasswords(
+	ctx context.Context,
+	rawMode string,
+	rawIDs []int64,
+	manualList []string,
+	saveToVault bool,
+	saveLabel string,
+	fallbackLabel string,
+) (preparedPasswords, error) {
+	seenID := make(map[int64]bool, len(rawIDs))
+	ids := make([]int64, 0, len(rawIDs))
+	for _, id := range rawIDs {
+		if id <= 0 || seenID[id] {
+			continue
+		}
+		seenID[id] = true
+		ids = append(ids, id)
+	}
+	seenPass := make(map[string]bool, len(manualList))
+	cleanedManual := make([]string, 0, len(manualList))
+	for _, p := range manualList {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" || seenPass[trimmed] {
+			continue
+		}
+		seenPass[trimmed] = true
+		cleanedManual = append(cleanedManual, trimmed)
+	}
+
+	if saveToVault && len(cleanedManual) > 0 {
+		pwSvc := service.NewPasswordService(s.db, s.key, s.log)
+		existing := map[string]bool{}
+		if rows, err := pwSvc.List(ctx); err == nil {
+			for _, row := range rows {
+				if row.Password != "" {
+					existing[row.Password] = true
+				}
+			}
+		}
+		baseLabel := strings.TrimSpace(saveLabel)
+		if baseLabel == "" {
+			baseLabel = strings.TrimSpace(fallbackLabel)
+		}
+		if baseLabel == "" {
+			baseLabel = "手動新增密碼"
+		}
+		for i, pass := range cleanedManual {
+			if existing[pass] {
+				continue
+			}
+			lbl := baseLabel
+			if len(cleanedManual) > 1 {
+				lbl = fmt.Sprintf("%s #%d", baseLabel, i+1)
+			}
+			if _, err := pwSvc.Add(ctx, lbl, pass); err == nil {
+				existing[pass] = true
+			}
+		}
+	}
+
+	enc, count, err := tasks.EncryptManualPasswords(s.key, cleanedManual)
+	if err != nil {
+		return preparedPasswords{}, fmt.Errorf("加密手動解壓密碼失敗: %w", err)
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(rawMode))
+	switch {
+	case count > 0 && len(ids) > 0:
+		mode = "mixed"
+	case count > 0:
+		mode = "manual"
+	case len(ids) > 0:
+		mode = "vault"
+	case mode == "vault":
+		// 使用者選了密碼庫但未勾選任何一條，視為不使用密碼
+		mode = ""
+	default:
+		mode = ""
+	}
+	return preparedPasswords{
+		mode:        mode,
+		ids:         ids,
+		manualEnc:   enc,
+		manualCount: count,
+	}, nil
+}
+
 func (s *Server) handleTaskRetry(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UpdatePasswords bool     `json:"update_passwords"`
+		PasswordMode    string   `json:"password_mode"`
+		PasswordIDs     []int64  `json:"password_ids"`
+		ManualPasswords []string `json:"manual_passwords"`
+		SaveToVault     bool     `json:"save_to_vault"`
+		SaveLabel       string   `json:"save_label"`
+	}
+	if r.Body != nil {
+		err := readJSON(r, &req)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+			return
+		}
+	}
 	s.taskAction(w, r, func(ctx context.Context, svc *tasks.Service, id int64) error {
-		return svc.Retry(ctx, id)
+		if !req.UpdatePasswords && len(req.ManualPasswords) == 0 && len(req.PasswordIDs) == 0 && strings.TrimSpace(req.PasswordMode) == "" {
+			return svc.Retry(ctx, id)
+		}
+		fallbackLabel := fmt.Sprintf("任務 #%d", id)
+		if t, gerr := svc.Get(ctx, id); gerr == nil && strings.TrimSpace(t.Config.DestName) != "" {
+			fallbackLabel = t.Config.DestName
+		}
+		pwCfg, err := s.prepareTaskPasswords(ctx, req.PasswordMode, req.PasswordIDs, req.ManualPasswords, req.SaveToVault, req.SaveLabel, fallbackLabel)
+		if err != nil {
+			return err
+		}
+		return svc.RetryWithOptions(ctx, id, tasks.RetryOptions{
+			UpdatePasswords:     true,
+			PasswordMode:        pwCfg.mode,
+			PasswordIDs:         pwCfg.ids,
+			ManualPasswordsEnc:  pwCfg.manualEnc,
+			ManualPasswordCount: pwCfg.manualCount,
+		})
 	})
 }
 

@@ -713,13 +713,13 @@ func extForContentType(ct string) string {
 	return ""
 }
 
-// shouldExtractTask 判斷任務是否應執行解壓階段（支援 archive 與外部下載源）。
+// shouldExtractTask 判斷任務是否應執行解壓階段（支援 archive、外部下載源與本地解壓上傳任務）。
 func shouldExtractTask(taskType TaskType, cfg Config) bool {
 	if !cfg.Extract {
 		return false
 	}
 	switch taskType {
-	case TypeArchive, TypeYtdlp, TypeDirectLink, TypeAria2, TypeMediaFire:
+	case TypeArchive, TypeYtdlp, TypeDirectLink, TypeAria2, TypeMediaFire, TypeLocalProcess:
 		return true
 	default:
 		return false
@@ -1424,12 +1424,32 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 		pass string
 	}
 	attempts := []pwAttempt{{id: 0, pass: ""}} // 首輪：無密碼
-	if t.Config.PasswordMode == "vault" && w.pw != nil {
+	seenPass := map[string]bool{"": true}
+	// 第二輪：使用者手動輸入的密碼（優先嘗試，可與密碼庫併用）
+	if strings.TrimSpace(t.Config.ManualPasswordsEnc) != "" {
+		manualList, derr := DecryptManualPasswords(w.masterKey, t.Config.ManualPasswordsEnc)
+		if derr != nil {
+			return fmt.Errorf("解密手動解壓密碼失敗: %w", derr)
+		}
+		for _, p := range manualList {
+			if seenPass[p] {
+				continue
+			}
+			seenPass[p] = true
+			attempts = append(attempts, pwAttempt{id: 0, pass: p})
+		}
+	}
+	// 第三輪：密碼庫勾選候選（同時相容舊版 PasswordMode=="vault" 與新版混合模式）
+	if w.pw != nil && (len(t.Config.PasswordIDs) > 0 || t.Config.PasswordMode == "vault" || t.Config.PasswordMode == "mixed") {
 		cands, err := w.pw.PasswordCandidates(ctx, t.Config.PasswordIDs)
 		if err != nil {
 			return err
 		}
 		for _, c := range cands {
+			if seenPass[c.Password] {
+				continue
+			}
+			seenPass[c.Password] = true
 			attempts = append(attempts, pwAttempt{id: c.ID, pass: c.Password})
 		}
 	}

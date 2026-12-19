@@ -2,6 +2,12 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Download, FolderSearch } from "lucide-react";
 import { api, humanBytes, PasswordRow } from "../api";
+import {
+  buildPasswordPayload,
+  EMPTY_PASSWORD_PICKER,
+  ExtractPasswordPicker,
+  PasswordPickerValue,
+} from "../components/ExtractPasswordPicker";
 import { Field } from "../components/Modal";
 import {
   ExternalProxyEntry,
@@ -53,8 +59,7 @@ export default function MediaFireDownload({
   const [proxies, setProxies] = useState<ExternalProxyEntry[]>([]);
   const [proxyMode, setProxyMode] = useState<ProxyMode>("direct");
   const [proxyID, setProxyID] = useState("");
-  const [pwMode, setPwMode] = useState<"none" | "vault">("none");
-  const [pwIDs, setPwIDs] = useState<number[]>([]);
+  const [pwPicker, setPwPicker] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
   const [passwords, setPasswords] = useState<PasswordRow[]>([]);
   const [resolving, setResolving] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -204,9 +209,15 @@ export default function MediaFireDownload({
       body.target_remote =
         uploadChoice + (remotePath ? ":" + remotePath.replace(/^\/+/, "") : ":");
     }
-    if (extract && pwMode === "vault" && pwIDs.length > 0) {
-      body.password_mode = "vault";
-      body.password_ids = pwIDs;
+    if (extract) {
+      const pw = buildPasswordPayload(pwPicker);
+      if (pw.password_mode) body.password_mode = pw.password_mode;
+      if (pw.password_ids.length > 0) body.password_ids = pw.password_ids;
+      if (pw.manual_passwords.length > 0) body.manual_passwords = pw.manual_passwords;
+      if (pw.save_to_vault) {
+        body.save_to_vault = true;
+        if (pw.save_label) body.save_label = pw.save_label;
+      }
     }
 
     setBusy(true);
@@ -421,47 +432,11 @@ export default function MediaFireDownload({
       </div>
 
       {extract && (
-        <div className="space-y-2 rounded-xl border border-line bg-panel2/40 p-3">
-          <label className="block text-xs font-medium text-main">解壓密碼</label>
-          <CustomSelect
-            value={pwMode}
-            onValueChange={(v) => setPwMode(v === "vault" ? "vault" : "none")}
-            options={[
-              { value: "none", label: "不使用密碼" },
-              { value: "vault", label: "從密碼庫選擇" },
-            ]}
-          />
-          {pwMode === "vault" &&
-            (passwords.length === 0 ? (
-              <p className="text-xs text-dim">
-                密碼庫為空——請先至「壓縮包與密碼」頁新增密碼。
-              </p>
-            ) : (
-              <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-line bg-panel p-2.5">
-                {passwords.map((p) => (
-                  <label
-                    key={p.id}
-                    className="flex cursor-pointer items-center gap-2 text-xs text-soft"
-                  >
-                    <Checkbox
-                      checked={pwIDs.includes(p.id)}
-                      onCheckedChange={(c) =>
-                        setPwIDs((prev) =>
-                          c ? [...prev, p.id] : prev.filter((x) => x !== p.id),
-                        )
-                      }
-                    />
-                    <span className="font-medium text-main">{p.label}</span>
-                    {p.password && (
-                      <code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[11px] text-main">
-                        {p.password}
-                      </code>
-                    )}
-                  </label>
-                ))}
-              </div>
-            ))}
-        </div>
+        <ExtractPasswordPicker
+          value={pwPicker}
+          onChange={setPwPicker}
+          passwords={passwords}
+        />
       )}
 
       {(() => {

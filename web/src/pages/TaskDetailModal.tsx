@@ -4,11 +4,18 @@ import {
   api,
   fmtTime,
   humanBytes,
+  PasswordRow,
   TaskDetail,
   TaskItem,
 } from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
+import {
+  buildPasswordPayload,
+  EMPTY_PASSWORD_PICKER,
+  ExtractPasswordPicker,
+  PasswordPickerValue,
+} from "../components/ExtractPasswordPicker";
 import Modal from "../components/Modal";
 import {
   ExternalProxyEntry,
@@ -58,6 +65,9 @@ function fmtConfigValue(
   }
   if (key === "password_mode" && typeof v === "string") {
     return PASSWORD_MODE_LABELS[v] ?? v;
+  }
+  if (key === "manual_password_count" && typeof v === "number") {
+    return `${v} 組`;
   }
   if (key === "max_extract_size" && typeof v === "number") {
     return humanBytes(v);
@@ -113,6 +123,9 @@ export default function TaskDetailModal({
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   const [metaPreview, setMetaPreview] = useState<{ name: string; raw: string } | null>(null);
   const [proxyNames, setProxyNames] = useState<Record<string, string>>({});
+  const [passwords, setPasswords] = useState<PasswordRow[]>([]);
+  const [retryPwOpen, setRetryPwOpen] = useState(false);
+  const [retryPwValue, setRetryPwValue] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
 
   useEffect(() => {
     if (!taskId) return;
@@ -132,6 +145,10 @@ export default function TaskDetailModal({
         setProxyNames(map);
       })
       .catch(() => {});
+    api
+      .get<{ items: PasswordRow[] }>("/api/passwords")
+      .then((res) => setPasswords(res.items ?? []))
+      .catch(() => setPasswords([]));
   }, [taskId]);
 
   const fetchDetail = useCallback(async (id: number) => {
@@ -148,6 +165,7 @@ export default function TaskDetailModal({
       setItems([]);
       setMetaPreview(null);
       setConfirmCancelOpen(false);
+      setRetryPwOpen(false);
       return;
     }
     let alive = true;
@@ -206,8 +224,57 @@ export default function TaskDetailModal({
     ? Math.min(100, Math.round((progressDone / progressTotal) * 100))
     : 0;
   const configEntries = Object.entries(d?.config ?? {}).filter(
-    ([, v]) => v !== null && v !== "" && v !== undefined && v !== false,
+    ([k, v]) =>
+      k !== "manual_passwords_enc" &&
+      v !== null &&
+      v !== "" &&
+      v !== undefined &&
+      v !== false,
   );
+  const hasExtractFailure = items.some(
+    (it) =>
+      it.status === "failed_ex" ||
+      (it.status === "skipped" && it.skip_reason === "password_candidates_exhausted"),
+  );
+  const canRetry =
+    d !== null &&
+    (d.status === "failed" ||
+      d.status === "cancelled" ||
+      (d.status === "completed" && hasExtractFailure));
+  const supportsExtractRetry =
+    d !== null &&
+    (hasExtractFailure || d.type === "archive" || Boolean(d.config?.extract));
+
+  const openRetryPasswordModal = () => {
+    const prevIDs = Array.isArray(d?.config?.password_ids)
+      ? (d?.config?.password_ids as unknown[])
+          .map((x) => Number(x))
+          .filter((x) => Number.isFinite(x) && x > 0)
+      : [];
+    setRetryPwValue({
+      ...EMPTY_PASSWORD_PICKER,
+      vaultIDs: prevIDs,
+    });
+    setRetryPwOpen(true);
+  };
+
+  const submitRetryWithPasswords = async () => {
+    if (!d) return;
+    const pwPayload = buildPasswordPayload(retryPwValue);
+    await run(async () => {
+      await api.post(`/api/tasks/${d.id}/retry`, {
+        update_passwords: true,
+        ...pwPayload,
+      });
+      setRetryPwOpen(false);
+      if (pwPayload.save_to_vault) {
+        api
+          .get<{ items: PasswordRow[] }>("/api/passwords")
+          .then((res) => setPasswords(res.items ?? []))
+          .catch(() => {});
+      }
+    }, "已套用新解壓密碼並重新排隊（已下載檔案完整保留，絕不重新下載）");
+  };
 
   return (
     <>
@@ -252,13 +319,24 @@ export default function TaskDetailModal({
               恢復
             </Button>
           )}
-          {(d?.status === "failed" || d?.status === "cancelled") && (
+          {canRetry && supportsExtractRetry && (
             <Button
-              variant="primary"
+              variant={hasExtractFailure ? "primary" : "secondary"}
               isDisabled={busy}
-              onPress={() => run(() => onAction(d.id, "retry"), "任務已重試")}
+              onPress={openRetryPasswordModal}
             >
-              重試
+              換密碼重試解壓
+            </Button>
+          )}
+          {canRetry && (
+            <Button
+              variant={hasExtractFailure ? "secondary" : "primary"}
+              isDisabled={busy}
+              onPress={() =>
+                run(() => onAction(d.id, "retry"), "任務已重試（已下載項目不會重新下載）")
+              }
+            >
+              直接重試
             </Button>
           )}
           {d &&
@@ -434,6 +512,40 @@ export default function TaskDetailModal({
           if (d) run(() => onAction(d.id, "cancel"), "任務已取消");
         }}
         onClose={() => setConfirmCancelOpen(false)}
+      />
+    </Modal>
+    <Modal
+      open={retryPwOpen}
+      onClose={() => {
+        if (!busy) setRetryPwOpen(false);
+      }}
+      title={`換密碼重試解壓：任務 #${d?.id ?? ""}`}
+      subtitle="已下載完成的本機檔案會完整保留，僅重跑解壓失敗的項目並接續上傳，絕不重新下載。"
+      size="lg"
+      zIndex={70}
+      footer={
+        <>
+          <Button
+            variant="secondary"
+            isDisabled={busy}
+            onPress={() => setRetryPwOpen(false)}
+          >
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            isDisabled={busy}
+            onPress={submitRetryWithPasswords}
+          >
+            {busy ? "套用並重試中…" : "套用密碼並重試解壓"}
+          </Button>
+        </>
+      }
+    >
+      <ExtractPasswordPicker
+        value={retryPwValue}
+        onChange={setRetryPwValue}
+        passwords={passwords}
       />
     </Modal>
     <Modal

@@ -1,14 +1,29 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
-import { RefreshCw, Trash2 } from "lucide-react";
-import { api, humanBytes, CleanupResult, LocalFileList } from "../api";
+import { Archive, RefreshCw, Trash2, Upload } from "lucide-react";
+import {
+  api,
+  humanBytes,
+  CleanupResult,
+  LocalFileList,
+  LocalFileRow,
+  PasswordRow,
+} from "../api";
 import { StatusChip } from "../components/chip";
 import { ConfirmDialog } from "../components/confirm-dialog";
-import Modal from "../components/Modal";
+import {
+  buildPasswordPayload,
+  EMPTY_PASSWORD_PICKER,
+  ExtractPasswordPicker,
+  PasswordPickerValue,
+} from "../components/ExtractPasswordPicker";
+import Modal, { Field } from "../components/Modal";
 import { notify } from "../components/toast-provider";
 import { Checkbox } from "../components/ui/checkbox";
+import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
+import { navigatePath } from "../lib/router";
 
 type ConfirmMode = "uploaded" | "unuploaded" | null;
 
@@ -22,11 +37,51 @@ export default function LocalFiles() {
   const [extraConfirmOpen, setExtraConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  // 本地檔案單獨解壓／上傳任務狀態
+  const [selectedIDs, setSelectedIDs] = useState<number[]>([]);
+  const [processOpen, setProcessOpen] = useState(false);
+  const [processTargets, setProcessTargets] = useState<LocalFileRow[]>([]);
+  const [procExtract, setProcExtract] = useState(true);
+  const [procUpload, setProcUpload] = useState(true);
+  const [procKeepLocal, setProcKeepLocal] = useState(true);
+  const [procDeleteArchive, setProcDeleteArchive] = useState(false);
+  const [procUploadChoice, setProcUploadChoice] = useState("default");
+  const [procRemotePath, setProcRemotePath] = useState("");
+  const [procRemoteFolder, setProcRemoteFolder] = useState("");
+  const [procPw, setProcPw] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
+  const [remotes, setRemotes] = useState<string[]>([]);
+  const [hasDefaultTarget, setHasDefaultTarget] = useState(false);
+  const [passwords, setPasswords] = useState<PasswordRow[]>([]);
+
+  useEffect(() => {
+    api
+      .get<{ remotes: string[] }>("/api/rclone/remotes")
+      .then((d) => setRemotes(d.remotes ?? []))
+      .catch(() => setRemotes([]));
+    api
+      .get<{ upload?: { default_remote?: string } }>("/api/settings")
+      .then((s) => {
+        const hasDef = !!s.upload?.default_remote;
+        setHasDefaultTarget(hasDef);
+        if (!hasDef) setProcUploadChoice("none");
+      })
+      .catch(() => {
+        setHasDefaultTarget(false);
+        setProcUploadChoice("none");
+      });
+    api
+      .get<{ items: PasswordRow[] }>("/api/passwords")
+      .then((d) => setPasswords(d.items ?? []))
+      .catch(() => setPasswords([]));
+  }, []);
+
   const load = useCallback(async () => {
     try {
       const q = folder ? `?folder=${encodeURIComponent(folder)}` : "";
       const data = await api.get<LocalFileList>(`/api/local-files${q}`);
       setList(data);
+      const validSet = new Set((data.items ?? []).filter((x) => x.exists).map((x) => x.id));
+      setSelectedIDs((prev) => prev.filter((id) => validSet.has(id)));
       if (folder && !(data.folders ?? []).includes(folder)) {
         setFolder("");
       }
@@ -102,6 +157,102 @@ export default function LocalFiles() {
     list?.unuploaded_bytes ??
     unuploadedItems.reduce((sum, f) => sum + (f.file_size || 0), 0);
 
+  const actionableItems = (list?.items ?? []).filter((f) => f.exists);
+  const allActionableSelected =
+    actionableItems.length > 0 &&
+    actionableItems.every((f) => selectedIDs.includes(f.id));
+
+  const openProcessModal = (targets: LocalFileRow[]) => {
+    const valid = targets.filter((f) => f.exists);
+    if (valid.length === 0) {
+      notify.error("請至少選擇一個存在於磁碟上的本地檔案或目錄");
+      return;
+    }
+    const hasFile = valid.some((f) => f.kind !== "dir");
+    const hasArchive = valid.some(
+      (f) => f.kind !== "dir" && /\.(zip|7z|rar|tar|gz|xz|z01|r00)$/i.test(f.file_name),
+    );
+    setProcessTargets(valid);
+    setProcExtract(hasFile && hasArchive);
+    const canAutoUpload = hasDefaultTarget || remotes.length > 0;
+    setProcUpload(canAutoUpload);
+    setProcUploadChoice(
+      hasDefaultTarget ? "default" : remotes.length > 0 ? remotes[0] : "none",
+    );
+    setProcRemotePath("");
+    const guessedFolder =
+      valid.find((f) => f.folder)?.folder ||
+      valid[0].file_name.replace(/\.[^.]+$/, "");
+    setProcRemoteFolder(guessedFolder);
+    setProcKeepLocal(true);
+    setProcDeleteArchive(false);
+    setProcPw(EMPTY_PASSWORD_PICKER);
+    setProcessOpen(true);
+  };
+
+  const submitLocalProcess = async () => {
+    if (processTargets.length === 0) return;
+    if (!procExtract && !procUpload) {
+      notify.error("請至少勾選「解壓壓縮包」或「上傳至雲端」其中一項");
+      return;
+    }
+    if (procUpload && procUploadChoice === "none") {
+      notify.error("請選擇上傳目標 Remote，或取消勾選上傳");
+      return;
+    }
+    const body: Record<string, unknown> = {
+      ids: processTargets.map((f) => f.id),
+      extract: procExtract,
+      auto_upload: procUpload,
+      keep_local: procKeepLocal,
+      delete_archive_after_extract: procExtract && procDeleteArchive,
+      remote_folder: procRemoteFolder.trim(),
+    };
+    if (procUpload && procUploadChoice !== "default" && procUploadChoice !== "none") {
+      body.target_remote =
+        procUploadChoice +
+        (procRemotePath.trim() ? ":" + procRemotePath.trim().replace(/^\/+/, "") : ":");
+    }
+    if (procExtract) {
+      const pw = buildPasswordPayload(procPw);
+      if (pw.password_mode) body.password_mode = pw.password_mode;
+      if (pw.password_ids.length > 0) body.password_ids = pw.password_ids;
+      if (pw.manual_passwords.length > 0) body.manual_passwords = pw.manual_passwords;
+      if (pw.save_to_vault) {
+        body.save_to_vault = true;
+        if (pw.save_label) body.save_label = pw.save_label;
+      }
+    }
+
+    setBusy(true);
+    try {
+      const task = await api.post<{ id: number; title: string }>("/api/local-files/tasks", body);
+      notify.success(`已建立任務 #${task.id}（${task.title}），調度器將自動執行`);
+      setProcessOpen(false);
+      setSelectedIDs([]);
+      if (procExtract && procPw.saveToVault) {
+        api
+          .get<{ items: PasswordRow[] }>("/api/passwords")
+          .then((d) => setPasswords(d.items ?? []))
+          .catch(() => {});
+      }
+      navigatePath("/tasks");
+    } catch (e: any) {
+      notify.error(e.message || "建立本地解壓／上傳任務失敗");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const uploadOptions = [
+    ...(hasDefaultTarget ? [{ value: "default", label: "自動上傳至預設目標" }] : []),
+    ...remotes.map((r) => ({ value: r, label: `上傳至 ${r}:` })),
+    ...(hasDefaultTarget || remotes.length > 0
+      ? []
+      : [{ value: "none", label: "無可用 Remote（請先於上傳頁配置）" }]),
+  ];
+  const targetsHasRegularFile = processTargets.some((f) => f.kind !== "dir");
+
   return (
     <div className="space-y-4">
       <div className="space-y-1">
@@ -140,6 +291,21 @@ export default function LocalFiles() {
               />
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                isDisabled={busy || selectedIDs.length === 0}
+                onPress={() =>
+                  openProcessModal(
+                    actionableItems.filter((f) => selectedIDs.includes(f.id)),
+                  )
+                }
+              >
+                <Archive className="h-3.5 w-3.5" />
+                <span>
+                  解壓／上傳已選{selectedIDs.length > 0 ? ` (${selectedIDs.length})` : ""}
+                </span>
+              </Button>
               <Button size="sm" variant="secondary" isDisabled={busy} onPress={() => load()}>
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>重新整理</span>
@@ -305,51 +471,227 @@ export default function LocalFiles() {
         onClose={() => setExtraConfirmOpen(false)}
       />
 
+      <Modal
+        open={processOpen}
+        onClose={() => {
+          if (!busy) setProcessOpen(false);
+        }}
+        title="建立本地解壓／上傳任務"
+        subtitle="針對已落盤的本機檔案直接解壓或以 Rclone 上傳，全程不重新下載。"
+        size="lg"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              isDisabled={busy}
+              onPress={() => setProcessOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              isDisabled={busy || (!procExtract && !procUpload)}
+              onPress={submitLocalProcess}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{busy ? "建立中…" : "建立解壓／上傳任務"}</span>
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4 text-sm">
+          <div className="space-y-1.5 rounded-xl border border-line bg-panel2/40 p-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-main">
+                已選擇 {processTargets.length} 個項目
+              </span>
+              <span className="text-dim">
+                合計 {humanBytes(processTargets.reduce((s, f) => s + (f.file_size || 0), 0))}
+              </span>
+            </div>
+            <ul className="max-h-28 space-y-1 overflow-y-auto text-xs text-soft">
+              {processTargets.map((f) => (
+                <li key={f.id} className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono">
+                    {f.kind === "dir" ? "[目錄] " : ""}
+                    {f.folder ? `${f.folder}/` : ""}
+                    {f.file_name}
+                  </span>
+                  <span className="shrink-0 text-dim">{humanBytes(f.file_size)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="flex flex-wrap gap-5 text-xs text-main">
+            <label
+              className={`flex items-center gap-2 ${
+                targetsHasRegularFile ? "cursor-pointer" : "cursor-not-allowed opacity-50"
+              }`}
+            >
+              <Checkbox
+                checked={procExtract}
+                disabled={!targetsHasRegularFile}
+                onCheckedChange={(c) => setProcExtract(c === true)}
+              />
+              <span>
+                解壓壓縮包{!targetsHasRegularFile ? "（僅選到已解壓目錄）" : ""}
+              </span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <Checkbox
+                checked={procUpload}
+                onCheckedChange={(c) => setProcUpload(c === true)}
+              />
+              <span>上傳至雲端（Rclone）</span>
+            </label>
+          </div>
+
+          {procExtract && (
+            <div className="space-y-2.5">
+              <ExtractPasswordPicker
+                value={procPw}
+                onChange={setProcPw}
+                passwords={passwords}
+              />
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
+                <Checkbox
+                  checked={procDeleteArchive}
+                  onCheckedChange={(c) => setProcDeleteArchive(c === true)}
+                />
+                <span>
+                  解壓（並確認上傳完成）後刪除原始壓縮包（僅當取消「保留本機檔案」或不上傳時生效）
+                </span>
+              </label>
+            </div>
+          )}
+
+          {procUpload && (
+            <div className="space-y-3 rounded-xl border border-line bg-panel2/30 p-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="上傳目標">
+                  <CustomSelect
+                    value={procUploadChoice}
+                    onValueChange={setProcUploadChoice}
+                    options={uploadOptions}
+                  />
+                </Field>
+                <Field label="雲端資料夾名" hint="留空則沿用本機所屬資料夾名">
+                  <Input
+                    value={procRemoteFolder}
+                    onChange={(e) => setProcRemoteFolder(e.target.value)}
+                    placeholder="例如：my_pack"
+                  />
+                </Field>
+              </div>
+              {procUploadChoice !== "default" && procUploadChoice !== "none" && (
+                <Field label="遠端目標路徑（選填）">
+                  <Input
+                    value={procRemotePath}
+                    onChange={(e) => setProcRemotePath(e.target.value)}
+                    placeholder="例如：archive/local"
+                  />
+                </Field>
+              )}
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
+                <Checkbox
+                  checked={procKeepLocal}
+                  onCheckedChange={(c) => setProcKeepLocal(c === true)}
+                />
+                <span>上傳完成後保留本機檔案與解壓產物（建議保持勾選，確認雲端完整後再清理）</span>
+              </label>
+            </div>
+          )}
+        </div>
+      </Modal>
+
       <Card className="border border-line bg-panel">
         <Card.Content className="overflow-x-auto p-0">
-          <table className="w-full min-w-[760px] table-fixed text-sm">
+          <table className="w-full min-w-[860px] table-fixed text-sm">
             <thead className="border-b border-line bg-panel2/60 text-left text-xs text-dim">
               <tr>
-                <th className="w-36 px-4 py-3 font-medium">資料夾</th>
-                <th className="px-4 py-3 font-medium">檔案</th>
-                <th className="w-24 px-4 py-3 font-medium">大小</th>
-                <th className="w-28 px-4 py-3 font-medium">上傳狀態</th>
-                <th className="w-20 px-4 py-3 font-medium">可清理</th>
-                <th className="w-48 px-4 py-3 font-medium">備註</th>
+                <th className="w-10 px-3 py-3 text-center">
+                  <Checkbox
+                    checked={allActionableSelected}
+                    disabled={actionableItems.length === 0}
+                    onCheckedChange={(c) =>
+                      setSelectedIDs(
+                        c === true ? actionableItems.map((f) => f.id) : [],
+                      )
+                    }
+                  />
+                </th>
+                <th className="w-36 px-3 py-3 font-medium">資料夾</th>
+                <th className="px-3 py-3 font-medium">檔案</th>
+                <th className="w-24 px-3 py-3 font-medium">大小</th>
+                <th className="w-24 px-3 py-3 font-medium">上傳狀態</th>
+                <th className="w-16 px-3 py-3 font-medium">可清理</th>
+                <th className="w-40 px-3 py-3 font-medium">備註</th>
+                <th className="w-28 px-3 py-3 text-right font-medium">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {(list?.items ?? []).map((f) => (
                 <tr key={f.id}>
-                  <td className="truncate px-4 py-2.5 text-soft">
+                  <td className="px-3 py-2.5 text-center">
+                    <Checkbox
+                      checked={selectedIDs.includes(f.id)}
+                      disabled={!f.exists}
+                      onCheckedChange={(c) =>
+                        setSelectedIDs((prev) =>
+                          c === true
+                            ? prev.includes(f.id)
+                              ? prev
+                              : [...prev, f.id]
+                            : prev.filter((id) => id !== f.id),
+                        )
+                      }
+                    />
+                  </td>
+                  <td className="truncate px-3 py-2.5 text-soft">
                     {f.folder || "-"}
                   </td>
                   <td
-                    className="truncate px-4 py-2.5"
+                    className="truncate px-3 py-2.5"
                     title={f.effective_path || f.local_path}
                   >
+                    {f.kind === "dir" ? "[目錄] " : ""}
                     {f.file_name || "-"}
                   </td>
-                  <td className="px-4 py-2.5 text-soft">
+                  <td className="px-3 py-2.5 text-soft">
                     {humanBytes(f.file_size)}
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="px-3 py-2.5">
                     <StatusChip status={f.upload_status} />
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="px-3 py-2.5">
                     <StatusChip
                       status={f.deletable ? "enabled" : "disabled"}
                       label={f.deletable ? "是" : "否"}
                     />
                   </td>
-                  <td className="truncate px-4 py-2.5 text-dim" title={f.reason}>
+                  <td className="truncate px-3 py-2.5 text-dim" title={f.reason}>
                     {f.reason || f.remote_path || "-"}
+                  </td>
+                  <td className="px-3 py-2.5 text-right">
+                    {f.exists ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        isDisabled={busy}
+                        onPress={() => openProcessModal([f])}
+                      >
+                        解壓／上傳
+                      </Button>
+                    ) : (
+                      <span className="text-xs text-dim">-</span>
+                    )}
                   </td>
                 </tr>
               ))}
               {(list?.items.length ?? 0) === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-dim">
+                  <td colSpan={8} className="px-4 py-6 text-center text-dim">
                     尚無本地檔案。
                   </td>
                 </tr>

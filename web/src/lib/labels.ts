@@ -10,6 +10,7 @@ export const TASK_TYPE_LABELS: Record<string, string> = {
   direct_link: "HTTP 直鏈",
   aria2: "Aria2 下載",
   mediafire: "MediaFire 下載",
+  local_process: "本地解壓／上傳",
 };
 
 export const PHASE_LABELS: Record<string, string> = {
@@ -63,6 +64,7 @@ export const TASK_CONFIG_LABELS: Record<string, string> = {
   extract: "自動解壓",
   password_mode: "密碼模式",
   password_ids: "選用密碼編號",
+  manual_password_count: "手動密碼數",
   delete_archive_after_extract: "解壓後刪除壓縮包",
   max_extract_size: "解壓大小上限",
   max_file_count: "解壓檔案數上限",
@@ -103,6 +105,7 @@ export const PEER_TYPE_LABELS: Record<string, string> = {
   telegraph: "Telegraph 頁面",
   external: "外部連結",
   transfer: "跨雲互傳",
+  local: "本地檔案",
 };
 
 export const SKIP_REASON_LABELS: Record<string, string> = {
@@ -167,6 +170,8 @@ export const CONFLICT_POLICY_LABELS: Record<string, string> = {
 export const PASSWORD_MODE_LABELS: Record<string, string> = {
   none: "不使用密碼",
   vault: "密碼庫",
+  manual: "手動輸入",
+  mixed: "手動輸入＋密碼庫",
 };
 
 export function taskTypeLabel(t: string): string {
@@ -200,7 +205,7 @@ export function peerTypeLabel(t: string): string {
 export function formatPeerSource(peerType?: string, peerID?: number): string {
   const pt = (peerType || "").trim();
   if (!pt) return "-";
-  if (pt === "telegraph" || pt === "external" || pt === "transfer") {
+  if (pt === "telegraph" || pt === "external" || pt === "transfer" || pt === "local") {
     return peerTypeLabel(pt);
   }
   const label = peerTypeLabel(pt);

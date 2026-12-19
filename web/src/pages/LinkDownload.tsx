@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, humanBytes, PasswordRow } from "../api";
+import {
+  buildPasswordPayload,
+  EMPTY_PASSWORD_PICKER,
+  ExtractPasswordPicker,
+  PasswordPickerValue,
+} from "../components/ExtractPasswordPicker";
 import { Field, inputClass, primaryBtn } from "../components/Modal";
 import {
   ExternalProxyEntry,
@@ -183,9 +189,8 @@ export default function LinkDownload({
   const [uploadChoice, setUploadChoice] = useState<string>("none");
   const [remotePath, setRemotePath] = useState(""); // 僅具體 Remote 時顯示
   const [hasDefaultTarget, setHasDefaultTarget] = useState(false);
-  // 解壓密碼（僅「這是壓縮文件」選項）：vault 模式下勾選密碼庫條目
-  const [pwMode, setPwMode] = useState<"none" | "vault">("none");
-  const [pwIDs, setPwIDs] = useState<number[]>([]);
+  // 解壓密碼：支援手動輸入（可多行／同步保存密碼庫）與密碼庫勾選併用
+  const [pwPicker, setPwPicker] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
   const [passwords, setPasswords] = useState<PasswordRow[]>([]);
   // 轉發反查與相冊組
   const [fwdResult, setFwdResult] = useState<ForwardInspection | null>(null);
@@ -361,9 +366,13 @@ export default function LinkDownload({
     setError("");
     try {
       const extra: Record<string, unknown> = { extract: true };
-      if (pwMode === "vault" && pwIDs.length > 0) {
-        extra.password_mode = "vault";
-        extra.password_ids = pwIDs;
+      const pw = buildPasswordPayload(pwPicker);
+      if (pw.password_mode) extra.password_mode = pw.password_mode;
+      if (pw.password_ids.length > 0) extra.password_ids = pw.password_ids;
+      if (pw.manual_passwords.length > 0) extra.manual_passwords = pw.manual_passwords;
+      if (pw.save_to_vault) {
+        extra.save_to_vault = true;
+        if (pw.save_label) extra.save_label = pw.save_label;
       }
       const t = await api.post<{ id: number; total_items: number }>("/api/tasks", {
         type: "archive",
@@ -484,9 +493,13 @@ export default function LinkDownload({
       switch (choice) {
         case "archive": {
           const extra: Record<string, unknown> = { extract: true };
-          if (pwMode === "vault" && pwIDs.length > 0) {
-            extra.password_mode = "vault";
-            extra.password_ids = pwIDs;
+          const pw = buildPasswordPayload(pwPicker);
+          if (pw.password_mode) extra.password_mode = pw.password_mode;
+          if (pw.password_ids.length > 0) extra.password_ids = pw.password_ids;
+          if (pw.manual_passwords.length > 0) extra.manual_passwords = pw.manual_passwords;
+          if (pw.save_to_vault) {
+            extra.save_to_vault = true;
+            if (pw.save_label) extra.save_label = pw.save_label;
           }
           await postTask(result.peer_ref, idsForMessage(), "archive", extra);
           break;
@@ -565,13 +578,21 @@ export default function LinkDownload({
         body.target_remote =
           uploadChoice + (remotePath ? ":" + remotePath.replace(/^\/+/, "") : ":");
       }
-      if (withExtract && pwMode === "vault" && pwIDs.length > 0) {
-        body.password_mode = "vault";
-        body.password_ids = pwIDs;
-      } else if (withExtract && passwords.length > 0) {
-        // 快捷解壓時預設帶入密碼庫全部條目，方便自動嘗試
-        body.password_mode = "vault";
-        body.password_ids = passwords.map((p) => p.id);
+      if (withExtract) {
+        const pw = buildPasswordPayload(pwPicker);
+        if (pw.password_mode) {
+          body.password_mode = pw.password_mode;
+          if (pw.password_ids.length > 0) body.password_ids = pw.password_ids;
+          if (pw.manual_passwords.length > 0) body.manual_passwords = pw.manual_passwords;
+          if (pw.save_to_vault) {
+            body.save_to_vault = true;
+            if (pw.save_label) body.save_label = pw.save_label;
+          }
+        } else if (passwords.length > 0) {
+          // 快捷解壓且未手動指定密碼時，預設帶入密碼庫全部條目方便自動嘗試
+          body.password_mode = "vault";
+          body.password_ids = passwords.map((p) => p.id);
+        }
       }
       const t = await api.post<{ id: number; total_items: number }>("/api/external/tasks", body);
       setMessage(
@@ -915,54 +936,11 @@ export default function LinkDownload({
           </Field>
 
           {(choice === "archive" || fwdResult?.original.media_type === "archive") && (
-            <div className="space-y-2">
-              <label className="block text-sm text-soft">解壓密碼</label>
-              <CustomSelect
-                className="w-full"
-                value={pwMode}
-                onValueChange={(v) => setPwMode(v === "vault" ? "vault" : "none")}
-                options={[
-                  { value: "none", label: "不使用密碼" },
-                  { value: "vault", label: "從密碼庫選擇" },
-                ]}
-              />
-              {pwMode === "vault" &&
-                (passwords.length === 0 ? (
-                  <p className="text-xs text-dim2">
-                    密碼庫為空——請先於「壓縮包」頁添加密碼，或選「不使用密碼」。
-                  </p>
-                ) : (
-                  <div className="space-y-1.5 rounded-lg border border-line bg-panel p-3">
-                    {passwords.map((p) => (
-                      <label
-                        key={p.id}
-                        className="flex cursor-pointer items-center gap-2 text-xs text-soft"
-                      >
-                        <Checkbox
-                          checked={pwIDs.includes(p.id)}
-                          onCheckedChange={(c) =>
-                            setPwIDs((prev) =>
-                              c === true
-                                ? [...prev, p.id]
-                                : prev.filter((x) => x !== p.id),
-                            )
-                          }
-                        />
-                        <span className="truncate font-medium text-main">{p.label}</span>
-                        {p.password && (
-                          <code className="rounded bg-panel2 px-1.5 py-0.5 font-mono text-[11px] text-main">
-                            {p.password}
-                          </code>
-                        )}
-                      </label>
-                    ))}
-                    <p className="text-[11px] text-dim">
-                      勾選的密碼會按嘗試順序逐個套用；全部不中時該項目標記為
-                      「密碼候選耗盡」。
-                    </p>
-                  </div>
-                ))}
-            </div>
+            <ExtractPasswordPicker
+              value={pwPicker}
+              onChange={setPwPicker}
+              passwords={passwords}
+            />
           )}
 
           <div className="space-y-2">

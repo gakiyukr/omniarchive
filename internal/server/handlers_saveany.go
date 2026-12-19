@@ -250,10 +250,13 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 		TargetRemote     string               `json:"target_remote"`
 		AutoUpload       *bool                `json:"auto_upload"`
 		KeepLocal        *bool                `json:"keep_local"`
-		Extract          bool                 `json:"extract"`
-		PasswordMode     string               `json:"password_mode"`
-		PasswordIDs      []int64              `json:"password_ids"`
-		SaveMetadata     bool                 `json:"save_metadata"`
+		Extract             bool                 `json:"extract"`
+		PasswordMode        string               `json:"password_mode"`
+		PasswordIDs         []int64              `json:"password_ids"`
+		ManualPasswords     []string             `json:"manual_passwords"`
+		SaveToVault         bool                 `json:"save_to_vault"`
+		SaveLabel           string               `json:"save_label"`
+		SaveMetadata        bool                 `json:"save_metadata"`
 		ConflictPolicy   string               `json:"conflict_policy"`
 		FilenameTemplate string               `json:"filename_template"`
 		ProxyMode           string               `json:"proxy_mode"`
@@ -346,19 +349,26 @@ func (s *Server) handleExternalTaskCreate(w http.ResponseWriter, r *http.Request
 	if req.KeepLocal != nil {
 		keepLocal = *req.KeepLocal
 	}
+	pwCfg, err := s.prepareTaskPasswords(r.Context(), req.PasswordMode, req.PasswordIDs, req.ManualPasswords, req.SaveToVault, req.SaveLabel, req.DestName)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
 	t, err := s.taskService().CreateExternal(r.Context(), tasks.CreateExternalParams{
 		Type:  tasks.TaskType(req.Type),
 		Title: req.Title,
 		URLs:  req.URLs,
 		Config: tasks.Config{
-			DestName:         req.DestName,
-			TargetRemote:     targetRemote,
-			AutoUpload:       autoUpload,
-			KeepLocal:        keepLocal,
-			Extract:          req.Extract,
-			PasswordMode:     req.PasswordMode,
-			PasswordIDs:      req.PasswordIDs,
-			SaveMetadata:     req.SaveMetadata,
+			DestName:            req.DestName,
+			TargetRemote:        targetRemote,
+			AutoUpload:          autoUpload,
+			KeepLocal:           keepLocal,
+			Extract:             req.Extract,
+			PasswordMode:        pwCfg.mode,
+			PasswordIDs:         pwCfg.ids,
+			ManualPasswordsEnc:  pwCfg.manualEnc,
+			ManualPasswordCount: pwCfg.manualCount,
+			SaveMetadata:        req.SaveMetadata,
 			ConflictPolicy:   req.ConflictPolicy,
 			FilenameTemplate: req.FilenameTemplate,
 			ProxyMode:           strings.TrimSpace(req.ProxyMode),
