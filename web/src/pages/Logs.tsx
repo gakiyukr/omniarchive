@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { RefreshCw } from "lucide-react";
 import { api, fmtTime, humanBytes, LogRow } from "../api";
 import { StatusChip } from "../components/chip";
 import { notify } from "../components/toast-provider";
-import { eventTypeLabel, logLevelLabel, statusLabel } from "../lib/labels";
+import {
+  eventTypeLabel,
+  logLevelLabel,
+  RCLONE_ACTION_LABELS,
+  statusLabel,
+} from "../lib/labels";
 
 function formatEventPayload(type: string, payload: unknown): string {
   if (!payload || typeof payload !== "object") {
@@ -31,7 +36,9 @@ function formatEventPayload(type: string, payload: unknown): string {
   }
   if (type === "rclone_config") {
     const parts: string[] = [];
-    if (typeof obj.action === "string" && obj.action) parts.push(`操作：${obj.action}`);
+    if (typeof obj.action === "string" && obj.action) {
+      parts.push(`操作：${RCLONE_ACTION_LABELS[obj.action] ?? obj.action}`);
+    }
     if (typeof obj.remote === "string" && obj.remote) parts.push(`遠端：${obj.remote}`);
     if (parts.length > 0) return parts.join(" · ");
   }
@@ -65,6 +72,10 @@ function formatEventPayload(type: string, payload: unknown): string {
     if (typeof obj.path === "string" && obj.path) parts.push(obj.path);
     if (parts.length > 0) return parts.join(" · ");
   }
+  if (typeof obj.message === "string" && obj.message) {
+    const prefix = typeof obj.node === "string" && obj.node ? `[${obj.node}] ` : "";
+    return `${prefix}${obj.message}`;
+  }
   return JSON.stringify(payload);
 }
 
@@ -72,14 +83,18 @@ function formatEventPayload(type: string, payload: unknown): string {
 export default function Logs() {
   const [rows, setRows] = useState<LogRow[]>([]);
   const [level, setLevel] = useState("");
+  const reqIdRef = useRef(0);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     try {
       const data = await api.get<{ items: LogRow[] }>(
         `/api/logs?level=${level}&page_size=100`,
       );
+      if (reqId !== reqIdRef.current) return;
       setRows(data.items);
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return;
       notify.error(e.message);
     }
   }, [level]);

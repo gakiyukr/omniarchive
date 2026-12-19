@@ -66,12 +66,13 @@ func (s *MonitorService) RunRealtime(ctx context.Context) {
 			mu.Unlock()
 		}
 
-		// 定期巡檢即時監聽開關與帳號變更：若全部關閉或主帳號切換則主動重整連線
+		// 定期巡檢即時監聽開關與當前帳號狀態（直接檢驗 accID 是否仍歸屬本機且啟用，
+		// 絕不呼叫 NextFetcher 輪詢，避免多帳號下每輪被誤踢斷線；若帳號被分配至子節點則在 10 秒內立即斷開）
 		subCtx, subCancel := context.WithCancel(ctx)
 		watchDone := make(chan struct{})
 		go func() {
 			defer close(watchDone)
-			ticker := time.NewTicker(30 * time.Second)
+			ticker := time.NewTicker(10 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
@@ -82,7 +83,7 @@ func (s *MonitorService) RunRealtime(ctx context.Context) {
 						subCancel()
 						return
 					}
-					if curID, _, perr := s.pickManager(subCtx); perr != nil || (accID != 0 && curID != accID) {
+					if accID > 0 && s.pool != nil && !s.pool.IsLocalAccountActive(subCtx, accID) {
 						subCancel()
 						return
 					}

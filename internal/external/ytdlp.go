@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // allowedYtdlpFlags 採嚴格白名單校驗使用者提供的額外 yt-dlp 參數，
@@ -238,10 +239,11 @@ func uniqueTargetPath(dir, name string) string {
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
-	for i := 1; ; i++ {
+	for i := 1; i <= 10000; i++ {
 		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, i, ext))
 		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
 			return candidate
 		}
 	}
+	return filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext))
 }

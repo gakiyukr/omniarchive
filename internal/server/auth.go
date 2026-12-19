@@ -189,7 +189,7 @@ func (s *Server) requireAuthCSRF(next http.HandlerFunc) http.Handler {
 			return
 		}
 		token := r.Header.Get(csrfHeader)
-		if token == "" || token != rec.CSRFToken {
+		if token == "" || !constantTimeEqual(token, rec.CSRFToken) {
 			w.WriteHeader(http.StatusForbidden)
 			writeJSON(w, map[string]any{"error": map[string]string{"code": "CSRF", "message": "CSRF 驗證失敗"}})
 			return

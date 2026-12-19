@@ -372,6 +372,7 @@ func (s *Server) handleRcloneRemoteTest(w http.ResponseWriter, r *http.Request) 
 
 // handleRcloneConfigRawGet 明確請求時回傳 rclone.conf 原始純文字（供進階 INI 模式編輯）。
 func (s *Server) handleRcloneConfigRawGet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	client, mode, err := s.rcloneClientForCurrentMode(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())

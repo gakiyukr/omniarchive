@@ -201,7 +201,7 @@ function detectTemplateId(remote: RcloneRemoteView): string {
 function backendBadgeLabel(remote: RcloneRemoteView): string {
   const tpl = BACKEND_TEMPLATES.find((x) => x.id === detectTemplateId(remote));
   if (tpl && tpl.id !== "custom") return tpl.badge;
-  return remote.type || "unknown";
+  return remote.type || "未知類型";
 }
 
 // ── 單個 Remote 可視化新增／編輯彈窗 ──

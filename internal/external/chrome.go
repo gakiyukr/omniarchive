@@ -291,8 +291,12 @@ func (l *LazyBrowserSession) session(ctx context.Context) (BrowserSession, error
 		return nil, ErrBrowserClosed
 	}
 	if !l.started {
-		l.started = true
 		sess, err := openChromeSession(ctx, l.opts, true)
+		// 若為呼叫端提早取消（如等待名額時被中斷），不鎖死為永久失敗，下次仍可重試啟動
+		if err != nil && errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return nil, err
+		}
+		l.started = true
 		if err != nil {
 			l.err = err
 		} else if sess != nil {
@@ -484,6 +488,7 @@ type chromeSession struct {
 	cancel      context.CancelFunc
 	version     string
 	release     func()
+	pageMu      sync.Mutex
 	closed      atomic.Bool
 	closeOnce   sync.Once
 }
@@ -494,15 +499,34 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 	if err != nil {
 		return nil, err
 	}
-	// 有頭模式的顯示準備放在執行檔確認之後：Chrome 不存在時優先回報「找不到執行檔」，
-	// 不讓「缺 Xvfb」掩蓋更根本的安裝問題
-	var display *xvfbDisplay
 	if !opt.Headless {
 		if _, err := lookupChromeExec(opt.ExecPath); err != nil {
 			return nil, chromeStartError(opt.ExecPath, err, "")
 		}
+	}
+
+	s := &chromeSession{opts: opt, proxy: proxy}
+	if takeSlot {
+		select {
+		case chromeSlot <- struct{}{}:
+			s.release = func() { <-chromeSlot }
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	releaseOnErr := func() {
+		if s.release != nil {
+			s.release()
+			s.release = nil
+		}
+	}
+
+	// 有頭模式的 Xvfb 延後至取得全域名額後才啟動，避免排隊中的呼叫提早開出多餘常駐 Xvfb
+	var display *xvfbDisplay
+	if !opt.Headless {
 		display, err = startChromeDisplay(runtime.GOOS)
 		if err != nil {
+			releaseOnErr()
 			return nil, err
 		}
 	}
@@ -513,35 +537,28 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 	dataDir, err := os.MkdirTemp(base, "tg-archive-chrome-")
 	if err != nil {
 		display.stop()
+		releaseOnErr()
 		return nil, fmt.Errorf("external: 建立瀏覽器暫存目錄失敗: %w", err)
 	}
 	profileDir := filepath.Join(dataDir, "profile")
 	if err := os.MkdirAll(profileDir, 0o700); err != nil {
 		display.stop()
 		_ = os.RemoveAll(dataDir)
+		releaseOnErr()
 		return nil, fmt.Errorf("external: 建立瀏覽器設定檔目錄失敗: %w", err)
 	}
 	envVars, err := chromeSessionEnvForOS(runtime.GOOS, dataDir)
 	if err != nil {
 		display.stop()
 		_ = os.RemoveAll(dataDir)
+		releaseOnErr()
 		return nil, fmt.Errorf("external: 初始化瀏覽器執行環境失敗: %w", err)
 	}
 	if display != nil {
 		envVars = append(envVars, "DISPLAY="+display.name)
 	}
-
-	s := &chromeSession{opts: opt, proxy: proxy, dataDir: dataDir, display: display}
-	if takeSlot {
-		select {
-		case chromeSlot <- struct{}{}:
-			s.release = func() { <-chromeSlot }
-		case <-ctx.Done():
-			display.stop()
-			_ = os.RemoveAll(dataDir)
-			return nil, ctx.Err()
-		}
-	}
+	s.dataDir = dataDir
+	s.display = display
 
 	output := &cappedBuffer{limit: chromeStartupOutputLimit}
 	allocOpts := append(slices.Clone(chromedp.DefaultExecAllocatorOptions[:]),
@@ -641,8 +658,12 @@ type xvfbDisplay struct {
 	cmd    *exec.Cmd
 	exited <-chan error // 背景 Wait 完成通知，避免重複呼叫 Wait
 	lock   string       // 使用的 X lock 檔（/tmp/.X<N>-lock）
+	sock   string       // 使用的 X11 Unix socket（/tmp/.X11-unix/X<N>），結束必須清除否則 48 次後耗盡
 	name   string       // DISPLAY 值（:<N>）
 }
+
+// xvfbMu 序列化顯示號挑選與啟動，防止並發呼叫搶佔同一個 :N 互相誤刪 lock 檔。
+var xvfbMu sync.Mutex
 
 // xvfbDisplayRange 為願意嘗試的 X 顯示編號範圍；避開常見的 :0（實體顯示）與 :99
 // （多數發行版的 xvfb 服務慣例），減少與既有 X server 相撞的機會。
@@ -661,6 +682,8 @@ func startChromeDisplay(goos string) (*xvfbDisplay, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w：找不到 Xvfb，請安裝（Debian／Ubuntu：apt install xvfb），或改用無頭模式", ErrChromeNoDisplay)
 	}
+	xvfbMu.Lock()
+	defer xvfbMu.Unlock()
 	var lastErr string
 	for n := xvfbDisplayRange[0]; n <= xvfbDisplayRange[1]; n++ {
 		// Xvfb 固定在 /tmp 建立 lock 檔與 .X11-unix socket（不受 TMPDIR 影響）
@@ -715,9 +738,10 @@ func startChromeDisplay(goos string) (*xvfbDisplay, error) {
 			case <-time.After(time.Second):
 			}
 			_ = os.Remove(lock)
+			_ = os.Remove(sock)
 			continue
 		}
-		return &xvfbDisplay{cmd: cmd, exited: exited, lock: lock, name: fmt.Sprintf(":%d", n)}, nil
+		return &xvfbDisplay{cmd: cmd, exited: exited, lock: lock, sock: sock, name: fmt.Sprintf(":%d", n)}, nil
 	}
 	if lastErr != "" {
 		return nil, fmt.Errorf("%w：Xvfb 啟動失敗（%s）", ErrChromeNoDisplay, lastErr)
@@ -725,21 +749,32 @@ func startChromeDisplay(goos string) (*xvfbDisplay, error) {
 	return nil, fmt.Errorf("%w：Xvfb 啟動失敗，找不到可用的顯示編號", ErrChromeNoDisplay)
 }
 
-// stop 關閉 Xvfb 並清理 lock 檔；Xvfb 退出時通常會自行清除，殘留時補刪。
+// stop 關閉 Xvfb 並清理 lock 與 .X11-unix socket 檔，避免 48 個顯示編號逐漸耗盡。
 func (d *xvfbDisplay) stop() {
 	if d == nil || d.cmd == nil || d.cmd.Process == nil {
 		return
 	}
-	_ = d.cmd.Process.Kill()
+	_ = d.cmd.Process.Signal(os.Interrupt)
 	if d.exited != nil {
 		select {
 		case <-d.exited:
-		case <-time.After(2 * time.Second):
+		case <-time.After(600 * time.Millisecond):
+			_ = d.cmd.Process.Kill()
+			select {
+			case <-d.exited:
+			case <-time.After(2 * time.Second):
+			}
 		}
 	} else {
+		_ = d.cmd.Process.Kill()
 		_, _ = d.cmd.Process.Wait()
 	}
-	_ = os.Remove(d.lock)
+	if d.lock != "" {
+		_ = os.Remove(d.lock)
+	}
+	if d.sock != "" {
+		_ = os.Remove(d.sock)
+	}
 }
 
 // chromeStartError 把啟動失敗轉成帶安裝提示的錯誤；瀏覽器輸出保留尾段供診斷（例如缺少共享庫）。
@@ -828,8 +863,10 @@ func bindTabContextWithDeadline(callerCtx, tabCtx context.Context, deadline time
 	}
 }
 
-// WithPage 實作 BrowserSession。
+// WithPage 實作 BrowserSession（以 pageMu 串行化，避免併發分頁互相覆寫全域下載目錄）。
 func (s *chromeSession) WithPage(ctx context.Context, pageURL string, opts WithPageOptions, fn func(p *BrowserPage) error) error {
+	s.pageMu.Lock()
+	defer s.pageMu.Unlock()
 	if s.closed.Load() {
 		return ErrBrowserClosed
 	}
@@ -927,6 +964,10 @@ func (s *chromeSession) newPage(tabCtx context.Context) *BrowserPage {
 func (s *chromeSession) answerProxyAuth(ctx, tabCtx context.Context) error {
 	tgt := chromedp.FromContext(tabCtx).Target
 	user, pass := s.proxy.username, s.proxy.password
+	var (
+		authMu       sync.Mutex
+		authAttempts = make(map[fetch.RequestID]int)
+	)
 	if err := chromedp.Listen(tabCtx, func(ev any) {
 		switch e := ev.(type) {
 		case *fetch.EventRequestPaused:
@@ -939,12 +980,20 @@ func (s *chromeSession) answerProxyAuth(ctx, tabCtx context.Context) error {
 			isProxy := e.AuthChallenge != nil && e.AuthChallenge.Source == fetch.AuthChallengeSourceProxy
 			go func() {
 				resp := &fetch.AuthChallengeResponse{Response: fetch.AuthChallengeResponseResponseDefault}
-				// 只代答代理的挑戰；網站本身的 HTTP 認證維持瀏覽器預設行為
+				// 只代答代理的挑戰；單一請求最多嘗試 2 次，超過即中止避免帳密錯誤導致無限重試風暴
 				if isProxy {
-					resp = &fetch.AuthChallengeResponse{
-						Response: fetch.AuthChallengeResponseResponseProvideCredentials,
-						Username: user,
-						Password: pass,
+					authMu.Lock()
+					authAttempts[reqID]++
+					tries := authAttempts[reqID]
+					authMu.Unlock()
+					if tries <= 2 {
+						resp = &fetch.AuthChallengeResponse{
+							Response: fetch.AuthChallengeResponseResponseProvideCredentials,
+							Username: user,
+							Password: pass,
+						}
+					} else {
+						resp = &fetch.AuthChallengeResponse{Response: fetch.AuthChallengeResponseResponseCancelAuth}
 					}
 				}
 				_, _ = cdp.Call(tabCtx, tgt, fetch.ContinueWithAuth, fetch.ContinueWithAuthParams{
@@ -1133,6 +1182,17 @@ func (s *chromeSession) finishDownload(ev downloadEvent, suggestedName string, r
 	path := ev.filePath
 	if path == "" {
 		path = findCompletedDownload(req.DestDir)
+	}
+	// 驗證下載檔案路徑確實落在預期 DestDir 之內，防止異常 CDP 路徑穿越
+	if req.DestDir != "" && path != "" {
+		absDir, derr := filepath.Abs(req.DestDir)
+		absPath, perr := filepath.Abs(path)
+		if derr == nil && perr == nil {
+			rel, rerr := filepath.Rel(absDir, absPath)
+			if rerr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+				return BrowserDownloadResult{}, errors.New("external: 瀏覽器回報的下載路徑超出允許目錄，已拒絕搬移")
+			}
+		}
 	}
 	st, err := os.Stat(path)
 	if err != nil {

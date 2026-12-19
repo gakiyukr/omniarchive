@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { Archive, RefreshCw, Trash2, Upload } from "lucide-react";
@@ -75,10 +75,14 @@ export default function LocalFiles() {
       .catch(() => setPasswords([]));
   }, []);
 
+  const reqIdRef = useRef(0);
+
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     try {
       const q = folder ? `?folder=${encodeURIComponent(folder)}` : "";
       const data = await api.get<LocalFileList>(`/api/local-files${q}`);
+      if (reqId !== reqIdRef.current) return;
       setList(data);
       const validSet = new Set((data.items ?? []).filter((x) => x.exists).map((x) => x.id));
       setSelectedIDs((prev) => prev.filter((id) => validSet.has(id)));
@@ -86,6 +90,7 @@ export default function LocalFiles() {
         setFolder("");
       }
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return;
       notify.error(e.message);
     }
   }, [folder]);

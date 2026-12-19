@@ -106,6 +106,7 @@ func parseTechList(text string) (*Inspection, error) {
 		}
 	}
 	scanner = bufio.NewScanner(strings.NewReader(entryPart))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if strings.TrimSpace(line) == "" {
@@ -140,6 +141,9 @@ func parseTechList(text string) (*Inspection, error) {
 				current.Symlink = true
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("archive: 讀取 7zz 列表輸出失敗（單行過長或串流錯誤）: %w", err)
 	}
 	flush()
 

@@ -38,8 +38,8 @@ func staticHandler(sub fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// API 路徑不走靜態服務
-		if strings.HasPrefix(r.URL.Path, "/api/") {
+		// API 路徑不走靜態服務（含無尾斜線的 /api）
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "端點不存在")
 			return
 		}

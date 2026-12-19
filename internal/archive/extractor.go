@@ -99,6 +99,7 @@ func (x *Extractor) Extract(ctx context.Context, archivePath, extractDir string,
 	args = append(args, archivePath, "--")
 
 	cmd := exec.CommandContext(ctx, x.SevenZipPath, args...)
+	cmd.Stdin = strings.NewReader("")
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	exit := 0
@@ -119,17 +120,28 @@ func (x *Extractor) Extract(ctx context.Context, archivePath, extractDir string,
 	// ── 3. 保守分類（架構 §7.6：僅「退出碼 2 + stderr 明確證據」才判密碼錯）──
 	// 退出碼 1（warning）不再視為成功：部分檔案未解出時靜默當完整產物是資料風險。
 	if exit != 0 {
+		_ = os.RemoveAll(extractDir)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, &ExtractError{Kind: ErrKindCancelled, Exit: exit,
 				Message: ctxErr.Error(), Cause: ctxErr}
 		}
-		return nil, classifyFailure(exit, stderr.String())
+		errText := stderr.String()
+		if password != "" {
+			errText = strings.ReplaceAll(errText, password, "***")
+		}
+		return nil, classifyFailure(exit, errText)
 	}
 
-	// ── 4. 解壓後複查（Zip Slip 防護第二層）──
+	// ── 4. 解壓後複查（Zip Slip 與實際體積防護第二層）──
 	count, err := PostCheck(extractDir, extractDir)
 	if err != nil {
+		_ = os.RemoveAll(extractDir)
 		return nil, &ExtractError{Kind: ErrKindFailed, Exit: -1, Message: err.Error()}
+	}
+	if x.MaxFileCount > 0 && count > x.MaxFileCount {
+		_ = os.RemoveAll(extractDir)
+		return nil, &ExtractError{Kind: ErrKindFailed, Exit: -1,
+			Message: fmt.Sprintf("archive: 解壓後實際檔案數 %d 超過安全上限 %d", count, x.MaxFileCount)}
 	}
 
 	format := Format("")
@@ -189,10 +201,22 @@ func summarize(text string, maxLen int) string {
 // PostCheck 解壓後複查（架構 §7.6 第二層防護）：
 // walk 輸出目錄確認無 symlink、無越界路徑，並統計實際檔案數。
 func PostCheck(root, base string) (int, error) {
+	absBase, berr := filepath.Abs(base)
+	if berr != nil {
+		return 0, fmt.Errorf("archive: 解析基準目錄失敗: %w", berr)
+	}
 	count := 0
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		absPath, perr := filepath.Abs(path)
+		if perr != nil {
+			return perr
+		}
+		rel, rerr := filepath.Rel(absBase, absPath)
+		if rerr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			return fmt.Errorf("archive: 解壓產物路徑越界 %q（安全防護）", path)
 		}
 		info, err := d.Info()
 		if err != nil {

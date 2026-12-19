@@ -291,11 +291,7 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 
 	resp, err := doGet(offset)
 	if err != nil {
-		msg := err.Error()
-		if proxyStr != "" {
-			msg = strings.ReplaceAll(msg, proxyStr, RedactProxyURL(proxyStr))
-		}
-		return nil, fmt.Errorf("external: HTTP 請求失敗: %s", msg)
+		return nil, fmt.Errorf("external: HTTP 請求失敗: %w", redactProxyError(err, proxyStr))
 	}
 
 	// 收到 416：校驗 Content-Range: bytes */<total> 與本地 offset 一致才視為已完成，否則截斷重下
@@ -314,7 +310,7 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 		offset = 0
 		resp, err = doGet(0)
 		if err != nil {
-			return nil, fmt.Errorf("external: HTTP 重試請求失敗: %w", err)
+			return nil, fmt.Errorf("external: HTTP 重試請求失敗: %w", redactProxyError(err, req.ProxyURL))
 		}
 	}
 
@@ -326,7 +322,7 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 				offset = 0
 				resp, err = doGet(0)
 				if err != nil {
-					return nil, fmt.Errorf("external: HTTP 重試請求失敗: %w", err)
+					return nil, fmt.Errorf("external: HTTP 重試請求失敗: %w", redactProxyError(err, req.ProxyURL))
 				}
 			}
 		}

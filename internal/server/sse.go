@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -49,6 +50,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case <-heartbeat.C:
+			// 每次心跳複檢會話是否仍有效，確保使用者登出或 logout_all 後即時中斷 SSE 串流
+			if _, err := s.lookupSession(r); err != nil {
+				return
+			}
 			fmt.Fprintf(w, "event: ping\ndata: {\"ts\":%d}\n\n", time.Now().UnixMilli())
 			flusher.Flush()
 		case <-poll.C:
@@ -57,7 +62,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, ev := range events {
-				fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Type, ev.Payload)
+				safeType := strings.NewReplacer("\r", "", "\n", "").Replace(ev.Type)
+				safePayload := strings.ReplaceAll(strings.ReplaceAll(ev.Payload, "\r", ""), "\n", "\ndata: ")
+				fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, safeType, safePayload)
 				lastID = ev.ID
 			}
 			if len(events) > 0 {

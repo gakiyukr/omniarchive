@@ -127,7 +127,11 @@ func (s MediaFireBrowserSettings) ResolveTimeout(httpTimeout time.Duration) time
 	if !s.UsesBrowser() {
 		return httpTimeout
 	}
-	return httpTimeout + MediaFireBrowserStartupGrace
+	base := httpTimeout
+	if s.ReadyTimeout > base {
+		base = s.ReadyTimeout
+	}
+	return base + MediaFireBrowserStartupGrace
 }
 
 // mediaFirePageError 為 MediaFire 頁面解析錯誤；recoverable 供 errors.Is 判斷是否值得改用瀏覽器。
@@ -385,6 +389,11 @@ func downloadMediaFireBrowser(ctx context.Context, req MediaFireDownloadRequest,
 				return err
 			}
 			direct = info.directURL()
+		}
+		if direct != "" {
+			if err := CheckSafePublicURL(direct); err != nil {
+				return err
+			}
 		}
 		res, derr := p.Download(ctx, BrowserDownload{
 			URL:           direct,

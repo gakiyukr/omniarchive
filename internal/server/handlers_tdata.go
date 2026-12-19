@@ -53,7 +53,7 @@ func (s *Server) handleTelegramTDDataUpload(w http.ResponseWriter, r *http.Reque
 	}
 	defer file.Close()
 	if header.Size > tdataMaxZipBytes {
-		writeError(w, http.StatusBadRequest, "INVALID", "檔案過大（上限 64 MiB；tdata 壓縮時請排除媒体快取目錄）")
+		writeError(w, http.StatusBadRequest, "INVALID", "檔案過大（上限 64 MiB；tdata 壓縮時請排除媒體快取目錄）")
 		return
 	}
 	passcode := r.FormValue("passcode")

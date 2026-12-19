@@ -47,21 +47,21 @@ export default function SystemPage() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await api.get<SystemInfo>("/api/system/info");
       setInfo(res);
     } catch (e: any) {
-      notify.error(e.message);
+      if (!silent) notify.error(e.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    load();
-    const timer = window.setInterval(load, 10000);
+    load(false);
+    const timer = window.setInterval(() => load(true), 10000);
     return () => window.clearInterval(timer);
   }, [load]);
 

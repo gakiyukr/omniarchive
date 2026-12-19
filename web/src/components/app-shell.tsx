@@ -14,13 +14,14 @@ import {
   Radio,
   ScrollText,
   Send,
+  Server,
   SlidersHorizontal,
   Sparkles,
   Sun,
   X,
 } from "lucide-react";
 import { api } from "../api";
-import { PAGE_PATHS, Page, navigatePath, parseRoute } from "../lib/router";
+import { PAGE_PATHS, Page, navigatePath, parseRoute, subscribeRoute } from "../lib/router";
 import { cn } from "../lib/utils";
 
 export type { Page };
@@ -68,6 +69,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     title: "管理",
     items: [
+      { key: "nodes", page: "nodes", path: PAGE_PATHS.nodes, label: "子節點集群", icon: Server },
       { key: "settings", page: "settings", path: PAGE_PATHS.settings, label: "設定", icon: SlidersHorizontal },
       { key: "parsers", page: "automation", path: "/automation/parsers", label: "解析器", icon: Plug, matchSub: "parsers" },
       { key: "system", page: "system", path: PAGE_PATHS.system, label: "系統", icon: Cpu },
@@ -93,6 +95,17 @@ export function AppShell({
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [connected, setConnected] = useState(true);
+  const [currentSub, setCurrentSub] = useState(
+    () => parseRoute(window.location.pathname).subPath.split("/")[0]?.toLowerCase() ?? "",
+  );
+
+  useEffect(() => {
+    const syncSub = () => {
+      setCurrentSub(parseRoute(window.location.pathname).subPath.split("/")[0]?.toLowerCase() ?? "");
+    };
+    syncSub();
+    return subscribeRoute(syncSub);
+  }, []);
 
   useEffect(() => {
     api
@@ -100,8 +113,6 @@ export function AppShell({
       .then(() => setConnected(true))
       .catch(() => setConnected(false));
   }, []);
-
-  const currentSub = parseRoute(window.location.pathname).subPath.split("/")[0]?.toLowerCase() ?? "";
 
   const isActiveEntry = (item: NavEntry): boolean => {
     if (item.page !== page) return false;
