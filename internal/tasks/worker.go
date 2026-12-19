@@ -1458,8 +1458,12 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upl
 		}
 		if item.LocalPath != "" && item.ExtractedDir == "" {
 			if item.PeerType == PeerTypeExtracted {
-				// 解壓展開的單檔不歸屬 files 去重表，直接移除本檔即可釋放空間；空目錄與原壓縮包由收尾清理
+				// 解壓展開的單檔：上傳完且 keep_local=false 時刪除實體檔並同步清理 files 表紀錄，
+				// 不在「本地檔案」頁遺留不存在的幽靈紀錄；若 keep_local=true 則完整保留於 files 表。
 				_ = os.Remove(item.LocalPath)
+				if item.MediaKey != "" {
+					_, _ = w.svc.db.ExecContext(ctx, "DELETE FROM files WHERE media_key = ?", item.MediaKey)
+				}
 			} else {
 				w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
 			}
@@ -1564,6 +1568,21 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 	}
 	if item.LocalPath == "" {
 		return fmt.Errorf("項目缺少下載產物（local_path 為空），無法解壓")
+	}
+
+	// 1.5 分卷壓縮包非首卷（例如 .part2.rar / .7z.002 / .r00）略過獨立解壓：
+	// 7z 解壓首卷時會自動合併讀取全部後續分卷，對續卷再次呼叫 7z 會必然報退出碼 2。
+	checkName := item.FileName
+	if checkName == "" {
+		checkName = filepath.Base(item.LocalPath)
+	}
+	if archive.IsSecondaryVolume(checkName) {
+		w.log.Info("略過分卷壓縮包續卷（隨首卷自動合併解壓）",
+			"task_id", t.ID, "item_id", item.ID, "file_name", checkName)
+		return w.settleItem(ctx, item, ItemUpdate{
+			Status:     ItemSkipped,
+			SkipReason: SkipReasonMultipartSecondary,
+		})
 	}
 
 	// 2. Magic Bytes 驗證（架構 §7.6：副檔名僅作候選，此處為最終判定）
@@ -1689,6 +1708,15 @@ func (w *Worker) extractItem(ctx context.Context, t *Task, item Item) error {
 				if !t.Config.AutoUpload {
 					w.removeLocalIfUnshared(ctx, item.LocalPath, item.MediaKey)
 				}
+			}
+			// 純解壓（不自動上傳）或超大規模壓縮包回退路徑：將解壓出的實際檔案入庫 files 表，
+			// 使「本地檔案管理」頁能直接檢視、單獨上傳或清理每一個解壓檔案。
+			if regCount, rerr := w.svc.RegisterExtractedFiles(ctx, item, extractDir); rerr != nil {
+				w.log.Warn("登記解壓本地檔案至 files 表失敗",
+					"task_id", t.ID, "item_id", item.ID, "error", rerr)
+			} else if regCount > 0 {
+				w.log.Info("純解壓完成，已將解壓產物入庫本地檔案",
+					"task_id", t.ID, "item_id", item.ID, "registered_files", regCount)
 			}
 			return w.settleItem(ctx, item, ItemUpdate{
 				Status:       ItemExtracted,

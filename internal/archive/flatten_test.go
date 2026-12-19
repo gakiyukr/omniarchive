@@ -64,3 +64,29 @@ func TestFlattenDirRemovesNestingAndJunkAndResolvesCollisions(t *testing.T) {
 		t.Fatalf("重名重命名檔內容應為 b1，得 %q err=%v", string(b1), err)
 	}
 }
+
+func TestIsSecondaryVolume(t *testing.T) {
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"pack.part1.rar", false},
+		{"pack.part01.rar", false},
+		{"pack.part2.rar", true},
+		{"pack.part02.rar", true},
+		{"pack.part10.rar", true},
+		{"pack.7z.001", false},
+		{"pack.7z.002", true},
+		{"pack.zip.001", false},
+		{"pack.zip.003", true},
+		{"pack.r00", true},
+		{"pack.z01", true},
+		{"pack.rar", false},
+		{"pack.zip", false},
+	}
+	for _, tc := range cases {
+		if got := IsSecondaryVolume(tc.name); got != tc.want {
+			t.Errorf("IsSecondaryVolume(%q) = %v，預期 %v", tc.name, got, tc.want)
+		}
+	}
+}

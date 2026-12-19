@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 )
 
 // Format 為壓縮包格式（魔術字元驗證後的實際格式）。
@@ -92,4 +96,33 @@ func IsArchiveFormat(s string) bool {
 	default:
 		return false
 	}
+}
+
+var (
+	rePartRar      = regexp.MustCompile(`(?i)\.part(\d+)\.rar$`)
+	reSplitNumeric = regexp.MustCompile(`(?i)\.(?:7z|zip|rar)\.(\d{3,})$`)
+	reLegacySplit  = regexp.MustCompile(`(?i)\.[rz]\d{2}$`)
+)
+
+// IsSecondaryVolume 判斷檔名是否為分卷壓縮包的非第一分卷（例如 .part2.rar、.part02.rar、
+// .7z.002、.zip.002、.r00、.z01）。7z 解壓首卷時會自動合併讀取後續分卷，
+// 對非首卷再次單獨呼叫 7z 會直接報錯退出碼 2，因此解壓階段應直接略過。
+func IsSecondaryVolume(fileName string) bool {
+	base := strings.TrimSpace(filepath.Base(fileName))
+	if base == "" {
+		return false
+	}
+	if m := rePartRar.FindStringSubmatch(base); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 1 {
+			return true
+		}
+		return false
+	}
+	if m := reSplitNumeric.FindStringSubmatch(base); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 1 {
+			return true
+		}
+		return false
+	}
+	return reLegacySplit.MatchString(base)
 }

@@ -124,6 +124,7 @@ export const SKIP_REASON_LABELS: Record<string, string> = {
   media_removed: "原訊息媒體已刪除",
   password_candidates_exhausted: "密碼候選已全部嘗試失敗",
   extracted_expanded: "已解壓並展開上傳項目",
+  multipart_secondary: "分卷壓縮包續卷（已隨首卷合併解壓）",
 };
 
 export const RULE_TYPE_LABELS: Record<string, string> = {

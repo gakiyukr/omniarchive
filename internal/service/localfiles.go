@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -107,6 +108,44 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 	}
 	out := &LocalFileList{Items: []LocalFile{}}
 	folderSet := map[string]bool{}
+	registeredDirs := map[string]bool{}
+	taskFolderCache := map[int64]string{}
+
+	// lookupTaskFolder 為解壓入庫檔案（media_key = extracted:<taskID>:<parentID>:<seq>）推導歸屬資料夾名，
+	// 讓解壓出來的檔案與原壓縮包同屬任務的 dest_name 資料夾，不再全部擠進「其他」。
+	lookupTaskFolder := func(mediaKey string) string {
+		if !strings.HasPrefix(mediaKey, "extracted:") {
+			return ""
+		}
+		parts := strings.Split(mediaKey, ":")
+		if len(parts) < 3 {
+			return "解壓產物"
+		}
+		taskID, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || taskID <= 0 {
+			return "解壓產物"
+		}
+		if cached, ok := taskFolderCache[taskID]; ok {
+			return cached
+		}
+		var cfgRaw string
+		folderName := "解壓產物"
+		if qerr := s.db.QueryRowContext(ctx, "SELECT COALESCE(config,'{}') FROM tasks WHERE id = ?", taskID).Scan(&cfgRaw); qerr == nil {
+			var cfg struct {
+				DestName     string `json:"dest_name"`
+				RemoteFolder string `json:"remote_folder"`
+			}
+			if json.Unmarshal([]byte(cfgRaw), &cfg) == nil {
+				if v := strings.TrimSpace(cfg.DestName); v != "" {
+					folderName = v
+				} else if v := strings.TrimSpace(cfg.RemoteFolder); v != "" {
+					folderName = v
+				}
+			}
+		}
+		taskFolderCache[taskID] = folderName
+		return folderName
+	}
 
 	// record 統一處理資料夾推導、folder 過濾、未上傳資格與統計。
 	record := func(f LocalFile, inUse bool, safeErr error) {
@@ -157,6 +196,12 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 	if err != nil {
 		return nil, fmt.Errorf("查詢本地檔案失敗: %w", err)
 	}
+	type pendingFile struct {
+		file    LocalFile
+		inUse   bool
+		safeErr error
+	}
+	var scanned []pendingFile
 	for rows.Next() {
 		var (
 			f            LocalFile
@@ -215,21 +260,41 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 		if !f.Exists {
 			f.FileSize = 0
 		}
-		record(f, inUse, safeErr)
+		scanned = append(scanned, pendingFile{file: f, inUse: inUse, safeErr: safeErr})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return nil, err
 	}
+	// 單連線 SQLite：先關閉結果集再查 tasks 表推導解壓產物所屬資料夾名，避免連線等待死鎖。
 	_ = rows.Close()
 
-	// 解壓產物目錄（task_items.extracted_dir）：不進 files 表，但同屬本地
-	// 產物，需可見、受進行中任務保護並可經確認清理（否則預設 keep_local
-	// 會讓解壓目錄永久累積）。
+	for _, pf := range scanned {
+		f := pf.file
+		if strings.HasPrefix(f.MediaKey, "extracted:") {
+			if f.EffectivePath != "" {
+				registeredDirs[filepath.Clean(filepath.Dir(f.EffectivePath))] = true
+			}
+			if f.LocalPath != "" {
+				registeredDirs[filepath.Clean(filepath.Dir(f.LocalPath))] = true
+			}
+			if f.Folder == "" {
+				f.Folder = lookupTaskFolder(f.MediaKey)
+			}
+		}
+		record(f, pf.inUse, pf.safeErr)
+	}
+
+	// 解壓產物目錄（task_items.extracted_dir）：僅針對尚未逐檔入庫 files 表的舊紀錄
+	// 或超大規模未展開目錄提供目錄級檢視與清理，避免與已逐檔入庫的 files 紀錄重複計算容量。
 	dirRows, err := s.db.QueryContext(ctx, `SELECT
 		ti.id, COALESCE(ti.extracted_dir,''), COALESCE(ti.file_name,''),
-		COALESCE((SELECT 1 FROM uploads u
-			WHERE u.task_item_id = ti.id AND u.status = 'success' LIMIT 1), 0)
+		CASE
+			WHEN EXISTS(SELECT 1 FROM uploads u WHERE u.task_item_id = ti.id AND u.status = 'success') THEN 1
+			WHEN EXISTS(SELECT 1 FROM task_items ch WHERE ch.task_id = ti.task_id AND ch.peer_type = 'extracted' AND ch.peer_id = ti.id)
+			 AND NOT EXISTS(SELECT 1 FROM task_items ch WHERE ch.task_id = ti.task_id AND ch.peer_type = 'extracted' AND ch.peer_id = ti.id AND ch.status NOT IN ('done','skipped')) THEN 1
+			ELSE 0
+		END
 		FROM task_items ti WHERE COALESCE(ti.extracted_dir,'') <> ''`)
 	if err != nil {
 		return nil, fmt.Errorf("查詢解壓產物失敗: %w", err)
@@ -242,6 +307,10 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 		)
 		if err := dirRows.Scan(&itemID, &dirPath, &name, &uploaded); err != nil {
 			return nil, err
+		}
+		// 該解壓目錄內的檔案已逐檔入庫於 files 表時，不再重複列出整個目錄
+		if registeredDirs[filepath.Clean(dirPath)] {
+			continue
 		}
 		f := LocalFile{
 			ID:            -itemID,
@@ -427,6 +496,15 @@ func (s *LocalFileService) Cleanup(ctx context.Context, p CleanupParams) (*Clean
 				if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
 					res.Errors = append(res.Errors, fmt.Sprintf("檔案 %s 刪除失敗: %v", f.FileName, err))
 					continue
+				}
+				// 解壓入庫單檔清理後若父解壓目錄已空，順手移除空目錄並清空對應父項引用
+				if strings.HasPrefix(f.MediaKey, "extracted:") {
+					parentDir := filepath.Dir(abs)
+					if remErr := os.Remove(parentDir); remErr == nil {
+						_, _ = s.db.ExecContext(ctx,
+							"UPDATE task_items SET extracted_dir = '', updated_at = ? WHERE extracted_dir = ?",
+							time.Now().UnixMilli(), parentDir)
+					}
 				}
 			}
 			if size == 0 {

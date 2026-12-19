@@ -91,4 +91,13 @@ func TestExpandExtractedItemsAndCounters(t *testing.T) {
 	if gotUploading.UploadedItems != 1 || gotUploading.UploadTotalItems != 2 {
 		t.Fatalf("上傳階段應精準回報 1/2，得 %d/%d", gotUploading.UploadedItems, gotUploading.UploadTotalItems)
 	}
+
+	// 驗證解壓出來的 2 個檔案皆已正式入庫 files 表
+	var fileCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM files WHERE media_key LIKE 'extracted:%'`).Scan(&fileCount); err != nil {
+		t.Fatal(err)
+	}
+	if fileCount != 2 {
+		t.Fatalf("解壓產物應全數入庫 files 表（預期 2 筆），得 %d", fileCount)
+	}
 }
