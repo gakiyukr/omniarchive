@@ -27,6 +27,16 @@ import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
 import { Textarea } from "../components/ui/textarea";
+import {
+  buildUploadChoiceOptions,
+  DefaultUploadTarget,
+  EMPTY_DEFAULT_UPLOAD_TARGET,
+  hasDefaultUploadTarget,
+  parseDefaultUploadTarget,
+  previewFinalUploadDir,
+  remoteSubPathMeta,
+  resolveUploadSubmission,
+} from "../lib/uploadTarget";
 
 type ExtKind = "ytdlp" | "direct_link" | "aria2" | "mediafire";
 
@@ -40,7 +50,12 @@ export default function ExternalDownload({
   const [kind, setKind] = useState<ExtKind>("ytdlp");
   const [urlsText, setUrlsText] = useState("");
   const [destName, setDestName] = useState("");
-  const [autoUpload, setAutoUpload] = useState(true);
+  const [remotes, setRemotes] = useState<string[]>([]);
+  const [defaultTarget, setDefaultTarget] = useState<DefaultUploadTarget>(
+    EMPTY_DEFAULT_UPLOAD_TARGET,
+  );
+  const [uploadChoice, setUploadChoice] = useState<string>("default");
+  const [remotePath, setRemotePath] = useState("");
   const [keepLocal, setKeepLocal] = useState(false);
   const [extract, setExtract] = useState(false);
   const [ytdlpFormat, setYtdlpFormat] = useState("");
@@ -60,7 +75,12 @@ export default function ExternalDownload({
 
   useEffect(() => {
     api
+      .get<{ remotes: string[] }>("/api/rclone/remotes")
+      .then((d) => setRemotes(d.remotes ?? []))
+      .catch(() => setRemotes([]));
+    api
       .get<{
+        upload?: { default_remote?: string; default_remote_path?: string };
         external?: {
           proxies?: ExternalProxyEntry[];
           proxy?: string;
@@ -68,11 +88,18 @@ export default function ExternalDownload({
         };
       }>("/api/settings")
       .then((s) => {
+        const def = parseDefaultUploadTarget(s);
+        setDefaultTarget(def);
+        if (!hasDefaultUploadTarget(def)) setUploadChoice("none");
         const list = parseProxiesFromSettings(s);
         setProxies(list);
         if (list.length > 0) setProxyID(list[0].id);
       })
-      .catch(() => setProxies([]));
+      .catch(() => {
+        setDefaultTarget(EMPTY_DEFAULT_UPLOAD_TARGET);
+        setUploadChoice("none");
+        setProxies([]);
+      });
     api
       .get<{ items: PasswordRow[] }>("/api/passwords")
       .then((d) => setPasswords(d.items ?? []))
@@ -144,12 +171,14 @@ export default function ExternalDownload({
     setBusy(true);
     try {
       const pw = extract ? buildPasswordPayload(pwPicker) : null;
+      const uploadSub = resolveUploadSubmission(uploadChoice, remotePath, defaultTarget);
       const res = await api.post<{ count?: number }>("/api/external/tasks", {
         type: kind,
         dest_name: destName.trim(),
         urls,
-        auto_upload: autoUpload,
-        keep_local: keepLocal,
+        auto_upload: uploadSub.autoUpload,
+        ...(uploadSub.targetRemote ? { target_remote: uploadSub.targetRemote } : {}),
+        keep_local: uploadSub.autoUpload ? keepLocal : true,
         extract,
         ...(pw && pw.password_mode ? { password_mode: pw.password_mode } : {}),
         ...(pw && pw.password_ids.length > 0 ? { password_ids: pw.password_ids } : {}),
@@ -266,21 +295,51 @@ export default function ExternalDownload({
         </div>
       )}
 
+      <div className="space-y-3">
+        <Field label="上傳目標">
+          <CustomSelect
+            value={uploadChoice}
+            onValueChange={setUploadChoice}
+            options={buildUploadChoiceOptions(remotes, defaultTarget, {
+              noneLabel: "不上傳（僅保存本機）",
+              defaultPrefix: "自動上傳至預設目標",
+              showDefaultWhenEmpty: false,
+            })}
+          />
+        </Field>
+        {uploadChoice !== "none" && (() => {
+          const meta = remoteSubPathMeta(uploadChoice, defaultTarget);
+          const finalDir = previewFinalUploadDir(
+            uploadChoice,
+            remotePath,
+            defaultTarget,
+            destName,
+          );
+          return (
+            <Field
+              label={meta.label}
+              hint={finalDir ? `最終上傳目錄：${finalDir}` : undefined}
+            >
+              <Input
+                value={remotePath}
+                onChange={(e) => setRemotePath(e.target.value)}
+                placeholder={meta.placeholder}
+              />
+            </Field>
+          );
+        })()}
+      </div>
+
       <div className="flex flex-wrap gap-4 text-xs text-soft">
-        <label className="flex cursor-pointer items-center gap-2">
-          <Checkbox
-            checked={autoUpload}
-            onCheckedChange={(c) => setAutoUpload(c)}
-          />
-          <span>下載後自動上傳預設 Rclone 目標</span>
-        </label>
-        <label className="flex cursor-pointer items-center gap-2">
-          <Checkbox
-            checked={keepLocal}
-            onCheckedChange={(c) => setKeepLocal(c)}
-          />
-          <span>上傳後保留本機檔案</span>
-        </label>
+        {uploadChoice !== "none" && (
+          <label className="flex cursor-pointer items-center gap-2">
+            <Checkbox
+              checked={keepLocal}
+              onCheckedChange={(c) => setKeepLocal(c)}
+            />
+            <span>上傳後保留本機檔案</span>
+          </label>
+        )}
         <label className="flex cursor-pointer items-center gap-2">
           <Checkbox
             checked={extract}

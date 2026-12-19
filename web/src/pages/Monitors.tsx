@@ -12,6 +12,17 @@ import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { CustomSelect } from "../components/ui/select";
+import {
+  buildUploadChoiceOptions,
+  DefaultUploadTarget,
+  defaultUploadOptionLabel,
+  EMPTY_DEFAULT_UPLOAD_TARGET,
+  hasDefaultUploadTarget,
+  parseDefaultUploadTarget,
+  previewFinalUploadDir,
+  remoteSubPathMeta,
+  resolveUploadSubmission,
+} from "../lib/uploadTarget";
 
 const INTERVAL_PRESETS = [
   { value: "60", label: "每 1 分鐘" },
@@ -39,7 +50,9 @@ function formatInterval(sec: number): string {
 export default function MonitorsPage() {
   const [monitors, setMonitors] = useState<MonitorRow[]>([]);
   const [remotes, setRemotes] = useState<string[]>([]);
-  const [hasDefaultTarget, setHasDefaultTarget] = useState(false);
+  const [defaultTarget, setDefaultTarget] = useState<DefaultUploadTarget>(
+    EMPTY_DEFAULT_UPLOAD_TARGET,
+  );
   const [passwords, setPasswords] = useState<PasswordRow[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -84,9 +97,9 @@ export default function MonitorsPage() {
       .then((d) => setRemotes(d.remotes ?? []))
       .catch(() => setRemotes([]));
     api
-      .get<{ upload?: { default_remote?: string } }>("/api/settings")
-      .then((s) => setHasDefaultTarget(!!s.upload?.default_remote))
-      .catch(() => setHasDefaultTarget(false));
+      .get<{ upload?: { default_remote?: string; default_remote_path?: string } }>("/api/settings")
+      .then((s) => setDefaultTarget(parseDefaultUploadTarget(s)))
+      .catch(() => setDefaultTarget(EMPTY_DEFAULT_UPLOAD_TARGET));
     api
       .get<{ items: PasswordRow[] }>("/api/passwords")
       .then((d) => setPasswords(d.items ?? []))
@@ -99,7 +112,7 @@ export default function MonitorsPage() {
     setIntervalPreset("300");
     setCustomSeconds("300");
     setDestName("");
-    setUploadChoice(hasDefaultTarget ? "default" : "none");
+    setUploadChoice(hasDefaultUploadTarget(defaultTarget) ? "default" : "none");
     setRemotePath("");
     setKeepLocal(true);
     setExtract(false);
@@ -152,16 +165,9 @@ export default function MonitorsPage() {
       return;
     }
 
-    let targetRemote = "";
-    let autoUpload = false;
-    if (uploadChoice === "default") {
-      autoUpload = true;
-      targetRemote = "";
-    } else if (uploadChoice !== "none") {
-      autoUpload = true;
-      targetRemote =
-        uploadChoice + (remotePath ? ":" + remotePath.replace(/^\/+/, "") : ":");
-    }
+    const uploadSub = resolveUploadSubmission(uploadChoice, remotePath, defaultTarget);
+    const autoUpload = uploadSub.autoUpload;
+    const targetRemote = uploadSub.targetRemote ?? "";
 
     setBusy(true);
     try {
@@ -365,7 +371,8 @@ export default function MonitorsPage() {
                       <Table.Cell className="truncate text-soft">
                         {!m.auto_upload
                           ? "不上傳"
-                          : m.target_remote || "預設目標"}
+                          : m.target_remote ||
+                            defaultUploadOptionLabel(defaultTarget, "預設目標")}
                       </Table.Cell>
                       <Table.Cell className="text-xs text-dim">
                         {m.last_checked_at ? fmtTime(m.last_checked_at) : "尚未檢查"}
@@ -503,24 +510,35 @@ export default function MonitorsPage() {
               className="w-full"
               value={uploadChoice}
               onValueChange={setUploadChoice}
-              options={[
-                { value: "none", label: "不上傳（僅下載到本機）" },
-                {
-                  value: "default",
-                  label: `預設位置（使用上傳頁設定的目標）${!hasDefaultTarget ? "——尚未設定" : ""}`,
-                  disabled: !hasDefaultTarget,
-                },
-                ...remotes.map((r) => ({ value: r, label: r })),
-              ]}
+              options={buildUploadChoiceOptions(remotes, defaultTarget, {
+                noneLabel: "不上傳（僅下載到本機）",
+                defaultPrefix: "預設位置",
+              })}
             />
-            {uploadChoice !== "none" && uploadChoice !== "default" && (
-              <Input
-                className="mt-2"
-                placeholder="遠端路徑（可空；留空 = 傳到該 Remote 根目錄下的資料夾）"
-                value={remotePath}
-                onChange={(e) => setRemotePath(e.target.value)}
-              />
-            )}
+            {uploadChoice !== "none" && (() => {
+              const meta = remoteSubPathMeta(uploadChoice, defaultTarget);
+              const finalDir = previewFinalUploadDir(
+                uploadChoice,
+                remotePath,
+                defaultTarget,
+                destName,
+              );
+              return (
+                <div className="space-y-1 pt-1">
+                  <Label className="text-xs text-dim">{meta.label}</Label>
+                  <Input
+                    placeholder={meta.placeholder}
+                    value={remotePath}
+                    onChange={(e) => setRemotePath(e.target.value)}
+                  />
+                  {finalDir && (
+                    <p className="break-all text-xs text-dim">
+                      最終上傳目錄：<span className="font-mono text-soft">{finalDir}</span>
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="space-y-2">

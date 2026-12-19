@@ -24,6 +24,16 @@ import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
 import { navigatePath } from "../lib/router";
+import {
+  buildUploadChoiceOptions,
+  DefaultUploadTarget,
+  EMPTY_DEFAULT_UPLOAD_TARGET,
+  hasDefaultUploadTarget,
+  parseDefaultUploadTarget,
+  previewFinalUploadDir,
+  remoteSubPathMeta,
+  resolveUploadSubmission,
+} from "../lib/uploadTarget";
 
 type ConfirmMode = "uploaded" | "unuploaded" | null;
 
@@ -50,7 +60,9 @@ export default function LocalFiles() {
   const [procRemoteFolder, setProcRemoteFolder] = useState("");
   const [procPw, setProcPw] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
   const [remotes, setRemotes] = useState<string[]>([]);
-  const [hasDefaultTarget, setHasDefaultTarget] = useState(false);
+  const [defaultTarget, setDefaultTarget] = useState<DefaultUploadTarget>(
+    EMPTY_DEFAULT_UPLOAD_TARGET,
+  );
   const [passwords, setPasswords] = useState<PasswordRow[]>([]);
 
   useEffect(() => {
@@ -59,14 +71,14 @@ export default function LocalFiles() {
       .then((d) => setRemotes(d.remotes ?? []))
       .catch(() => setRemotes([]));
     api
-      .get<{ upload?: { default_remote?: string } }>("/api/settings")
+      .get<{ upload?: { default_remote?: string; default_remote_path?: string } }>("/api/settings")
       .then((s) => {
-        const hasDef = !!s.upload?.default_remote;
-        setHasDefaultTarget(hasDef);
-        if (!hasDef) setProcUploadChoice("none");
+        const def = parseDefaultUploadTarget(s);
+        setDefaultTarget(def);
+        if (!hasDefaultUploadTarget(def)) setProcUploadChoice("none");
       })
       .catch(() => {
-        setHasDefaultTarget(false);
+        setDefaultTarget(EMPTY_DEFAULT_UPLOAD_TARGET);
         setProcUploadChoice("none");
       });
     api
@@ -179,10 +191,11 @@ export default function LocalFiles() {
     );
     setProcessTargets(valid);
     setProcExtract(hasFile && hasArchive);
-    const canAutoUpload = hasDefaultTarget || remotes.length > 0;
+    const hasDef = hasDefaultUploadTarget(defaultTarget);
+    const canAutoUpload = hasDef || remotes.length > 0;
     setProcUpload(canAutoUpload);
     setProcUploadChoice(
-      hasDefaultTarget ? "default" : remotes.length > 0 ? remotes[0] : "none",
+      hasDef ? "default" : remotes.length > 0 ? remotes[0] : "none",
     );
     setProcRemotePath("");
     const guessedFolder =
@@ -213,10 +226,11 @@ export default function LocalFiles() {
       delete_archive_after_extract: procExtract && procDeleteArchive,
       remote_folder: procRemoteFolder.trim(),
     };
-    if (procUpload && procUploadChoice !== "default" && procUploadChoice !== "none") {
-      body.target_remote =
-        procUploadChoice +
-        (procRemotePath.trim() ? ":" + procRemotePath.trim().replace(/^\/+/, "") : ":");
+    if (procUpload) {
+      const uploadSub = resolveUploadSubmission(procUploadChoice, procRemotePath, defaultTarget);
+      if (uploadSub.targetRemote) {
+        body.target_remote = uploadSub.targetRemote;
+      }
     }
     if (procExtract) {
       const pw = buildPasswordPayload(procPw);
@@ -249,13 +263,19 @@ export default function LocalFiles() {
     }
   };
 
-  const uploadOptions = [
-    ...(hasDefaultTarget ? [{ value: "default", label: "自動上傳至預設目標" }] : []),
-    ...remotes.map((r) => ({ value: r, label: `上傳至 ${r}:` })),
-    ...(hasDefaultTarget || remotes.length > 0
-      ? []
-      : [{ value: "none", label: "無可用 Remote（請先於上傳頁配置）" }]),
-  ];
+  const uploadOptions = buildUploadChoiceOptions(remotes, defaultTarget, {
+    includeNone: false,
+    defaultPrefix: "自動上傳至預設目標",
+    showDefaultWhenEmpty: false,
+    emptyFallbackLabel: "無可用 Remote（請先於上傳頁配置）",
+  });
+  const procSubPathMeta = remoteSubPathMeta(procUploadChoice, defaultTarget);
+  const procFinalPreview = previewFinalUploadDir(
+    procUploadChoice,
+    procRemotePath,
+    defaultTarget,
+    procRemoteFolder,
+  );
   const targetsHasRegularFile = processTargets.some((f) => f.kind !== "dir");
 
   return (
@@ -589,12 +609,19 @@ export default function LocalFiles() {
                   />
                 </Field>
               </div>
-              {procUploadChoice !== "default" && procUploadChoice !== "none" && (
-                <Field label="遠端目標路徑（選填）">
+              {procUploadChoice !== "none" && (
+                <Field
+                  label={procSubPathMeta.label}
+                  hint={
+                    procFinalPreview
+                      ? `最終上傳目錄：${procFinalPreview}`
+                      : undefined
+                  }
+                >
                   <Input
                     value={procRemotePath}
                     onChange={(e) => setProcRemotePath(e.target.value)}
-                    placeholder="例如：archive/local"
+                    placeholder={procSubPathMeta.placeholder}
                   />
                 </Field>
               )}

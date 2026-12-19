@@ -28,6 +28,16 @@ import { Input } from "../components/ui/input";
 import { CustomSelect } from "../components/ui/select";
 import { Textarea } from "../components/ui/textarea";
 import { navigatePath } from "../lib/router";
+import {
+  buildUploadChoiceOptions,
+  DefaultUploadTarget,
+  EMPTY_DEFAULT_UPLOAD_TARGET,
+  hasDefaultUploadTarget,
+  parseDefaultUploadTarget,
+  previewFinalUploadDir,
+  remoteSubPathMeta,
+  resolveUploadSubmission,
+} from "../lib/uploadTarget";
 
 interface MediaFireFile {
   quick_key: string;
@@ -57,7 +67,9 @@ export default function MediaFireDownload({
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [destName, setDestName] = useState("");
   const [remotes, setRemotes] = useState<string[]>([]);
-  const [hasDefaultTarget, setHasDefaultTarget] = useState(false);
+  const [defaultTarget, setDefaultTarget] = useState<DefaultUploadTarget>(
+    EMPTY_DEFAULT_UPLOAD_TARGET,
+  );
   const [uploadChoice, setUploadChoice] = useState<string>("default");
   const [remotePath, setRemotePath] = useState("");
   const [keepLocal, setKeepLocal] = useState(false);
@@ -82,7 +94,7 @@ export default function MediaFireDownload({
       .catch(() => setRemotes([]));
     api
       .get<{
-        upload?: { default_remote?: string };
+        upload?: { default_remote?: string; default_remote_path?: string };
         external?: {
           proxies?: ExternalProxyEntry[];
           proxy?: string;
@@ -92,9 +104,9 @@ export default function MediaFireDownload({
         };
       }>("/api/settings")
       .then((s) => {
-        const hasDef = !!s.upload?.default_remote;
-        setHasDefaultTarget(hasDef);
-        if (!hasDef) setUploadChoice("none");
+        const def = parseDefaultUploadTarget(s);
+        setDefaultTarget(def);
+        if (!hasDefaultUploadTarget(def)) setUploadChoice("none");
         setEngine(s.external?.mediafire_engine || "chrome");
         const list = parseProxiesFromSettings(s);
         setProxies(list);
@@ -104,7 +116,7 @@ export default function MediaFireDownload({
         }
       })
       .catch(() => {
-        setHasDefaultTarget(false);
+        setDefaultTarget(EMPTY_DEFAULT_UPLOAD_TARGET);
         setUploadChoice("none");
         setProxies([]);
       });
@@ -198,13 +210,13 @@ export default function MediaFireDownload({
       ...(splitTasks ? { split_tasks: true } : {}),
     };
 
-    if (uploadChoice === "none") {
+    const uploadSub = resolveUploadSubmission(uploadChoice, remotePath, defaultTarget);
+    if (!uploadSub.autoUpload) {
       body.auto_upload = false;
       body.keep_local = true;
-    } else if (uploadChoice !== "default") {
+    } else if (uploadSub.targetRemote) {
       body.auto_upload = true;
-      body.target_remote =
-        uploadChoice + (remotePath ? ":" + remotePath.replace(/^\/+/, "") : ":");
+      body.target_remote = uploadSub.targetRemote;
     }
     if (extract) {
       const pw = buildPasswordPayload(pwPicker);
@@ -233,11 +245,18 @@ export default function MediaFireDownload({
     }
   };
 
-  const uploadOptions = [
-    { value: "none", label: "不上傳（僅保存本機）" },
-    ...(hasDefaultTarget ? [{ value: "default", label: "自動上傳至預設目標" }] : []),
-    ...remotes.map((r) => ({ value: r, label: `上傳至 ${r}:` })),
-  ];
+  const uploadOptions = buildUploadChoiceOptions(remotes, defaultTarget, {
+    noneLabel: "不上傳（僅保存本機）",
+    defaultPrefix: "自動上傳至預設目標",
+    showDefaultWhenEmpty: false,
+  });
+  const subPathMeta = remoteSubPathMeta(uploadChoice, defaultTarget);
+  const finalUploadPreview = previewFinalUploadDir(
+    uploadChoice,
+    remotePath,
+    defaultTarget,
+    destName,
+  );
 
   const allSelected =
     resolved !== null &&
@@ -250,7 +269,7 @@ export default function MediaFireDownload({
         支援 MediaFire 單檔（<code className="rounded bg-panel2 px-1">/file/...</code>）、資料夾（
         <code className="rounded bg-panel2 px-1">/folder/...</code>）以及瀏覽器取得的{" "}
         <code className="rounded bg-panel2 px-1">download*.mediafire.com</code>{" "}
-        直鏈；本次任務的下載引擎、下載方式與出口代理皆可直接於下方獨立選擇。
+        直鏈；本次任務的下載引擎與出口代理皆可直接於下方獨立選擇。
       </p>
 
       <Field
@@ -388,19 +407,19 @@ export default function MediaFireDownload({
         </Field>
       </div>
 
-      {uploadChoice !== "none" && uploadChoice !== "default" && (
+      {uploadChoice !== "none" && (
         <Field
-          label="遠端上級路徑（選填，保存資料夾將建在此路徑下）"
+          label={subPathMeta.label}
           hint={
-            destName.trim()
-              ? `最終上傳目錄：${uploadChoice}:${[remotePath.replace(/^\/+|\/+$/g, ""), destName.trim()].filter(Boolean).join("/")}/（解壓檔案將直接平鋪至此資料夾，不保留壓縮包嵌套子資料夾）`
-              : "若留空則直接建在該 Remote 根目錄下；解壓出的檔案會直接平鋪至保存資料夾內"
+            finalUploadPreview
+              ? `最終上傳目錄：${finalUploadPreview}${extract ? "（解壓檔案將直接平鋪至此資料夾，不保留壓縮包嵌套子資料夾）" : ""}`
+              : "若留空則直接建在目標目錄下"
           }
         >
           <Input
             value={remotePath}
             onChange={(e) => setRemotePath(e.target.value)}
-            placeholder="例如：gakiyukr/NSFW/L-Linda"
+            placeholder={subPathMeta.placeholder}
           />
         </Field>
       )}

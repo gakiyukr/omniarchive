@@ -23,6 +23,16 @@ import {
 import { Checkbox } from "../components/ui/checkbox";
 import { CustomSelect } from "../components/ui/select";
 import { mediaTypeLabel, peerTypeLabel } from "../lib/labels";
+import {
+  buildUploadChoiceOptions,
+  DefaultUploadTarget,
+  EMPTY_DEFAULT_UPLOAD_TARGET,
+  hasDefaultUploadTarget,
+  parseDefaultUploadTarget,
+  previewFinalUploadDir,
+  remoteSubPathMeta,
+  resolveUploadSubmission,
+} from "../lib/uploadTarget";
 
 // 連結下載表單（由「新增任務」彈窗承載）：貼 t.me 連結 → 解析 → 由使用者
 // 手動勾選要下載的內容（訊息媒體 / 評論區 / 兩者 / 壓縮文件），程式不自行
@@ -194,8 +204,10 @@ export default function LinkDownload({
   const [remotes, setRemotes] = useState<string[]>([]);
   // 上傳目標："none"=不上傳、"default"=上傳頁預設位置、其他值=具體 Remote 名
   const [uploadChoice, setUploadChoice] = useState<string>("none");
-  const [remotePath, setRemotePath] = useState(""); // 僅具體 Remote 時顯示
-  const [hasDefaultTarget, setHasDefaultTarget] = useState(false);
+  const [remotePath, setRemotePath] = useState("");
+  const [defaultTarget, setDefaultTarget] = useState<DefaultUploadTarget>(
+    EMPTY_DEFAULT_UPLOAD_TARGET,
+  );
   // 解壓密碼：支援手動輸入（可多行／同步保存密碼庫）與密碼庫勾選併用
   const [pwPicker, setPwPicker] = useState<PasswordPickerValue>(EMPTY_PASSWORD_PICKER);
   const [passwords, setPasswords] = useState<PasswordRow[]>([]);
@@ -221,7 +233,7 @@ export default function LinkDownload({
       .catch(() => setRemotes([]));
     api
       .get<{
-        upload?: { default_remote?: string };
+        upload?: { default_remote?: string; default_remote_path?: string };
         external?: {
           proxies?: ExternalProxyEntry[];
           proxy?: string;
@@ -229,7 +241,7 @@ export default function LinkDownload({
         };
       }>("/api/settings")
       .then((s) => {
-        setHasDefaultTarget(!!s.upload?.default_remote);
+        setDefaultTarget(parseDefaultUploadTarget(s));
         const list = parseProxiesFromSettings(s);
         setProxies(list);
         if (list.length > 0) {
@@ -238,7 +250,7 @@ export default function LinkDownload({
         }
       })
       .catch(() => {
-        setHasDefaultTarget(false);
+        setDefaultTarget(EMPTY_DEFAULT_UPLOAD_TARGET);
         setProxies([]);
       });
     api
@@ -281,15 +293,12 @@ export default function LinkDownload({
 
   const baseConfig = (forArchive = false): Record<string, unknown> => {
     const cfg: Record<string, unknown> = { dest_name: destName.trim() };
-    if (uploadChoice === "default") {
-      // 預設位置：不帶 target_remote / auto_upload，由後端套用
-      // 上傳頁保存的預設目標並隱含自動上傳。
-    } else if (uploadChoice !== "none" && uploadChoice) {
-      cfg.target_remote =
-        uploadChoice + (remotePath ? ":" + remotePath.replace(/^\/+/, "") : ":");
-      cfg.auto_upload = true;
-    } else {
+    const uploadSub = resolveUploadSubmission(uploadChoice, remotePath, defaultTarget);
+    if (!uploadSub.autoUpload) {
       cfg.auto_upload = false; // 明確不上傳（避免被後端預設目標覆蓋）
+    } else if (uploadSub.targetRemote) {
+      cfg.target_remote = uploadSub.targetRemote;
+      cfg.auto_upload = true;
     }
     if (!forArchive && streamMode && uploadChoice !== "none") {
       cfg.stream = true;
@@ -549,8 +558,8 @@ export default function LinkDownload({
 
       const parts = [`任務 ${created.join("、")} 已建立`];
       if (destName.trim()) parts.push(`本地 files/${destName.trim()}/`);
-      if (uploadChoice === "default") parts.push("上傳 預設位置");
-      else if (uploadChoice !== "none") parts.push(`上傳 ${uploadChoice}`);
+      const previewDst = previewFinalUploadDir(uploadChoice, remotePath, defaultTarget, destName);
+      if (previewDst) parts.push(`上傳 ${previewDst}`);
       setMessage(`${parts.join("，")}，調度器將自動執行。`);
       onChanged();
       onCreated?.();
@@ -580,13 +589,13 @@ export default function LinkDownload({
         ...(mfProxyMode === "resolve_only" ? { mediafire_chrome_mode: "hybrid" } : {}),
         ...toNodePayload(nodeTarget),
       };
-      if (uploadChoice === "none") {
+      const uploadSub = resolveUploadSubmission(uploadChoice, remotePath, defaultTarget);
+      if (!uploadSub.autoUpload) {
         body.auto_upload = false;
         body.keep_local = true;
-      } else if (uploadChoice !== "default" && uploadChoice) {
+      } else if (uploadSub.targetRemote) {
         body.auto_upload = true;
-        body.target_remote =
-          uploadChoice + (remotePath ? ":" + remotePath.replace(/^\/+/, "") : ":");
+        body.target_remote = uploadSub.targetRemote;
       }
       if (withExtract) {
         const pw = buildPasswordPayload(pwPicker);
@@ -959,25 +968,37 @@ export default function LinkDownload({
               className="w-full"
               value={uploadChoice}
               onValueChange={setUploadChoice}
-              options={[
-                { value: "none", label: "不上傳（僅下載到本機）" },
-                {
-                  value: "default",
-                  label: `預設位置（使用上傳頁設定的目標）${!hasDefaultTarget ? "——尚未設定" : ""}`,
-                  disabled: !hasDefaultTarget,
-                },
-                ...remotes.map((r) => ({ value: r, label: r })),
-              ]}
+              options={buildUploadChoiceOptions(remotes, defaultTarget, {
+                noneLabel: "不上傳（僅下載到本機）",
+                defaultPrefix: "預設位置",
+              })}
             />
-            {uploadChoice !== "none" && uploadChoice !== "default" && (
-              <input
-                className={`${inputClass} w-full`}
-                placeholder="遠端路徑（可空；留空 = 傳到該 Remote 根目錄下的資料夾）"
-                value={remotePath}
-                onChange={(e) => setRemotePath(e.target.value)}
-              />
-            )}
-            {uploadChoice === "default" && !hasDefaultTarget && (
+            {uploadChoice !== "none" && (() => {
+              const meta = remoteSubPathMeta(uploadChoice, defaultTarget);
+              const finalDir = previewFinalUploadDir(
+                uploadChoice,
+                remotePath,
+                defaultTarget,
+                destName,
+              );
+              return (
+                <div className="space-y-1">
+                  <label className="block text-xs text-dim">{meta.label}</label>
+                  <input
+                    className={`${inputClass} w-full`}
+                    placeholder={meta.placeholder}
+                    value={remotePath}
+                    onChange={(e) => setRemotePath(e.target.value)}
+                  />
+                  {finalDir && (
+                    <p className="break-all text-xs text-dim">
+                      最終上傳目錄：<span className="font-mono text-soft">{finalDir}</span>
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
+            {uploadChoice === "default" && !hasDefaultUploadTarget(defaultTarget) && (
               <p className="text-xs text-dim2">
                 尚未設定預設上傳目標——請先於「上傳」頁選擇 Remote 並保存。
               </p>
