@@ -610,6 +610,60 @@ func (s *Server) handleArchivesList(w http.ResponseWriter, r *http.Request) {
 		"SELECT COUNT(*) FROM extractions WHERE (? = '' OR status = ?)", status, status), page, size)
 }
 
+// handleArchivesDelete 刪除單筆壓縮包解壓歷史記錄（僅刪除資料庫紀錄，不觸碰磁碟檔案）。
+func (s *Server) handleArchivesDelete(w http.ResponseWriter, r *http.Request) {
+	var id int64
+	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &id); err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "無效解壓記錄 ID")
+		return
+	}
+	res, err := s.db.ExecContext(r.Context(), "DELETE FROM extractions WHERE id = ?", id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "解壓記錄不存在")
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// handleArchivesPurge 批量清除壓縮包解壓歷史記錄（mode: "failed" 清除失敗與密碼錯誤；"all" 清空全部）。
+func (s *Server) handleArchivesPurge(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	var (
+		res sql.Result
+		err error
+	)
+	switch mode {
+	case "failed":
+		res, err = s.db.ExecContext(r.Context(),
+			"DELETE FROM extractions WHERE status IN ('failed', 'wrong_password')")
+	case "all":
+		res, err = s.db.ExecContext(r.Context(), "DELETE FROM extractions")
+	default:
+		writeError(w, http.StatusBadRequest, "INVALID", "不支援的清除模式，僅允許 failed 或 all")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+		return
+	}
+	deleted, _ := res.RowsAffected()
+	if deleted > 0 {
+		_, _ = s.db.ExecContext(r.Context(), "PRAGMA wal_checkpoint(TRUNCATE)")
+	}
+	writeJSON(w, map[string]any{"ok": true, "deleted": deleted})
+}
+
 func (s *Server) handlePasswordsList(w http.ResponseWriter, r *http.Request) {
 	svc := service.NewPasswordService(s.db, s.key, s.log)
 	list, err := svc.List(r.Context())

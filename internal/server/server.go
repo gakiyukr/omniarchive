@@ -279,6 +279,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/events", s.requireAuth(s.handleEvents))
 	mux.Handle("GET /api/stats", s.requireAuth(s.handleStats))
 	mux.Handle("GET /api/archives", s.requireAuth(s.handleArchivesList))
+	mux.Handle("DELETE /api/archives/{id}", s.requireAuthCSRF(s.handleArchivesDelete))
+	mux.Handle("POST /api/archives/purge", s.requireAuthCSRF(s.handleArchivesPurge))
 	mux.Handle("GET /api/passwords", s.requireAuth(s.handlePasswordsList))
 	mux.Handle("POST /api/passwords", s.requireAuthCSRF(s.handlePasswordsAdd))
 	mux.Handle("DELETE /api/passwords/{id}", s.requireAuthCSRF(s.handlePasswordsDelete))
