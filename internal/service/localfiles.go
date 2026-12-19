@@ -88,16 +88,34 @@ type LocalFile struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
+// LocalFolderSummary 為單一本地資料夾的彙總統計（供「本地檔案」資料夾視圖展示）。
+type LocalFolderSummary struct {
+	Name            string `json:"name"`
+	TotalCount      int    `json:"total_count"`
+	TotalBytes      int64  `json:"total_bytes"`
+	ExistingCount   int    `json:"existing_count"`
+	ExistingBytes   int64  `json:"existing_bytes"`
+	UploadedCount   int    `json:"uploaded_count"`
+	UploadedBytes   int64  `json:"uploaded_bytes"`
+	UnuploadedCount int    `json:"unuploaded_count"`
+	UnuploadedBytes int64  `json:"unuploaded_bytes"`
+	DeletableCount  int    `json:"deletable_count"`
+	DeletableBytes  int64  `json:"deletable_bytes"`
+	UploadingCount  int    `json:"uploading_count"`
+	UploadStatus    string `json:"upload_status"` // uploaded | partial | uploading | none
+}
+
 // LocalFileList 為列表結果與可清理統計。
 type LocalFileList struct {
-	Items           []LocalFile `json:"items"`
-	Folders         []string    `json:"folders"`
-	TotalCount      int         `json:"total_count"`
-	TotalBytes      int64       `json:"total_bytes"`
-	DeletableCount  int         `json:"deletable_count"`
-	DeletableBytes  int64       `json:"deletable_bytes"`
-	UnuploadedCount int         `json:"unuploaded_count"`
-	UnuploadedBytes int64       `json:"unuploaded_bytes"`
+	Items           []LocalFile          `json:"items"`
+	Folders         []string             `json:"folders"`
+	FolderSummaries []LocalFolderSummary `json:"folder_summaries"`
+	TotalCount      int                  `json:"total_count"`
+	TotalBytes      int64                `json:"total_bytes"`
+	DeletableCount  int                  `json:"deletable_count"`
+	DeletableBytes  int64                `json:"deletable_bytes"`
+	UnuploadedCount int                  `json:"unuploaded_count"`
+	UnuploadedBytes int64                `json:"unuploaded_bytes"`
 }
 
 // List 列出 files 表登記的本地檔案與 task_items.extracted_dir 的解壓
@@ -114,8 +132,13 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 	if syncErr := s.syncDiskFiles(ctx, activeTaskIDs); syncErr != nil && s.log != nil {
 		s.log.Warn("同步磁碟未入庫檔案失敗（不影響已入庫項目顯示）", "error", syncErr)
 	}
-	out := &LocalFileList{Items: []LocalFile{}}
+	out := &LocalFileList{
+		Items:           []LocalFile{},
+		Folders:         []string{},
+		FolderSummaries: []LocalFolderSummary{},
+	}
 	folderSet := map[string]bool{}
+	folderStats := map[string]*LocalFolderSummary{}
 	registeredDirs := map[string]bool{}
 	taskFolderCache := map[int64]string{}
 
@@ -180,6 +203,34 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 		canCleanRecord := !inUse && (!f.Exists || safeErr == nil)
 		f.Unuploaded = canCleanRecord &&
 			f.UploadStatus != "uploaded" && f.UploadStatus != "uploading"
+
+		// 累積所屬資料夾彙總（不受單次查詢 folder 過濾影響，方便首頁與展開視圖共用一致統計）
+		fs := folderStats[f.Folder]
+		if fs == nil {
+			fs = &LocalFolderSummary{Name: f.Folder}
+			folderStats[f.Folder] = fs
+		}
+		fs.TotalCount++
+		fs.TotalBytes += f.FileSize
+		if f.Exists {
+			fs.ExistingCount++
+			fs.ExistingBytes += f.FileSize
+		}
+		switch f.UploadStatus {
+		case "uploaded":
+			fs.UploadedCount++
+			fs.UploadedBytes += f.FileSize
+		case "uploading":
+			fs.UploadingCount++
+		}
+		if f.Deletable {
+			fs.DeletableCount++
+			fs.DeletableBytes += f.FileSize
+		} else if f.Unuploaded {
+			fs.UnuploadedCount++
+			fs.UnuploadedBytes += f.FileSize
+		}
+
 		if folder != "" && f.Folder != folder {
 			return
 		}
@@ -389,6 +440,30 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 		out.Folders = append(out.Folders, name)
 	}
 	sort.Strings(out.Folders)
+
+	for _, fs := range folderStats {
+		switch {
+		case fs.UploadingCount > 0:
+			fs.UploadStatus = "uploading"
+		case fs.TotalCount > 0 && fs.UploadedCount == fs.TotalCount:
+			fs.UploadStatus = "uploaded"
+		case fs.UploadedCount > 0:
+			fs.UploadStatus = "partial"
+		default:
+			fs.UploadStatus = "none"
+		}
+		out.FolderSummaries = append(out.FolderSummaries, *fs)
+	}
+	sort.Slice(out.FolderSummaries, func(i, j int) bool {
+		a, b := out.FolderSummaries[i].Name, out.FolderSummaries[j].Name
+		if a == "" && b != "" {
+			return false
+		}
+		if a != "" && b == "" {
+			return true
+		}
+		return a < b
+	})
 	return out, nil
 }
 

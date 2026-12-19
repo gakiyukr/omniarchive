@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -50,6 +51,9 @@ func (s *Server) handleLocalFilesCleanup(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleLocalFilesCreateTask(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs                       []int64  `json:"ids"`
+		Folder                    string   `json:"folder"`
+		Folders                   []string `json:"folders"`
+		OnlyUnuploaded            bool     `json:"only_unuploaded"`
 		Title                     string   `json:"title"`
 		Extract                   bool     `json:"extract"`
 		PasswordMode              string   `json:"password_mode"`
@@ -67,8 +71,18 @@ func (s *Server) handleLocalFilesCreateTask(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
 		return
 	}
-	if len(req.IDs) == 0 {
-		writeError(w, http.StatusBadRequest, "INVALID", "請至少選擇一個本地檔案或目錄")
+	selectedFolders := make(map[string]bool)
+	hasFolderSelection := false
+	if strings.TrimSpace(req.Folder) != "" {
+		selectedFolders[strings.TrimSpace(req.Folder)] = true
+		hasFolderSelection = true
+	}
+	for _, fn := range req.Folders {
+		selectedFolders[strings.TrimSpace(fn)] = true
+		hasFolderSelection = true
+	}
+	if len(req.IDs) == 0 && !hasFolderSelection {
+		writeError(w, http.StatusBadRequest, "INVALID", "請至少選擇一個本地檔案或資料夾")
 		return
 	}
 
@@ -96,24 +110,28 @@ func (s *Server) handleLocalFilesCreateTask(w http.ResponseWriter, r *http.Reque
 
 	seen := make(map[int64]bool, len(req.IDs))
 	items := make([]tasks.LocalProcessItem, 0, len(req.IDs))
-	for _, id := range req.IDs {
-		if seen[id] {
-			continue
+	appendSafeFile := func(f service.LocalFile, strict bool) bool {
+		if seen[f.ID] {
+			return true
 		}
-		seen[id] = true
-		f, ok := byID[id]
-		if !ok {
-			writeError(w, http.StatusBadRequest, "INVALID", "所選本地檔案已不存在，請重新整理列表後再試")
-			return
+		if req.OnlyUnuploaded && f.UploadStatus == "uploaded" {
+			return true
 		}
 		if !f.Exists || strings.TrimSpace(f.EffectivePath) == "" {
-			writeError(w, http.StatusBadRequest, "INVALID", "所選檔案不存在於磁碟："+f.FileName)
-			return
+			if strict {
+				writeError(w, http.StatusBadRequest, "INVALID", "所選檔案不存在於磁碟："+f.FileName)
+				return false
+			}
+			return true
 		}
 		if strings.Contains(f.Reason, "路徑不安全") {
-			writeError(w, http.StatusBadRequest, "INVALID", "拒絕處理路徑不安全的檔案："+f.FileName)
-			return
+			if strict {
+				writeError(w, http.StatusBadRequest, "INVALID", "拒絕處理路徑不安全的檔案："+f.FileName)
+				return false
+			}
+			return true
 		}
+		seen[f.ID] = true
 		items = append(items, tasks.LocalProcessItem{
 			Kind:      f.Kind,
 			FileName:  f.FileName,
@@ -122,13 +140,44 @@ func (s *Server) handleLocalFilesCreateTask(w http.ResponseWriter, r *http.Reque
 			LocalPath: f.EffectivePath,
 			Folder:    f.Folder,
 		})
+		return true
+	}
+
+	for _, id := range req.IDs {
+		f, ok := byID[id]
+		if !ok {
+			writeError(w, http.StatusBadRequest, "INVALID", "所選本地檔案已不存在，請重新整理列表後再試")
+			return
+		}
+		if !appendSafeFile(f, true) {
+			return
+		}
+	}
+	if hasFolderSelection {
+		for _, f := range list.Items {
+			if selectedFolders[f.Folder] {
+				appendSafeFile(f, false)
+			}
+		}
+	}
+	if len(items) == 0 {
+		writeError(w, http.StatusBadRequest, "INVALID", "所選範圍內沒有可處理的磁碟檔案（可能已全部上傳或檔案不存在）")
+		return
 	}
 
 	keepLocal := true
 	if req.KeepLocal != nil {
 		keepLocal = *req.KeepLocal
 	}
-	fallbackLabel := strings.TrimSpace(req.RemoteFolder)
+	remoteFolder := strings.TrimSpace(req.RemoteFolder)
+	if remoteFolder == "" && len(selectedFolders) == 1 {
+		for name := range selectedFolders {
+			if name != "" {
+				remoteFolder = name
+			}
+		}
+	}
+	fallbackLabel := remoteFolder
 	if fallbackLabel == "" && len(items) > 0 {
 		fallbackLabel = items[0].Folder
 		if fallbackLabel == "" {
@@ -141,14 +190,29 @@ func (s *Server) handleLocalFilesCreateTask(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	title := strings.TrimSpace(req.Title)
+	if title == "" && len(selectedFolders) == 1 {
+		for name := range selectedFolders {
+			if name != "" {
+				action := "本地上傳"
+				if req.Extract && autoUpload {
+					action = "本地解壓並上傳"
+				} else if req.Extract {
+					action = "本地解壓"
+				}
+				title = fmt.Sprintf("%s：%s（%d 個項目）", action, name, len(items))
+			}
+		}
+	}
+
 	t, err := s.taskService().CreateLocalProcess(r.Context(), tasks.CreateLocalProcessParams{
-		Title: req.Title,
+		Title: title,
 		Items: items,
 		Config: tasks.Config{
 			TargetRemote:              targetRemote,
 			AutoUpload:                autoUpload,
 			KeepLocal:                 keepLocal,
-			RemoteFolder:              strings.TrimSpace(req.RemoteFolder),
+			RemoteFolder:              remoteFolder,
 			Extract:                   req.Extract,
 			PasswordMode:              pwCfg.mode,
 			PasswordIDs:               pwCfg.ids,

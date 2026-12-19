@@ -362,9 +362,26 @@ export interface LocalFileRow {
   reason: string;
 }
 
+export interface LocalFolderSummary {
+  name: string;
+  total_count: number;
+  total_bytes: number;
+  existing_count: number;
+  existing_bytes: number;
+  uploaded_count: number;
+  uploaded_bytes: number;
+  unuploaded_count: number;
+  unuploaded_bytes: number;
+  deletable_count: number;
+  deletable_bytes: number;
+  uploading_count: number;
+  upload_status: "uploaded" | "partial" | "uploading" | "none" | string;
+}
+
 export interface LocalFileList {
   items: LocalFileRow[];
   folders: string[];
+  folder_summaries?: LocalFolderSummary[];
   total_count: number;
   total_bytes: number;
   deletable_count: number;
