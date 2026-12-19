@@ -429,7 +429,7 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 func chromeStartError(execPath string, err error, output string) error {
 	reason := err.Error()
 	switch {
-	case errors.Is(err, exec.ErrNotFound):
+	case errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist):
 		reason = "找不到執行檔 " + DescribeChromePath(execPath)
 	case errors.Is(err, chromedp.ErrStartTimeout):
 		reason = "瀏覽器已啟動但未在時限內回應"

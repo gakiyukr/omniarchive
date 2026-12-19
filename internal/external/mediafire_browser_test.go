@@ -699,6 +699,11 @@ func TestProbeChromeFailureIsActionableAndRedacted(t *testing.T) {
 	if res.Path == "" {
 		t.Fatal("探測結果應回報嘗試的執行檔路徑")
 	}
+	// 驗證 Linux 上絕對路徑 fork/exec 回傳 os.ErrNotExist 時亦能歸類為找不到執行檔
+	linuxErr := chromeStartError("/no/such/chrome", &os.PathError{Op: "fork/exec", Path: "/no/such/chrome", Err: os.ErrNotExist}, "")
+	if !strings.Contains(linuxErr.Error(), "找不到執行檔") {
+		t.Fatalf("os.ErrNotExist 應歸類為找不到執行檔，得: %s", linuxErr)
+	}
 }
 
 // 惰性工作階段在第一次使用前不啟動瀏覽器；關閉後拒絕再使用。
