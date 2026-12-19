@@ -390,9 +390,9 @@ func downloadMediaFireBrowser(ctx context.Context, req MediaFireDownloadRequest,
 			}
 			direct = info.directURL()
 		}
-		if direct != "" {
+		if !req.AllowPrivate && direct != "" {
 			if err := CheckSafePublicURL(direct); err != nil {
-				return err
+				return fmt.Errorf("external: MediaFire 直鏈未通過安全檢查: %w", err)
 			}
 		}
 		res, derr := p.Download(ctx, BrowserDownload{

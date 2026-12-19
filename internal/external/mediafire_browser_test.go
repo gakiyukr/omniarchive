@@ -807,8 +807,8 @@ func TestParseMediaFireBrowserSettings(t *testing.T) {
 	if got := httpOnly.ResolveTimeout(30 * time.Second); got != 30*time.Second {
 		t.Fatalf("http 引擎不應延長逾時，得 %v", got)
 	}
-	if got := def.ResolveTimeout(30 * time.Second); got != 30*time.Second+MediaFireBrowserStartupGrace {
-		t.Fatalf("使用瀏覽器的引擎應為啟動保留時間，得 %v", got)
+	if got := def.ResolveTimeout(30 * time.Second); got != def.ReadyTimeout+MediaFireBrowserStartupGrace {
+		t.Fatalf("使用瀏覽器的引擎應容納 ReadyTimeout 與啟動保留時間，得 %v", got)
 	}
 
 	// chrome 引擎建立的工作階段維持未啟動
