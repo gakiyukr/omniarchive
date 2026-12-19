@@ -27,18 +27,23 @@ export default function TaskCreateModal({
   onCreated: (message?: string) => void;
 }) {
   const [source, setSource] = useState<Source>("telegram");
+  // 由各分頁透過 Portal 將「建立任務」按鈕掛載至彈窗底部，與「關閉」並列
+  const [footerSlot, setFooterSlot] = useState<HTMLDivElement | null>(null);
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title="新增任務"
-      subtitle="從 Telegram 訊息或 Telegraph 頁面建立下載任務；任務由調度器自動分派執行。"
+      subtitle="從 Telegram 訊息、Telegraph、MediaFire 或外部連結建立下載任務；任務由調度器自動分派執行。"
       size="lg"
       footer={
-        <button className={secondaryBtn} onClick={onClose}>
-          關閉
-        </button>
+        <>
+          <button type="button" className={secondaryBtn} onClick={onClose}>
+            關閉
+          </button>
+          <div ref={setFooterSlot} className="contents" />
+        </>
       }
     >
       <div className="space-y-4">
@@ -58,6 +63,7 @@ export default function TaskCreateModal({
 
         {source === "telegram" ? (
           <LinkDownload
+            footerSlot={footerSlot}
             onChanged={() => onCreated()}
             onCreated={() => {
               onCreated("任務已建立，調度器將自動執行。");
@@ -66,6 +72,7 @@ export default function TaskCreateModal({
           />
         ) : source === "telegraph" ? (
           <TelegraphDownload
+            footerSlot={footerSlot}
             onChanged={() => onCreated()}
             onCreated={() => {
               onCreated("任務已建立，調度器將自動執行。");
@@ -74,6 +81,7 @@ export default function TaskCreateModal({
           />
         ) : source === "mediafire" ? (
           <MediaFireDownload
+            footerSlot={footerSlot}
             onCreated={() => {
               onCreated("MediaFire 下載任務已建立，調度器將自動執行。");
               onClose();
@@ -81,6 +89,7 @@ export default function TaskCreateModal({
           />
         ) : (
           <ExternalDownload
+            footerSlot={footerSlot}
             onCreated={() => {
               onCreated("外部下載任務已建立，調度器將自動執行。");
               onClose();

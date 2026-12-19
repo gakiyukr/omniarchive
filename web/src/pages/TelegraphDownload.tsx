@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../api";
 import { Field, inputClass, primaryBtn } from "../components/Modal";
 import {
@@ -31,9 +32,11 @@ interface TelegraphPage {
 export default function TelegraphDownload({
   onChanged,
   onCreated,
+  footerSlot,
 }: {
   onChanged: () => void;
   onCreated?: () => void;
+  footerSlot?: HTMLElement | null;
 }) {
   const [url, setUrl] = useState("");
   const [page, setPage] = useState<TelegraphPage | null>(null);
@@ -257,18 +260,33 @@ export default function TelegraphDownload({
                       ? `，完成後上傳到 ${uploadChoice}`
                       : ""}
                 </span>
-                <button
-                  onClick={submit}
-                  disabled={busy || !destName.trim()}
-                  className={`${primaryBtn} shrink-0`}
-                >
-                  {busy ? "建立中…" : "建立下載任務"}
-                </button>
+                {!footerSlot && (
+                  <button
+                    onClick={submit}
+                    disabled={busy || !destName.trim()}
+                    className={`${primaryBtn} shrink-0`}
+                  >
+                    {busy ? "建立中…" : "建立下載任務"}
+                  </button>
+                )}
               </div>
             </>
           )}
         </div>
       )}
+
+      {footerSlot &&
+        createPortal(
+          <button
+            type="button"
+            onClick={submit}
+            disabled={busy || !page || page.image_count === 0 || !destName.trim()}
+            className={`${primaryBtn} shrink-0`}
+          >
+            {busy ? "建立中…" : "建立下載任務"}
+          </button>,
+          footerSlot,
+        )}
     </div>
   );
 }

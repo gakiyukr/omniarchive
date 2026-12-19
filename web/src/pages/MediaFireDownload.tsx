@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { Download, FolderSearch } from "lucide-react";
 import { api, humanBytes, PasswordRow } from "../api";
 import { Field } from "../components/Modal";
@@ -34,8 +35,10 @@ interface MediaFireResolveResult {
 
 export default function MediaFireDownload({
   onCreated,
+  footerSlot,
 }: {
   onCreated: () => void;
+  footerSlot?: HTMLElement | null;
 }) {
   const [urlsText, setUrlsText] = useState("");
   const [resolved, setResolved] = useState<MediaFireResolveResult | null>(null);
@@ -432,16 +435,23 @@ export default function MediaFireDownload({
         </div>
       )}
 
-      <div className="flex justify-end pt-1">
-        <Button
-          variant="primary"
-          isDisabled={busy || (!resolved && !urlsText.trim())}
-          onPress={submit}
-        >
-          <Download className="h-3.5 w-3.5" />
-          <span>{busy ? "建立任務中…" : "建立 MediaFire 下載任務"}</span>
-        </Button>
-      </div>
+      {(() => {
+        const submitBtn = (
+          <Button
+            variant="primary"
+            isDisabled={busy || (!resolved && !urlsText.trim())}
+            onPress={submit}
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>{busy ? "建立任務中…" : "建立 MediaFire 下載任務"}</span>
+          </Button>
+        );
+        return footerSlot ? (
+          createPortal(submitBtn, footerSlot)
+        ) : (
+          <div className="flex justify-end pt-1">{submitBtn}</div>
+        );
+      })()}
     </div>
   );
 }

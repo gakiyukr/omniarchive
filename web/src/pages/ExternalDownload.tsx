@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { Sparkles } from "lucide-react";
 import { api, ParseResult } from "../api";
 import { Field } from "../components/Modal";
@@ -19,8 +20,10 @@ type ExtKind = "ytdlp" | "direct_link" | "aria2" | "mediafire";
 
 export default function ExternalDownload({
   onCreated,
+  footerSlot,
 }: {
   onCreated: () => void;
+  footerSlot?: HTMLElement | null;
 }) {
   const [kind, setKind] = useState<ExtKind>("ytdlp");
   const [urlsText, setUrlsText] = useState("");
@@ -255,25 +258,30 @@ export default function ExternalDownload({
         </label>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={resolving}
-          onPress={resolveByPlugin}
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          <span>{resolving ? "插件解析中…" : "用 JS 插件展開直鏈"}</span>
-        </Button>
-
-        <Button
-          variant="primary"
-          isDisabled={busy}
-          onPress={submit}
-        >
-          {busy ? "建立中…" : "建立外部下載任務"}
-        </Button>
-      </div>
+      {(() => {
+        const submitBtn = (
+          <Button variant="primary" isDisabled={busy} onPress={submit}>
+            {busy ? "建立中…" : "建立外部下載任務"}
+          </Button>
+        );
+        return (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={resolving}
+                onPress={resolveByPlugin}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{resolving ? "插件解析中…" : "用 JS 插件展開直鏈"}</span>
+              </Button>
+              {!footerSlot && submitBtn}
+            </div>
+            {footerSlot && createPortal(submitBtn, footerSlot)}
+          </>
+        );
+      })()}
     </div>
   );
 }

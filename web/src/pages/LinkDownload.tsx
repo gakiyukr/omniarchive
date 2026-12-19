@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, humanBytes, PasswordRow } from "../api";
 import { Field, inputClass, primaryBtn } from "../components/Modal";
 import {
@@ -163,9 +164,11 @@ function defaultChoice(r: LinkScanResult): Choice | null {
 export default function LinkDownload({
   onChanged,
   onCreated,
+  footerSlot,
 }: {
   onChanged: () => void;
   onCreated?: () => void;
+  footerSlot?: HTMLElement | null;
 }) {
   const [link, setLink] = useState("");
   const [result, setResult] = useState<LinkScanResult | null>(null);
@@ -1061,16 +1064,31 @@ export default function LinkDownload({
                       ? "僅下載訊息本身的媒體"
                       : "請先選擇要下載的內容"}
             </span>
-            <button
-              onClick={submit}
-              disabled={busy || !choice}
-              className={`${primaryBtn} shrink-0`}
-            >
-              {busy ? "建立中…" : "建立下載任務"}
-            </button>
+            {!footerSlot && (
+              <button
+                onClick={submit}
+                disabled={busy || !choice}
+                className={`${primaryBtn} shrink-0`}
+              >
+                {busy ? "建立中…" : "建立下載任務"}
+              </button>
+            )}
           </div>
         </div>
       )}
+
+      {footerSlot &&
+        createPortal(
+          <button
+            type="button"
+            onClick={submit}
+            disabled={busy || !result || !choice}
+            className={`${primaryBtn} shrink-0`}
+          >
+            {busy ? "建立中…" : "建立下載任務"}
+          </button>,
+          footerSlot,
+        )}
     </div>
   );
 }
