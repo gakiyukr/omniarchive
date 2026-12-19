@@ -2,19 +2,17 @@ import { useState } from "react";
 import Modal, { secondaryBtn } from "../components/Modal";
 import ExternalDownload from "./ExternalDownload";
 import LinkDownload from "./LinkDownload";
-import MediaFireDownload from "./MediaFireDownload";
 import TelegraphDownload from "./TelegraphDownload";
 
-// 「+ 新增任務」彈窗：四種來源分頁——Telegram 連結（t.me）、Telegraph
-// 網頁圖片（telegra.ph）、MediaFire 網盤（單檔／資料夾）與外部下載源（yt-dlp / 直鏈 / Aria2 / JS 插件）。
+// 「+ 新增任務」彈窗：三種來源分頁——Telegram 連結（t.me）、Telegraph 圖片（telegra.ph）
+// 與外部下載（內含 MediaFire、yt-dlp、HTTP 直鏈／JS 插件、Aria2，依所選引擎切換對應表單）。
 
-type Source = "telegram" | "telegraph" | "mediafire" | "external";
+type Source = "telegram" | "telegraph" | "external";
 
 const TABS: { key: Source; label: string }[] = [
   { key: "telegram", label: "Telegram 連結" },
   { key: "telegraph", label: "Telegraph 圖片" },
-  { key: "mediafire", label: "MediaFire" },
-  { key: "external", label: "外部下載 / 插件" },
+  { key: "external", label: "外部下載" },
 ];
 
 export default function TaskCreateModal({
@@ -35,7 +33,7 @@ export default function TaskCreateModal({
       open={open}
       onClose={onClose}
       title="新增任務"
-      subtitle="從 Telegram 訊息、Telegraph、MediaFire 或外部連結建立下載任務；任務由調度器自動分派執行。"
+      subtitle="從 Telegram 訊息、Telegraph 或外部下載源建立下載任務；任務由調度器自動分派執行。"
       size="lg"
       footer={
         <>
@@ -76,14 +74,6 @@ export default function TaskCreateModal({
             onChanged={() => onCreated()}
             onCreated={() => {
               onCreated("任務已建立，調度器將自動執行。");
-              onClose();
-            }}
-          />
-        ) : source === "mediafire" ? (
-          <MediaFireDownload
-            footerSlot={footerSlot}
-            onCreated={(msg) => {
-              onCreated(msg || "MediaFire 下載任務已建立，調度器將自動執行。");
               onClose();
             }}
           />

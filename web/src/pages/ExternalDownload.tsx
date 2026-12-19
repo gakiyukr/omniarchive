@@ -37,8 +37,9 @@ import {
   remoteSubPathMeta,
   resolveUploadSubmission,
 } from "../lib/uploadTarget";
+import MediaFireDownload from "./MediaFireDownload";
 
-type ExtKind = "ytdlp" | "direct_link" | "aria2" | "mediafire";
+type ExtKind = "mediafire" | "ytdlp" | "direct_link" | "aria2";
 
 export default function ExternalDownload({
   onCreated,
@@ -47,7 +48,7 @@ export default function ExternalDownload({
   onCreated: (message?: string) => void;
   footerSlot?: HTMLElement | null;
 }) {
-  const [kind, setKind] = useState<ExtKind>("ytdlp");
+  const [kind, setKind] = useState<ExtKind>("mediafire");
   const [urlsText, setUrlsText] = useState("");
   const [destName, setDestName] = useState("");
   const [remotes, setRemotes] = useState<string[]>([]);
@@ -106,7 +107,7 @@ export default function ExternalDownload({
       .catch(() => setPasswords([]));
   }, []);
 
-  // 透過已啟用的 JS 解析器插件預先展開單一網址
+  // 透過已啟用的 JS 解析器插件預先展開單一網址（僅 HTTP 直鏈模式）
   const resolveByPlugin = async () => {
     const firstURL = urlsText
       .split(/\r?\n/)
@@ -128,7 +129,6 @@ export default function ExternalDownload({
         notify.error("插件未解析出任何媒體資源");
         return;
       }
-      setKind("direct_link");
       setUrlsText(
         res.resources
           .map((r) => (r.filename ? `${r.url} | ${r.filename}` : r.url))
@@ -139,7 +139,7 @@ export default function ExternalDownload({
       }
       setCustomHeaders(res.resources[0]?.headers);
       setParsedHint(
-        `已由插件「${res.plugin}」解析出 ${res.resources.length} 個資源並切換為 HTTP 直鏈模式`,
+        `已由插件「${res.plugin}」解析出 ${res.resources.length} 個直鏈資源`,
       );
       notify.success(`插件 ${res.plugin} 解析成功`);
     } catch (e: any) {
@@ -164,13 +164,19 @@ export default function ExternalDownload({
     }
 
     const urls = lines.map((line) => {
-      const [u, name] = line.split("|").map((s) => s.trim());
-      return { url: u, file_name: name || "" };
+      if (kind === "direct_link") {
+        const [u, name] = line.split("|").map((s) => s.trim());
+        return { url: u, file_name: name || "" };
+      }
+      return { url: line, file_name: "" };
     });
+
+    const useExtract = kind !== "ytdlp" && extract;
+    const useProxy = kind !== "aria2";
 
     setBusy(true);
     try {
-      const pw = extract ? buildPasswordPayload(pwPicker) : null;
+      const pw = useExtract ? buildPasswordPayload(pwPicker) : null;
       const uploadSub = resolveUploadSubmission(uploadChoice, remotePath, defaultTarget);
       const res = await api.post<{ count?: number }>("/api/external/tasks", {
         type: kind,
@@ -179,15 +185,15 @@ export default function ExternalDownload({
         auto_upload: uploadSub.autoUpload,
         ...(uploadSub.targetRemote ? { target_remote: uploadSub.targetRemote } : {}),
         keep_local: uploadSub.autoUpload ? keepLocal : true,
-        extract,
+        extract: useExtract,
         ...(pw && pw.password_mode ? { password_mode: pw.password_mode } : {}),
         ...(pw && pw.password_ids.length > 0 ? { password_ids: pw.password_ids } : {}),
         ...(pw && pw.manual_passwords.length > 0 ? { manual_passwords: pw.manual_passwords } : {}),
         ...(pw && pw.save_to_vault
           ? { save_to_vault: true, ...(pw.save_label ? { save_label: pw.save_label } : {}) }
           : {}),
-        proxy_mode: proxyMode,
-        proxy_id: proxyMode === "direct" ? "" : proxyID,
+        proxy_mode: useProxy ? proxyMode : "direct",
+        proxy_id: useProxy && proxyMode !== "direct" ? proxyID : "",
         ytdlp_format: kind === "ytdlp" ? ytdlpFormat.trim() : "",
         extract_audio: kind === "ytdlp" && extractAudio,
         audio_format: kind === "ytdlp" && extractAudio ? audioFormat : "",
@@ -207,174 +213,60 @@ export default function ExternalDownload({
     }
   };
 
+  const urlFieldMeta: Record<Exclude<ExtKind, "mediafire">, { label: string; hint?: string; placeholder: string }> = {
+    ytdlp: {
+      label: "音視頻頁面連結（每行一個）",
+      placeholder: "https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV...",
+    },
+    direct_link: {
+      label: "HTTP 直鏈清單（每行一個，可用「URL | 檔名」指定檔名）",
+      hint: "支援 SSRF 安全校驗與斷點續傳；亦可使用下方 JS 插件展開網頁直鏈",
+      placeholder: "https://example.com/file.zip | custom_name.zip",
+    },
+    aria2: {
+      label: "磁力連結或直鏈（每行一個）",
+      hint: "交由設定頁指定的 Aria2 JSON-RPC 服務執行下載",
+      placeholder: "magnet:?xt=urn:btih:...\nhttps://example.com/archive.7z",
+    },
+  };
+
   return (
     <div className="space-y-4 text-sm">
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="下載引擎">
-          <CustomSelect
-            value={kind}
-            onValueChange={(v) => setKind(v as ExtKind)}
-            options={[
-              { value: "ytdlp", label: "yt-dlp（YouTube / B站 / X 等千站音視頻）" },
-              { value: "mediafire", label: "MediaFire（單檔 / 資料夾自動解析與續傳）" },
-              { value: "direct_link", label: "安全 HTTP 直鏈（SSRF 防護 + 續傳）" },
-              { value: "aria2", label: "Aria2 JSON-RPC（磁力連結 / 直鏈）" },
-            ]}
-          />
-        </Field>
-        <Field label="保存資料夾名（本機與雲端共用）">
-          <Input
-            value={destName}
-            onChange={(e) => setDestName(e.target.value)}
-            placeholder="例如：yt_archive_2026"
-          />
-        </Field>
-      </div>
-
-      <Field
-        label="下載網址清單（每行一個；直鏈模式可用「URL | 檔名」指定檔名）"
-        hint="可點擊下方按鈕先交由已啟用的 JS 解析器插件自動抓取媒體直鏈"
-      >
-        <Textarea
-          rows={4}
-          className="font-mono text-xs"
-          value={urlsText}
-          onChange={(e) => setUrlsText(e.target.value)}
-          placeholder={
-            kind === "aria2"
-              ? "magnet:?xt=urn:btih:... 或 https://..."
-              : "https://www.youtube.com/watch?v=..."
-          }
+      <Field label="下載引擎">
+        <CustomSelect
+          value={kind}
+          onValueChange={(v) => {
+            setKind(v as ExtKind);
+            setParsedHint("");
+          }}
+          options={[
+            { value: "mediafire", label: "MediaFire（單檔 / 資料夾解析與下載）" },
+            { value: "ytdlp", label: "yt-dlp（YouTube / B站 / X 等千站音視頻）" },
+            { value: "direct_link", label: "安全 HTTP 直鏈（支援 JS 插件展開）" },
+            { value: "aria2", label: "Aria2 JSON-RPC（磁力連結 / 直鏈）" },
+          ]}
         />
       </Field>
 
-      {parsedHint && (
-        <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-600 dark:text-emerald-400">
-          {parsedHint}
-        </p>
-      )}
-
-      <ProxyModeField
-        value={proxyMode}
-        onChange={setProxyMode}
-        proxies={proxies}
-        proxyID={proxyID}
-        onProxyIDChange={setProxyID}
-      />
-
-      {kind === "ytdlp" && (
-        <div className="grid gap-3 rounded-xl border border-line bg-panel2/40 p-3.5 sm:grid-cols-2">
-          <Field label="格式選擇器（選填，對應 yt-dlp -f）">
-            <Input
-              value={ytdlpFormat}
-              onChange={(e) => setYtdlpFormat(e.target.value)}
-              placeholder="留空預設最佳，或填 bestvideo+bestaudio"
+      {kind === "mediafire" ? (
+        <MediaFireDownload onCreated={onCreated} footerSlot={footerSlot} />
+      ) : (
+        <>
+          <Field
+            label={urlFieldMeta[kind].label}
+            hint={urlFieldMeta[kind].hint}
+          >
+            <Textarea
+              rows={4}
+              className="font-mono text-xs"
+              value={urlsText}
+              onChange={(e) => setUrlsText(e.target.value)}
+              placeholder={urlFieldMeta[kind].placeholder}
             />
           </Field>
-          <div className="space-y-2 pt-1">
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
-              <Checkbox
-                checked={extractAudio}
-                onCheckedChange={(c) => setExtractAudio(c)}
-              />
-              <span>僅抽取音訊（-x）</span>
-            </label>
-            {extractAudio && (
-              <CustomSelect
-                value={audioFormat}
-                onValueChange={setAudioFormat}
-                options={[
-                  { value: "mp3", label: "mp3" },
-                  { value: "m4a", label: "m4a" },
-                  { value: "opus", label: "opus" },
-                  { value: "flac", label: "flac" },
-                ]}
-              />
-            )}
-          </div>
-        </div>
-      )}
 
-      <div className="space-y-3">
-        <Field label="上傳目標">
-          <CustomSelect
-            value={uploadChoice}
-            onValueChange={setUploadChoice}
-            options={buildUploadChoiceOptions(remotes, defaultTarget, {
-              noneLabel: "不上傳（僅保存本機）",
-              defaultPrefix: "自動上傳至預設目標",
-              showDefaultWhenEmpty: false,
-            })}
-          />
-        </Field>
-        {uploadChoice !== "none" && (() => {
-          const meta = remoteSubPathMeta(uploadChoice, defaultTarget);
-          const finalDir = previewFinalUploadDir(
-            uploadChoice,
-            remotePath,
-            defaultTarget,
-            destName,
-          );
-          return (
-            <Field
-              label={meta.label}
-              hint={finalDir ? `最終上傳目錄：${finalDir}` : undefined}
-            >
-              <Input
-                value={remotePath}
-                onChange={(e) => setRemotePath(e.target.value)}
-                placeholder={meta.placeholder}
-              />
-            </Field>
-          );
-        })()}
-      </div>
-
-      <div className="flex flex-wrap gap-4 text-xs text-soft">
-        {uploadChoice !== "none" && (
-          <label className="flex cursor-pointer items-center gap-2">
-            <Checkbox
-              checked={keepLocal}
-              onCheckedChange={(c) => setKeepLocal(c)}
-            />
-            <span>上傳後保留本機檔案</span>
-          </label>
-        )}
-        <label className="flex cursor-pointer items-center gap-2">
-          <Checkbox
-            checked={extract}
-            onCheckedChange={(c) => setExtract(c)}
-          />
-          <span>若為壓縮包自動解壓</span>
-        </label>
-        <label className="flex cursor-pointer items-center gap-2">
-          <Checkbox
-            checked={splitTasks}
-            onCheckedChange={(c) => setSplitTasks(c)}
-          />
-          <span>多條連結拆分為獨立任務（利於多子節點並行）</span>
-        </label>
-      </div>
-
-      <NodeTargetField value={nodeTarget} onChange={setNodeTarget} />
-
-      {extract && (
-        <ExtractPasswordPicker
-          value={pwPicker}
-          onChange={setPwPicker}
-          passwords={passwords}
-        />
-      )}
-
-      {(() => {
-        const submitBtn = (
-          <Button variant="primary" isDisabled={busy} onPress={submit}>
-            {busy ? "建立中…" : "建立外部下載任務"}
-          </Button>
-        );
-        return (
-          <>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+          {kind === "direct_link" && (
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
                 variant="secondary"
@@ -384,12 +276,158 @@ export default function ExternalDownload({
                 <Sparkles className="h-3.5 w-3.5" />
                 <span>{resolving ? "插件解析中…" : "用 JS 插件展開直鏈"}</span>
               </Button>
-              {!footerSlot && submitBtn}
+              {parsedHint && (
+                <span className="text-xs text-emerald-600 dark:text-emerald-400">
+                  {parsedHint}
+                </span>
+              )}
             </div>
-            {footerSlot && createPortal(submitBtn, footerSlot)}
-          </>
-        );
-      })()}
+          )}
+
+          {kind !== "aria2" && (
+            <ProxyModeField
+              value={proxyMode}
+              onChange={setProxyMode}
+              proxies={proxies}
+              proxyID={proxyID}
+              onProxyIDChange={setProxyID}
+            />
+          )}
+
+          {kind === "ytdlp" && (
+            <div className="grid gap-3 rounded-xl border border-line bg-panel2/40 p-3.5 sm:grid-cols-2">
+              <Field label="格式選擇器（選填，對應 yt-dlp -f）">
+                <Input
+                  value={ytdlpFormat}
+                  onChange={(e) => setYtdlpFormat(e.target.value)}
+                  placeholder="留空預設最佳，或填 bestvideo+bestaudio"
+                />
+              </Field>
+              <div className="space-y-2 pt-1">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-soft">
+                  <Checkbox
+                    checked={extractAudio}
+                    onCheckedChange={(c) => setExtractAudio(c)}
+                  />
+                  <span>僅抽取音訊（-x）</span>
+                </label>
+                {extractAudio && (
+                  <CustomSelect
+                    value={audioFormat}
+                    onValueChange={setAudioFormat}
+                    options={[
+                      { value: "mp3", label: "mp3" },
+                      { value: "m4a", label: "m4a" },
+                      { value: "opus", label: "opus" },
+                      { value: "flac", label: "flac" },
+                    ]}
+                  />
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="保存資料夾名（本機與雲端共用）">
+              <Input
+                value={destName}
+                onChange={(e) => setDestName(e.target.value)}
+                placeholder={
+                  kind === "ytdlp"
+                    ? "例如：yt_archive_2026"
+                    : kind === "aria2"
+                      ? "例如：aria2_pack"
+                      : "例如：direct_files"
+                }
+              />
+            </Field>
+            <Field label="上傳目標">
+              <CustomSelect
+                value={uploadChoice}
+                onValueChange={setUploadChoice}
+                options={buildUploadChoiceOptions(remotes, defaultTarget, {
+                  noneLabel: "不上傳（僅保存本機）",
+                  defaultPrefix: "自動上傳至預設目標",
+                  showDefaultWhenEmpty: false,
+                })}
+              />
+            </Field>
+          </div>
+
+          {uploadChoice !== "none" && (() => {
+            const meta = remoteSubPathMeta(uploadChoice, defaultTarget);
+            const finalDir = previewFinalUploadDir(
+              uploadChoice,
+              remotePath,
+              defaultTarget,
+              destName,
+            );
+            return (
+              <Field
+                label={meta.label}
+                hint={finalDir ? `最終上傳目錄：${finalDir}` : undefined}
+              >
+                <Input
+                  value={remotePath}
+                  onChange={(e) => setRemotePath(e.target.value)}
+                  placeholder={meta.placeholder}
+                />
+              </Field>
+            );
+          })()}
+
+          <div className="flex flex-wrap gap-4 text-xs text-soft">
+            {kind !== "ytdlp" && (
+              <label className="flex cursor-pointer items-center gap-2">
+                <Checkbox
+                  checked={extract}
+                  onCheckedChange={(c) => setExtract(c)}
+                />
+                <span>若為壓縮包自動解壓</span>
+              </label>
+            )}
+            {uploadChoice !== "none" && (
+              <label className="flex cursor-pointer items-center gap-2">
+                <Checkbox
+                  checked={keepLocal}
+                  onCheckedChange={(c) => setKeepLocal(c)}
+                />
+                <span>上傳後保留本機檔案</span>
+              </label>
+            )}
+            <label className="flex cursor-pointer items-center gap-2">
+              <Checkbox
+                checked={splitTasks}
+                onCheckedChange={(c) => setSplitTasks(c)}
+              />
+              <span>多條連結拆分為獨立任務（利於多子節點並行）</span>
+            </label>
+          </div>
+
+          <NodeTargetField value={nodeTarget} onChange={setNodeTarget} />
+
+          {kind !== "ytdlp" && extract && (
+            <ExtractPasswordPicker
+              value={pwPicker}
+              onChange={setPwPicker}
+              passwords={passwords}
+            />
+          )}
+
+          {(() => {
+            const submitBtn = (
+              <Button variant="primary" isDisabled={busy} onPress={submit}>
+                {busy ? "建立中…" : "建立外部下載任務"}
+              </Button>
+            );
+            return footerSlot ? (
+              createPortal(submitBtn, footerSlot)
+            ) : (
+              <div className="flex justify-end pt-1">{submitBtn}</div>
+            );
+          })()}
+        </>
+      )}
     </div>
   );
 }

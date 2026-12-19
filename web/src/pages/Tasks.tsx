@@ -214,7 +214,7 @@ export default function TasksPage() {
                     <Table.Column className="w-44">進度</Table.Column>
                     <Table.Column className="w-24">總量</Table.Column>
                     <Table.Column className="w-40">建立時間</Table.Column>
-                    <Table.Column className="w-20">操作</Table.Column>
+                    <Table.Column className="w-24">操作</Table.Column>
                   </Table.Header>
                   <Table.Body>
                     {tasks.map((t) => {
@@ -291,7 +291,8 @@ export default function TasksPage() {
                           <Table.Cell>
                             <Button
                               size="sm"
-                              variant="ghost"
+                              variant="secondary"
+                              className="whitespace-nowrap"
                               onPress={() => setDetailId(t.id)}
                             >
                               查看
@@ -337,9 +338,6 @@ export default function TasksPage() {
             </div>
           </div>
         )}
-        <p className="text-xs text-dim2">
-          重試僅重跑失敗階段——已下載 / 已解壓項目一律保留，上傳失敗絕不重新下載。
-        </p>
       </section>
 
       <TaskCreateModal
