@@ -56,6 +56,12 @@ var archiveMIMETypes = map[string]bool{
 	"application/x-7z-compressed":  true,
 	"application/x-rar-compressed": true,
 	"application/vnd.rar":          true,
+	"application/gzip":             true,
+	"application/x-gzip":           true,
+	"application/x-bzip2":          true,
+	"application/x-xz":             true,
+	"application/zstd":             true,
+	"application/x-tar":            true,
 }
 
 // MediaInfo 為從消息提取的媒體摘要。

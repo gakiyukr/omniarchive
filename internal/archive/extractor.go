@@ -146,13 +146,23 @@ func (x *Extractor) Extract(ctx context.Context, archivePath, extractDir string,
 	}
 
 	format := Format("")
-	switch insp.FormatHint {
-	case "Zip":
+	switch strings.ToLower(strings.TrimSpace(insp.FormatHint)) {
+	case "zip":
 		format = FormatZIP
 	case "7z":
 		format = Format7Z
-	case "Rar", "rar":
+	case "rar", "rar5":
 		format = FormatRAR
+	case "gzip":
+		format = FormatGZIP
+	case "bzip2":
+		format = FormatBZIP2
+	case "xz":
+		format = FormatXZ
+	case "zstd":
+		format = FormatZSTD
+	case "tar":
+		format = FormatTAR
 	}
 	return &Result{
 		Format:       format,
