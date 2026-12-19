@@ -381,13 +381,13 @@ function UploadRecordsSection() {
                           {r.remote_path}
                         </div>
                         {(r.error_code || r.error) && (
-                          <div className="mt-0.5 flex items-center gap-1.5">
+                          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden">
                             {r.error_code && (
                               <ErrorCodeBadge code={r.error_code} compact />
                             )}
                             {r.error && (
                               <span
-                                className="truncate text-[11px] text-red-500"
+                                className="min-w-0 flex-1 truncate text-[11px] text-red-500"
                                 title={r.error}
                               >
                                 {r.error}

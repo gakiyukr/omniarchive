@@ -117,11 +117,11 @@ export default function Archives() {
                       <Table.Cell>{r.file_count}</Table.Cell>
                       <Table.Cell>{humanBytes(r.total_size)}</Table.Cell>
                       <Table.Cell className="text-soft">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
                           {r.error_code && (
                             <ErrorCodeBadge code={r.error_code} compact />
                           )}
-                          <span className="truncate" title={r.error}>
+                          <span className="min-w-0 flex-1 truncate" title={r.error}>
                             {r.error || "-"}
                           </span>
                         </div>

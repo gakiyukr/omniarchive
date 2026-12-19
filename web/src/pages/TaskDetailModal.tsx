@@ -545,11 +545,11 @@ export default function TaskDetailModal({
                               </td>
                               <td>{humanBytes(it.file_size)}</td>
                               <td className="max-w-56 text-dim" title={noteText}>
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
                                   {it.error_code && (
                                     <ErrorCodeBadge code={it.error_code} compact />
                                   )}
-                                  <span className="truncate">{noteText}</span>
+                                  <span className="min-w-0 flex-1 truncate">{noteText}</span>
                                   {it.metadata_json && (
                                     <button
                                       type="button"

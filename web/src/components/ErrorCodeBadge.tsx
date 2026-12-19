@@ -43,23 +43,31 @@ export function ErrorCodeBadge({ code, compact = false, showAction = false }: Er
     ? "border-amber-400/50 bg-amber-500/10 text-amber-600 dark:text-amber-300"
     : "border-red-400/50 bg-red-500/10 text-red-600 dark:text-red-300";
 
+  const buttonEl = (
+    <button
+      type="button"
+      title={tooltipParts.join("\n")}
+      onClick={(e) => {
+        e.stopPropagation();
+        navigator.clipboard?.writeText(clean);
+        notify.info(`已複製錯誤碼 ${clean}`);
+      }}
+      className={`inline-flex shrink-0 whitespace-nowrap items-center rounded border font-mono transition hover:opacity-80 ${badgeTone} ${
+        compact ? "px-1.5 py-0 text-[10px] leading-4" : "px-2 py-0.5 text-[11px]"
+      }`}
+    >
+      {clean}
+    </button>
+  );
+
+  if (!showAction) {
+    return buttonEl;
+  }
+
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
-      <button
-        type="button"
-        title={tooltipParts.join("\n")}
-        onClick={(e) => {
-          e.stopPropagation();
-          navigator.clipboard?.writeText(clean);
-          notify.info(`已複製錯誤碼 ${clean}`);
-        }}
-        className={`inline-flex shrink-0 items-center rounded border font-mono transition hover:opacity-80 ${badgeTone} ${
-          compact ? "px-1.5 py-0 text-[10px] leading-4" : "px-2 py-0.5 text-[11px]"
-        }`}
-      >
-        {clean}
-      </button>
-      {showAction && meta && (
+      {buttonEl}
+      {meta && (
         <>
           <span className="text-xs font-medium text-main">{meta.title}</span>
           <span className="rounded border border-line bg-panel2 px-1.5 py-0.5 text-[11px] text-soft">
