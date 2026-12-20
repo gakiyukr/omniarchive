@@ -293,14 +293,21 @@ func (s *Server) handleNodeInstallChrome(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, map[string]any{"ok": true, "command": nodes.CmdInstallChrome})
 }
 
-// handleNodeDelete 吊銷並刪除子節點（自動解除名下全部 Telegram 帳號綁定）。
+// handleNodeDelete 移除子節點：停用並下發 shutdown，讓節點自行取消在途任務並停止。
+// 子節點機器上的 systemd 服務與安裝目錄由管理員自行清理，回應中一併提示。
 func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	if err := s.nodes.Delete(r.Context(), id); err != nil {
+	node, err := s.nodes.Delete(r.Context(), id)
+	if err != nil {
 		writeNodeError(w, err)
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true})
+	writeJSON(w, map[string]any{
+		"ok":                 true,
+		"shutdown_requested": true,
+		"interrupted_tasks":  node.RunningCount,
+		"local_cleanup_hint": "子節點已收到停止指令並取消在途任務；請在該機器上執行 systemctl disable --now tg-archive-agent 並自行刪除 /opt/tg-agent。",
+	})
 }
 
 // ── 子節點協議 API（獨立 Bearer 認證，與管理員 Cookie / CSRF 完全隔離）──

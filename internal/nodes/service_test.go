@@ -126,13 +126,24 @@ func TestEnrollAndSingleNodeAccountBinding(t *testing.T) {
 		t.Fatalf("工單內容不符預期: %+v", bundle)
 	}
 
-	// 刪除節點時應自動解除帳號綁定歸還中控
-	if err := nodeSvc.Delete(ctx, enr.NodeID); err != nil {
-		t.Fatalf("刪除節點失敗: %v", err)
+	// 移除節點時應自動解除帳號綁定歸還中控，並下發 shutdown、保留節點記錄
+	removed, err := nodeSvc.Delete(ctx, enr.NodeID)
+	if err != nil {
+		t.Fatalf("移除節點失敗: %v", err)
 	}
 	boundAfter, err := accSvc.BoundNodeOf(ctx, acc.ID)
 	if err != nil || boundAfter != "" {
-		t.Fatalf("刪節點後帳號應歸還中控本機，得 bound=%q err=%v", boundAfter, err)
+		t.Fatalf("移除節點後帳號應歸還中控本機，得 bound=%q err=%v", boundAfter, err)
+	}
+	if removed.Status != StatusDisabled {
+		t.Fatalf("移除後節點應為 disabled，得 %q", removed.Status)
+	}
+	if removed.PendingCommand != CmdShutdown {
+		t.Fatalf("移除後應排入 shutdown 指令，得 %q", removed.PendingCommand)
+	}
+	// 記錄必須保留：刪列會讓節點心跳 401、收不到取消與 shutdown
+	if _, err := nodeSvc.Get(ctx, enr.NodeID); err != nil {
+		t.Fatalf("節點記錄應保留以便下發 shutdown，得 err=%v", err)
 	}
 }
 

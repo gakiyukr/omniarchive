@@ -439,15 +439,18 @@ func (s *Service) QueueCommand(ctx context.Context, id, command string) error {
 	return nil
 }
 
-// Delete 吊銷並刪除子節點：自動解除該節點綁定的全部 Telegram 帳號，並將該節點名下在跑任務回收。
-func (s *Service) Delete(ctx context.Context, id string) error {
+// Delete 移除子節點：先下發 shutdown 讓節點取消在途任務並自行停止，
+// 再把節點標為 disabled（保留記錄與密鑰）並回收其名下任務。
+//
+// 刻意不刪除 nodes 列：刪列會讓該節點的下一次心跳全部 401，取消指令與
+// shutdown 都送不到，節點會帶著有效的 TG session 與 rclone 設定繼續下載／上傳，
+// 而中控 resume 後另一節點重做，造成遠端重複寫入、同一 auth_key 兩處並發
+// （AUTH_KEY_DUPLICATED）。保留記錄也讓「該節點確實收到移除指令」有稽核痕跡。
+//
+// 完整移除（停用 systemd、刪除安裝目錄與資料）由管理員在子節點機器上自行處理。
+func (s *Service) Delete(ctx context.Context, id string) (Node, error) {
 	now := time.Now().UnixMilli()
-	// 不直接刪除節點記錄，改為「停用 + 撤銷密鑰」：
-	// 直接刪除會讓該節點的下一次心跳全部 401，其上仍在執行的任務就再也收不到
-	// CancelTaskIDs（Heartbeat 只在能認證成功時下發取消），節點會繼續下載／上傳
-	// （TG session 與 rclone 設定仍有效）；中控 resume 後另一節點重做，造成遠端
-	// 重複寫入，且同一 auth_key 可能在兩處並發使用（AUTH_KEY_DUPLICATED）。
-	// 保留記錄後，節點下一次心跳仍能認證並收到取消，之後才真正失敗離線。
+	var out Node
 	err := s.db.WithTx(func(tx *sql.Tx) error {
 		// 1. 解除此節點所有 Telegram 帳號綁定，歸還中控本機避免變成孤兒帳號
 		if _, err := tx.ExecContext(ctx,
@@ -455,7 +458,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 			now, id); err != nil {
 			return err
 		}
-		// 2. 將此節點正在執行的活動任務標回 pending（keep_local=false）或 paused
+		// 2. 該節點正在執行的活動任務：項目轉對應 failed_*，任務本身轉 paused
 		if _, err := tx.ExecContext(ctx, `UPDATE task_items SET
 			status = CASE
 				WHEN status = 'downloading' THEN 'failed_dl'
@@ -475,8 +478,8 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 			now, id); err != nil {
 			return err
 		}
-		// 2b. 原本 pin 到此節點的待處理任務：節點已不存在，路由條件永遠不匹配，
-		// 必須把 pin 改回自動，否則任務會永久 pending（且 pending 無法 Pause）。
+		// 3. 原本 pin 到此節點的待處理任務：節點已停用，路由條件永遠不匹配，
+		// 必須改回自動，否則任務會永久 pending（且 pending 無法 Pause）。
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET
 			config = json_set(config, '$.node_policy', 'auto', '$.target_node_id', ''),
 			error = '原指定的子節點已被移除，已改為自動路由', error_code = 'TGA-NODE-3006', updated_at = ?
@@ -484,12 +487,11 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 			now, id); err != nil {
 			return err
 		}
-		// 3. 停用節點並撤銷密鑰（清空 token_hash，後續心跳認證即失敗）：
-		// 記錄保留一個心跳週期，讓節點仍能認證並收到 CancelTaskIDs；
-		// 之後其心跳因 401 自動失效。
+		// 4. 標記停用並排入 shutdown 指令；密鑰保留，節點才能認證並收到它。
 		res, err := tx.ExecContext(ctx, `UPDATE nodes SET
-			status = 'disabled', token_hash = '', running_count = 0, updated_at = ?
-			WHERE id = ?`, now, id)
+			status = 'disabled', running_count = 0,
+			pending_command = ?, last_error = '', updated_at = ?
+			WHERE id = ?`, CmdShutdown, now, id)
 		if err != nil {
 			return err
 		}
@@ -499,10 +501,15 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return out, err
 	}
-	s.log.Info("已吊銷並刪除子節點（已自動解除綁定帳號）", "node_id", id)
-	return nil
+	node, gerr := s.Get(ctx, id)
+	if gerr == nil {
+		out = *node
+	}
+	s.log.Info("已停用子節點並下發 shutdown 指令（本機服務需管理員手動清理）",
+		"node_id", id, "name", out.Name)
+	return out, nil
 }
 
 // Heartbeat 處理子節點心跳：原子領取待執行指令、更新節點狀態與資源、續租在途任務並檢驗帳號綁定。
@@ -532,6 +539,8 @@ func (s *Service) Heartbeat(ctx context.Context, nodeID string, req HeartbeatReq
 			return err
 		}
 		nextStatus = curStatus
+		// 只有 offline 會因心跳升回 online；draining 保留排空意圖，
+		// disabled 代表已由管理員移除，絕不可被心跳復活。
 		if curStatus == StatusOffline {
 			nextStatus = StatusOnline
 		}

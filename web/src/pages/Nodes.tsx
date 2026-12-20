@@ -217,8 +217,18 @@ export default function NodesPage() {
     if (!deleting) return;
     setBusyId(deleting.id);
     try {
-      await api.del(`/api/nodes/${encodeURIComponent(deleting.id)}`);
-      notify.info(`已吊銷並移除子節點「${deleting.name}」`);
+      const res = await api.del<{
+        shutdown_requested?: boolean;
+        interrupted_tasks?: number;
+        local_cleanup_hint?: string;
+      }>(`/api/nodes/${encodeURIComponent(deleting.id)}`);
+      const interrupted = res?.interrupted_tasks ?? 0;
+      notify.info(
+        interrupted > 0
+          ? `已移除「${deleting.name}」：已下發停止指令並中止 ${interrupted} 個在途任務`
+          : `已移除「${deleting.name}」並下發停止指令`,
+      );
+      if (res?.local_cleanup_hint) notify.info(res.local_cleanup_hint);
       setDeleting(null);
       await load(true);
     } catch (e: any) {
@@ -704,24 +714,34 @@ export default function NodesPage() {
         </div>
       </Modal>
 
-      {/* 吊銷刪除確認彈窗 */}
+      {/* 移除子節點確認彈窗 */}
       <Modal
         open={Boolean(deleting)}
         onClose={() => setDeleting(null)}
-        title="確認吊銷並移除子節點"
+        title="確認移除子節點"
         size="sm"
       >
         <div className="space-y-4">
           <p className="text-sm text-soft">
-            確定要吊銷子節點「<strong>{deleting?.name}</strong>」（
+            確定要移除子節點「<strong>{deleting?.name}</strong>」（
             <span className="font-mono text-xs">{deleting?.id}</span>）嗎？
           </p>
+          {(deleting?.running_count ?? 0) > 0 && (
+            <p className="rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-500">
+              該節點目前有 <strong>{deleting?.running_count}</strong> 個任務正在執行，
+              移除時會立即取消並中止它們（任務轉為已暫停，可重新派發）。
+            </p>
+          )}
           <ul className="list-disc space-y-1 pl-5 text-xs text-dim">
-            <li>該節點的存取密鑰會立即失效，無法再領取任務或回報進度。</li>
-            <li>
-              分配給此節點的所有 Telegram 帳號會自動解除綁定並歸還中控本機。
-            </li>
+            <li>中控會向該節點下發 <span className="font-mono">shutdown</span> 指令：取消在途任務並停止 Agent。</li>
+            <li>該節點會被標記為「已停用」，無法再領取任務；記錄保留以便下發指令與稽核。</li>
+            <li>分配給此節點的所有 Telegram 帳號會自動解除綁定並歸還中控本機。</li>
             <li>該節點上仍在執行的任務會轉為已暫停，可於任務頁重新派發。</li>
+            <li className="text-amber-500">
+              中控不會代為卸載：請在子節點機器上手動執行
+              <span className="mx-1 font-mono">systemctl disable --now tg-archive-agent</span>
+              並自行刪除 <span className="font-mono">/opt/tg-agent</span>。
+            </li>
           </ul>
           <div className="flex justify-end gap-2">
             <Button variant="secondary" size="sm" onPress={() => setDeleting(null)}>
@@ -733,7 +753,7 @@ export default function NodesPage() {
               isDisabled={Boolean(busyId)}
               onPress={confirmDelete}
             >
-              確認吊銷並刪除
+              確認移除
             </Button>
           </div>
         </div>

@@ -18,6 +18,10 @@ const (
 const (
 	CmdUpgrade       = "upgrade"
 	CmdInstallChrome = "install_chrome"
+	// CmdShutdown 要求子節點取消全部在途任務、回報結果後優雅停止並停用服務。
+	// 中控移除節點時先下發此指令，讓節點自己停下來；完整的移除（刪除目錄與
+	// systemd unit）由管理員在子節點機器上自行處理——中控不應也無法代勞。
+	CmdShutdown = "shutdown"
 )
 
 // BoundAccountBrief 為節點詳情中附帶的已綁定 Telegram 帳號摘要（不含敏感資料）。

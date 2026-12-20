@@ -186,6 +186,18 @@ func (r *Runner) handleRemoteCommand(ctx context.Context, cmd string, cancelRun 
 		time.Sleep(500 * time.Millisecond)
 		cancelRun()
 
+	case nodes.CmdShutdown:
+		// 中控已移除本節點：取消全部在途任務、回報結果後優雅停止。
+		// 服務本身的停用與目錄清理留給管理員在子節點機器上處理；
+		// 這裡只確保「不再有新任務開跑、手上任務確實中止」。
+		r.setCmdResult("收到中控移除指令：已取消在途任務並停止 Agent")
+		r.shuttingDown.Store(true)
+		r.cancelAllInFlight()
+		r.sendHeartbeat(context.Background(), cancelRun)
+		time.Sleep(500 * time.Millisecond)
+		r.log.Info("收到中控移除指令，子節點 Agent 停止（本機服務與資料需手動清理）")
+		cancelRun()
+
 	case nodes.CmdInstallChrome:
 		_, err := r.chromeInstaller.Start(external.ChromeInstallRequest{
 			DataDir:       r.cfg.DataDir,
