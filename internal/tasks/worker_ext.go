@@ -295,6 +295,9 @@ func (w *Worker) downloadExternalItem(ctx context.Context, t *Task, item Item, b
 			PartPath: partPath,
 			Headers:  t.Config.Headers,
 			ProxyURL: downloadProxy,
+			// 直鏈過期或觸發防爬時常回 200 + HTML 驗證頁；不拒絕就會把錯誤頁
+			// 當成檔案落地、入庫並上傳，靜默汙染歸檔。
+			RejectHTML: true,
 			OnProgress: func(done, total int64) {
 				_ = w.svc.UpdateItem(ctx, item.ID, ItemUpdate{Status: ItemDownloading, PartOffset: done, HasPartOffset: true})
 			},

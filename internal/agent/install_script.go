@@ -117,7 +117,9 @@ mv -f "$TMP_BIN" "${INSTALL_DIR}/bin/tg-archive"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR"
 
 echo "==> [5/6] 向中控註冊子節點並寫入憑證設定..."
-su -s /bin/bash "$SERVICE_USER" -c 'exec "$1" agent enroll --master "$2" --token "$3" --config "$4" --data-dir "$5" --files-dir "$6"%s' -- \
+# util-linux 的 su 會吃掉 '--'，並把 -c 之後的第一個參數當成 shell 的 $0；
+# 因此以 $0 承接執行檔路徑、其餘參數依序為 $1..$5，避免整體錯位。
+su -s /bin/bash "$SERVICE_USER" -c 'exec "$0" agent enroll --master "$1" --token "$2" --config "$3" --data-dir "$4" --files-dir "$5"%s' \
   "${INSTALL_DIR}/bin/tg-archive" "$MASTER_URL" "$ENROLL_TOKEN" "${INSTALL_DIR}/agent.yaml" "${INSTALL_DIR}/data" "${INSTALL_DIR}/files"
 
 echo "==> [6/6] 配置並啟動 systemd 服務 ${SERVICE_NAME}..."

@@ -134,7 +134,7 @@ func (x *Extractor) Extract(ctx context.Context, archivePath, extractDir string,
 	}
 
 	// ── 4. 解壓後複查（Zip Slip 與實際體積防護第二層）──
-	count, err := PostCheck(extractDir, extractDir)
+	count, totalBytes, err := PostCheck(extractDir, extractDir)
 	if err != nil {
 		_ = os.RemoveAll(extractDir)
 		return nil, &ExtractError{Kind: ErrKindFailed, Exit: -1, Message: err.Error()}
@@ -143,6 +143,12 @@ func (x *Extractor) Extract(ctx context.Context, archivePath, extractDir string,
 		_ = os.RemoveAll(extractDir)
 		return nil, &ExtractError{Kind: ErrKindFailed, Exit: -1,
 			Message: fmt.Sprintf("archive: 解壓後實際檔案數 %d 超過安全上限 %d", count, x.MaxFileCount)}
+	}
+	// 宣告尺寸可被偽造（0／負數），必須以實際落盤總量做第二層大小防護
+	if x.MaxExtractSize > 0 && totalBytes > x.MaxExtractSize {
+		_ = os.RemoveAll(extractDir)
+		return nil, &ExtractError{Kind: ErrKindFailed, Exit: -1,
+			Message: fmt.Sprintf("archive: 解壓後實際總大小 %d 位元組超過安全上限 %d", totalBytes, x.MaxExtractSize)}
 	}
 
 	format := Format("")
@@ -239,14 +245,14 @@ func combineSevenZipError(stderrText, stdoutText string) string {
 }
 
 // PostCheck 解壓後複查（架構 §7.6 第二層防護）：
-// walk 輸出目錄確認無 symlink、無越界路徑，並統計實際檔案數。
-func PostCheck(root, base string) (int, error) {
+// walk 輸出目錄確認無 symlink、無越界路徑，並統計實際檔案數與總位元組數。
+// 大小必須以實際落盤量測：預檢只信壓縮檔宣告的尺寸，惡意包可宣告 0／負數繞過上限。
+func PostCheck(root, base string) (count int, totalBytes int64, err error) {
 	absBase, berr := filepath.Abs(base)
 	if berr != nil {
-		return 0, fmt.Errorf("archive: 解析基準目錄失敗: %w", berr)
+		return 0, 0, fmt.Errorf("archive: 解析基準目錄失敗: %w", berr)
 	}
-	count := 0
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -268,13 +274,14 @@ func PostCheck(root, base string) (int, error) {
 		}
 		if !d.IsDir() {
 			count++
+			totalBytes += info.Size()
 		}
 		return nil
 	})
-	if err != nil {
-		return 0, fmt.Errorf("archive: 解壓後複查失敗: %w", err)
+	if walkErr != nil {
+		return 0, 0, fmt.Errorf("archive: 解壓後複查失敗: %w", walkErr)
 	}
-	return count, nil
+	return count, totalBytes, nil
 }
 
 // ClearDir 清空解壓產物目錄（重解壓前使用；失敗不靜默）。

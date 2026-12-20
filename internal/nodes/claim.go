@@ -60,34 +60,49 @@ func (s *Service) ClaimForNode(ctx context.Context, nodeID string, req ClaimRequ
 	// 檢查最低磁碟空間門檻
 	minFree := s.cfg.Limits.MinFreeSpaceMB << 20
 
-	// 掃描最舊一批待處理且尚未被領取的任務（先全數讀入切片並立即關閉 rows，絕不在迭代中存取 DB）
-	rows, err := s.db.QueryContext(ctx, `SELECT id, type, COALESCE(config,'{}')
-		FROM tasks
-		WHERE status = 'pending' AND COALESCE(assigned_node_id,'') = ''
-		ORDER BY created_at ASC LIMIT 64`)
-	if err != nil {
-		return nil, err
-	}
+	// 以游標分批掃描待處理任務。單批只看最舊固定筆數會在隊頭塞滿「本節點不能領」
+	// （upload/local_process、pin 到別台、缺能力或帳號）時讓後方可領任務永遠看不到，
+	// 因此每批取更多筆並在批內無可領結果時繼續往後推進，最多掃 maxClaimScan 筆。
 	type rawCand struct {
 		id  int64
 		tt  tasks.TaskType
 		cfg tasks.Config
 	}
 	var scanned []rawCand
-	for rows.Next() {
-		var (
-			id      int64
-			typeStr string
-			cfgJSON string
-		)
-		if err := rows.Scan(&id, &typeStr, &cfgJSON); err != nil {
-			continue
+	const (
+		claimScanBatch = 256
+		maxClaimScan   = 4096
+	)
+	cursor := int64(0)
+	for len(scanned) < maxClaimScan {
+		rows, err := s.db.QueryContext(ctx, `SELECT id, type, COALESCE(config,'{}')
+			FROM tasks
+			WHERE status = 'pending' AND COALESCE(assigned_node_id,'') = '' AND id > ?
+			ORDER BY id ASC LIMIT ?`, cursor, claimScanBatch)
+		if err != nil {
+			return nil, err
 		}
-		var cfg tasks.Config
-		_ = json.Unmarshal([]byte(cfgJSON), &cfg)
-		scanned = append(scanned, rawCand{id: id, tt: tasks.TaskType(typeStr), cfg: cfg})
+		batch := 0
+		for rows.Next() {
+			var (
+				id      int64
+				typeStr string
+				cfgJSON string
+			)
+			if err := rows.Scan(&id, &typeStr, &cfgJSON); err != nil {
+				continue
+			}
+			var cfg tasks.Config
+			_ = json.Unmarshal([]byte(cfgJSON), &cfg)
+			scanned = append(scanned, rawCand{id: id, tt: tasks.TaskType(typeStr), cfg: cfg})
+			cursor = id
+			batch++
+		}
+		_ = rows.Close()
+		if batch < claimScanBatch {
+			break // 已無更多待處理任務
+		}
 	}
-	_ = rows.Close()
 
 	type cand struct {
 		id    int64
@@ -569,12 +584,11 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 		for _, ev := range rep.Events {
 			insertNodeEventTx(ctx, tx, taskID, nodeName, ev, now)
 		}
-
-		// 清除租約時間（保留 assigned_node_id 以便任務列表顯示由哪個節點執行完畢）
-		_, err := tx.ExecContext(ctx,
-			`UPDATE tasks SET lease_until = 0, updated_at = ? WHERE id = ? AND assigned_node_id = ?`,
-			now, taskID, nodeID)
-		return err
+		// 注意：此處刻意不清除 lease_until。終態推進在事務外進行，若先清租約再推進失敗，
+		// 任務會停在「活躍但租約為 0」的狀態——Reclaim 要求 lease_until > 0、RecoverForRestart
+		// 只收 assigned_node_id='' 的任務，兩者都不會處理，形成永不回收的殭屍。
+		// 正確順序：先推進終態（失敗則直接回錯讓節點重試），成功後再清租約。
+		return nil
 	})
 	if err != nil {
 		return err
@@ -594,7 +608,9 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 
 	_ = s.tasksSvc.RefreshCounters(ctx, taskID)
 
-	// 若任務在中控尚未被使用者提前暫停或取消，則以 tasksSvc.Transition 推進至最終狀態（自動觸發 Webhook / Bot 通知）
+	// 若任務在中控尚未被使用者提前暫停或取消，則以 tasksSvc.Transition 推進至最終狀態
+	// （自動觸發 Webhook / Bot 通知）。失敗必須回錯：節點會重試回報，而租約仍有效，
+	// 不會留下「活躍但租約已清」的殭屍任務。
 	cur := tasks.Status(curStatus)
 	if cur.Active() {
 		target := tasks.Status(strings.ToLower(strings.TrimSpace(rep.FinalStatus)))
@@ -604,9 +620,14 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 			target = tasks.StatusFailed
 		}
 		if err := s.tasksSvc.Transition(ctx, taskID, target, rep.Error); err != nil {
-			s.log.Warn("子節點任務收斂終態失敗", "task_id", taskID, "node_id", nodeID, "target", target, "error", err)
+			return err
 		}
 	}
+
+	// 終態已落庫，才清除租約（保留 assigned_node_id 以便任務列表顯示由哪個節點執行完畢）
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE tasks SET lease_until = 0, updated_at = ? WHERE id = ? AND assigned_node_id = ?`,
+		time.Now().UnixMilli(), taskID, nodeID)
 	return nil
 }
 

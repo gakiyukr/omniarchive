@@ -58,10 +58,10 @@ func randomPassword(n int) (string, error) {
 	return string(out), nil
 }
 
-// checkLoginLockout 檢查 (IP, username) 是否處於登入鎖定期
-// （架構 §7.1：15 分鐘內 5 次失敗 → 鎖 15 分鐘；SQLite 持久化，重啟後依然生效）。
-func (s *Server) checkLoginLockout(ctx context.Context, ip, username string) (bool, error) {
-	windowStart := time.Now().Add(-time.Duration(s.cfg.Auth.LockoutMinutes) * time.Minute).UnixMilli()
+// loginLocked 只讀判定 (IP, username) 是否處於鎖定期；鎖定期間不寫入新記錄。
+func (s *Server) loginLocked(ctx context.Context, ip, username string) (bool, error) {
+	now := time.Now().UnixMilli()
+	windowStart := now - int64(s.cfg.Auth.LockoutMinutes)*int64(time.Minute/time.Millisecond)
 	var failures int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_attempts
 		WHERE ip = ? AND username = ? AND ok = 0 AND attempted_at > ?`,
@@ -72,15 +72,35 @@ func (s *Server) checkLoginLockout(ctx context.Context, ip, username string) (bo
 	return failures >= s.cfg.Auth.MaxLoginFailures, nil
 }
 
-// recordLoginAttempt 記錄登入嘗試（限流依據），並清理窗口外舊記錄。
-func (s *Server) recordLoginAttempt(ip, username string, ok bool) {
+// discountLoginAttempt 以「先記帳、再判定」的順序登記一次登入嘗試，並回報該組合是否已鎖定。
+// 檢查與記錄若分離（先 COUNT、比對密碼後才 INSERT），並發請求會全部通過鎖定檢查，
+// 使「N 次失敗即鎖」形同虛設；此處在單一事務內先 INSERT 再 COUNT，
+// 序列化後第 N+1 個請求必然看到自己的失敗記錄。attempt 為本次嘗試的 ok 值。
+func (s *Server) discountLoginAttempt(ctx context.Context, ip, username string, ok bool) (bool, error) {
 	now := time.Now().UnixMilli()
-	_, err := s.db.Exec(`INSERT INTO auth_attempts (ip, username, ok, attempted_at)
-		VALUES (?, ?, ?, ?)`, ip, username, boolToInt(ok), now)
-	if err == nil && ok {
-		// 成功登入清零該組合失敗計數（防誤鎖）
-		_, _ = s.db.Exec("DELETE FROM auth_attempts WHERE ip = ? AND username = ? AND ok = 0", ip, username)
-	}
+	windowStart := now - int64(s.cfg.Auth.LockoutMinutes)*int64(time.Minute/time.Millisecond)
+	var locked bool
+	err := s.db.WithTx(func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_attempts (ip, username, ok, attempted_at)
+			VALUES (?, ?, ?, ?)`, ip, username, boolToInt(ok), now); err != nil {
+			return err
+		}
+		if ok {
+			// 成功登入清零該組合失敗計數（防誤鎖）
+			_, err := tx.ExecContext(ctx,
+				"DELETE FROM auth_attempts WHERE ip = ? AND username = ? AND ok = 0", ip, username)
+			return err
+		}
+		var failures int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_attempts
+			WHERE ip = ? AND username = ? AND ok = 0 AND attempted_at > ?`,
+			ip, username, windowStart).Scan(&failures); err != nil {
+			return err
+		}
+		locked = failures >= s.cfg.Auth.MaxLoginFailures
+		return nil
+	})
+	return locked, err
 }
 
 func boolToInt(b bool) int64 {
@@ -265,29 +285,37 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ip := s.clientIP(r)
-	locked, err := s.checkLoginLockout(r.Context(), ip, username)
+	start := time.Now()
+
+	// 先確認是否已鎖定（不記帳，避免鎖定期間被持續請求延長視窗或撐爆表）
+	locked, err := s.loginLocked(r.Context(), ip, username)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "內部錯誤")
 		return
 	}
-
-	start := time.Now()
 	if locked {
-		// 鎖定期間不再寫入失敗嘗試，避免被持續請求延長鎖定視窗或撐爆 auth_attempts 表
 		time.Sleep(time.Until(start.Add(200 * time.Millisecond)))
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "認證失敗")
 		return
 	}
 	if username != s.cfg.Auth.Username ||
 		!constantTimeEqual(req.Password, s.cfg.Auth.AdminPassword) {
-		s.recordLoginAttempt(ip, username, false)
+		// 失敗先記帳（同一事務內 INSERT 後再 COUNT）：並發請求不會全部通過鎖定檢查
+		if _, err := s.discountLoginAttempt(r.Context(), ip, username, false); err != nil {
+			writeError(w, http.StatusInternalServerError, "INTERNAL", "內部錯誤")
+			return
+		}
 		// 恆定時間回應：無論鎖定/帳號錯/密碼錯，耗時與回應一致
 		time.Sleep(time.Until(start.Add(200 * time.Millisecond)))
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "認證失敗")
 		return
 	}
 
-	s.recordLoginAttempt(ip, username, true)
+	// 密碼正確：記成功並清零該組合失敗計數（同一事務，避免與並發失敗計數競態）
+	if _, err := s.discountLoginAttempt(r.Context(), ip, username, true); err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "內部錯誤")
+		return
+	}
 	token, csrf, err := s.createSession(ip)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "建立會話失敗")

@@ -2669,18 +2669,19 @@ func (w *Worker) copyRegisteredToDestWithStatus(ctx context.Context, item Item, 
 		defer w.finalPathMu.Unlock()
 		target := filepath.Join(finalDir, base)
 		if archive.IsMultipartVolume(base) {
-			// 分卷壓縮包維持原始檔名，不追加 _1 序號以免破壞 7z 分卷關聯
-			_ = os.Remove(target)
-		} else {
-			// 同名衝突：_n 序號（絕不覆蓋）
-			for i := 1; ; i++ {
-				if _, err := os.Stat(target); errors.Is(err, fs.ErrNotExist) {
-					break
-				}
-				ext := filepath.Ext(base)
-				stem := strings.TrimSuffix(base, ext)
-				target = filepath.Join(finalDir, fmt.Sprintf("%s_%d%s", stem, i, ext))
+			// 分卷壓縮包維持原始檔名，不追加 _1 序號以免破壞 7z 分卷關聯。
+			// 覆蓋既有同名分卷時必須原子替換：先複製到同目錄暫存檔再 rename，
+			// 中途失敗（磁碟滿、來源被清）舊分卷仍在，不會兩頭落空。
+			return target, replaceFileAtomically(existingPath, target)
+		}
+		// 同名衝突：_n 序號（絕不覆蓋）
+		for i := 1; ; i++ {
+			if _, err := os.Stat(target); errors.Is(err, fs.ErrNotExist) {
+				break
 			}
+			ext := filepath.Ext(base)
+			stem := strings.TrimSuffix(base, ext)
+			target = filepath.Join(finalDir, fmt.Sprintf("%s_%d%s", stem, i, ext))
 		}
 		return target, copyFile(existingPath, target)
 	}()
@@ -2927,4 +2928,39 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Sync()
+}
+
+// replaceFileAtomically 以原子替換方式把 src 複製到 dst：先寫同目錄暫存檔，
+// fsync 後 rename 覆蓋。失敗時清除暫存檔並保留 dst 原內容。
+func replaceFileAtomically(src, dst string) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpPath) // rename 成功後此檔已不存在，Remove 為 no-op
+	}()
+	in, err := os.Open(src)
+	if err != nil {
+		tmp.Close()
+		return err
+	}
+	defer in.Close()
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, dst)
 }

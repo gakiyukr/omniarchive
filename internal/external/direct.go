@@ -55,14 +55,14 @@ func CheckSafePublicURL(rawURL string) error {
 
 var extraBlockedCIDRs = func() []*net.IPNet {
 	cidrs := []string{
-		"0.0.0.0/8",       // 本網段（IsUnspecified 僅含 0.0.0.0，會漏掉 0.0.0.1 等）
-		"100.64.0.0/10",   // CGNAT / Tailscale / 雲端私網常用
-		"192.0.0.0/24",    // IETF 協議保留
-		"198.18.0.0/15",   // 基準測試保留
-		"240.0.0.0/4",     // 保留位址空間
-		"169.254.0.0/16",  // Link-Local / 雲端 Metadata
-		"fc00::/7",        // IPv6 ULA
-		"fe80::/10",       // IPv6 Link-Local
+		"0.0.0.0/8",      // 本網段（IsUnspecified 僅含 0.0.0.0，會漏掉 0.0.0.1 等）
+		"100.64.0.0/10",  // CGNAT / Tailscale / 雲端私網常用
+		"192.0.0.0/24",   // IETF 協議保留
+		"198.18.0.0/15",  // 基準測試保留
+		"240.0.0.0/4",    // 保留位址空間
+		"169.254.0.0/16", // Link-Local / 雲端 Metadata
+		"fc00::/7",       // IPv6 ULA
+		"fe80::/10",      // IPv6 Link-Local
 	}
 	out := make([]*net.IPNet, 0, len(cidrs))
 	for _, c := range cidrs {
@@ -157,8 +157,11 @@ func newSafeHTTPClient(timeout time.Duration, allowPrivate bool, proxyRaw string
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// 透過指定代理連線時，addr 是代理本身位址（可能為本機 127.0.0.1 等），
-			// 目標主機的 SSRF 防護由請求前置檢查與 CheckRedirect 嚴格把關。
+			// 透過自訂代理連線時，addr 是代理本身位址，目標主機名由代理解析，
+			// 客戶端無法在 Dial 層驗證目標 IP——此時唯一的防護是請求前置的
+			// CheckSafePublicURL 與 CheckRedirect。殘留風險：TTL=0 的網域可在
+			// 檢查後 rebind 到內網。代理本身即為受信任出口的前提下此風險可接受；
+			// 若需嚴格防護，應改用不經代理的直連或於代理端做目的地白名單。
 			if allowPrivate || useCustomProxy {
 				return dialer.DialContext(ctx, network, addr)
 			}
