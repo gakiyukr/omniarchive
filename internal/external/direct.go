@@ -299,7 +299,7 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 
 	// 收到 416：校驗 Content-Range: bytes */<total> 與本地 offset 一致才視為已完成，否則截斷重下
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
-		total, ok := parseTotalFrom416(resp.Header.Get("Content-Range"))
+		total, ok := ParseTotalFrom416(resp.Header.Get("Content-Range"))
 		if ok && total == offset {
 			res := &DirectResult{
 				FileName:    inferDirectFileName(req.URL, resp),
@@ -320,7 +320,7 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 	// 收到 206：校驗 Content-Range 起始位移確實等於 offset，避免拼接錯位片段
 	if resp.StatusCode == http.StatusPartialContent && offset > 0 {
 		if cr := strings.TrimSpace(resp.Header.Get("Content-Range")); cr != "" {
-			if start, ok := parseStartFrom206(cr); ok && start != offset {
+			if start, ok := ParseStartFrom206(cr); ok && start != offset {
 				_ = resp.Body.Close()
 				offset = 0
 				resp, err = doGet(0)
@@ -392,7 +392,7 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 	}, nil
 }
 
-func parseTotalFrom416(cr string) (int64, bool) {
+func ParseTotalFrom416(cr string) (int64, bool) {
 	cr = strings.TrimSpace(cr)
 	if !strings.HasPrefix(strings.ToLower(cr), "bytes */") {
 		return 0, false
@@ -404,7 +404,7 @@ func parseTotalFrom416(cr string) (int64, bool) {
 	return n, true
 }
 
-func parseStartFrom206(cr string) (int64, bool) {
+func ParseStartFrom206(cr string) (int64, bool) {
 	cr = strings.TrimSpace(cr)
 	if !strings.HasPrefix(strings.ToLower(cr), "bytes ") {
 		return 0, false

@@ -552,10 +552,18 @@ func SaveConfigFile(path, content string) error {
 		return fmt.Errorf("upload: 建立 rclone 配置目錄失敗: %w", err)
 	}
 
-	// 若原檔案存在，先保存一份備份供緊急還原
+	// 若原檔案存在，先保存一份備份供緊急還原。
+	// 備份含完整憑證：即使舊 .bak 曾由舊版或手工建立為寬鬆權限，也必須在此收緊到 0600，
+	// 否則「已刪除的 remote」其 secret 仍可被同機其他使用者讀取。
 	if orig, err := os.ReadFile(path); err == nil {
 		bakPath := path + ".bak"
-		_ = os.WriteFile(bakPath, orig, 0o600)
+		if f, ferr := os.OpenFile(bakPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); ferr == nil {
+			_, werr := f.Write(orig)
+			cerr := f.Close()
+			if werr == nil && cerr == nil {
+				_ = os.Chmod(bakPath, 0o600)
+			}
+		}
 	}
 
 	var rnd [6]byte

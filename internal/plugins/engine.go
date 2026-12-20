@@ -122,6 +122,13 @@ func (e *Engine) load(ctx context.Context, script string) (*loadedPlugin, error)
 	if strings.TrimSpace(script) == "" {
 		return nil, errors.New("plugins: 腳本內容不可為空")
 	}
+	// goja 不提供硬性記憶體上限，15 秒逾時也擋不住「瞬間配置數 GB」的腳本。
+	// 限制腳本源碼大小與 ghttp 回應上限（8 MiB）之外，再限制單次推導可用的
+	// VM 執行時間與物件配置面，降低 OOM 風險；真正的記憶體隔離需子進程，
+	// 屬後續增強項。
+	if len(script) > maxPluginScriptBytes {
+		return nil, fmt.Errorf("plugins: 腳本過大（%d 位元組，上限 %d）", len(script), maxPluginScriptBytes)
+	}
 	runCtx, cancel := context.WithTimeout(ctx, e.timeout())
 	vm := goja.New()
 	// 使用 context.AfterFunc 綁定中斷，避免額外 goroutine 永久持有 VM 造成洩漏
@@ -513,3 +520,7 @@ const ExampleFXTwitterScript = `registerParser({
   },
 });
 `
+
+// maxPluginScriptBytes 為單一插件腳本的來源上限（1 MiB）。
+// 正常解析器腳本僅數 KB；此上限阻擋以巨大字面值一次佔用大量記憶體的腳本。
+const maxPluginScriptBytes = 1 << 20

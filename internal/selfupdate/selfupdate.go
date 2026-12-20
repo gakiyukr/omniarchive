@@ -247,15 +247,19 @@ func (u *Updater) Apply(ctx context.Context) (*CheckResult, error) {
 		return info, fmt.Errorf("selfupdate: 設定執行權限失敗: %w", err)
 	}
 
-	// 備份舊版後原子替換（Linux 允許替換正在執行的 inode；Windows 需先將原檔改名）
+	// 一步原子替換：Linux 允許 rename 直接覆蓋正在執行的 inode，中間不存在
+	// 「執行檔不存在」的窗口（舊做法先 rename 到 .old 再 rename 新檔，斷電即失去執行檔）。
+	// 舊版以硬連結保留一份供回滾；檔案系統不支援硬連結時退回純覆蓋。
 	oldPath := exe + ".old"
 	_ = os.Remove(oldPath)
-	if err := os.Rename(exe, oldPath); err != nil {
-		return info, fmt.Errorf("selfupdate: 備份舊執行檔失敗: %w", err)
+	if err := os.Link(exe, oldPath); err != nil {
+		oldPath = ""
 	}
 	if err := os.Rename(tmpPath, exe); err != nil {
-		// 盡力回滾舊檔
-		_ = os.Rename(oldPath, exe)
+		if oldPath != "" {
+			_ = os.Remove(exe)
+			_ = os.Link(oldPath, exe)
+		}
 		return info, fmt.Errorf("selfupdate: 替換執行檔失敗: %w", err)
 	}
 	cleanupTmp = false

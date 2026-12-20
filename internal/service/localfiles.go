@@ -247,19 +247,22 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 	}
 
 	rows, err := s.db.QueryContext(ctx, `SELECT
-		f.id, f.media_key, COALESCE(f.file_name,''), COALESCE(f.local_path,''),
-		COALESCE(f.file_size,0), f.upload_status,
-		COALESCE(f.remote_name,''), COALESCE(f.remote_path,''),
-		(SELECT ti.local_path FROM task_items ti
-		 WHERE ti.media_key = f.media_key AND COALESCE(ti.local_path,'') <> ''
-		 ORDER BY ti.updated_at DESC LIMIT 1),
-		COALESCE((SELECT CASE WHEN EXISTS(
-			SELECT 1 FROM uploads u WHERE u.task_item_id = ti.id AND u.status = 'success'
-		) THEN 1 ELSE 0 END
-		 FROM task_items ti
-		 WHERE ti.media_key = f.media_key AND COALESCE(ti.local_path,'') <> ''
-		 ORDER BY ti.updated_at DESC LIMIT 1), 0)
-		FROM files f ORDER BY f.local_path, f.id`)
+			f.id, f.media_key, COALESCE(f.file_name,''), COALESCE(f.local_path,''),
+			COALESCE(f.file_size,0), f.upload_status,
+			COALESCE(f.remote_name,''), COALESCE(f.remote_path,''),
+			(SELECT ti.local_path FROM task_items ti
+			 WHERE ti.media_key = f.media_key AND COALESCE(ti.local_path,'') <> ''
+			 ORDER BY ti.updated_at DESC LIMIT 1),
+			COALESCE((SELECT CASE WHEN EXISTS(
+				SELECT 1 FROM uploads u WHERE u.task_item_id = ti.id AND u.status = 'success'
+			) THEN 1 ELSE 0 END
+			 FROM task_items ti
+			 WHERE ti.media_key = f.media_key AND COALESCE(ti.local_path,'') <> ''
+			 ORDER BY ti.updated_at DESC LIMIT 1), 0),
+			COALESCE((SELECT COUNT(*) FROM files s
+			 WHERE COALESCE(s.local_path,'') <> '' AND s.local_path = f.local_path
+			   AND s.id <> f.id AND s.upload_status <> 'uploaded'), 0)
+			FROM files f ORDER BY f.local_path, f.id`)
 	if err != nil {
 		return nil, fmt.Errorf("查詢本地檔案失敗: %w", err)
 	}
@@ -271,12 +274,14 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 	var scanned []pendingFile
 	for rows.Next() {
 		var (
-			f            LocalFile
-			itemPath     sql.NullString
-			itemUploaded int
+			f               LocalFile
+			itemPath        sql.NullString
+			itemUploaded    int
+			samePathPending int
 		)
 		if err := rows.Scan(&f.ID, &f.MediaKey, &f.FileName, &f.LocalPath,
-			&f.FileSize, &f.UploadStatus, &f.RemoteName, &f.RemotePath, &itemPath, &itemUploaded); err != nil {
+			&f.FileSize, &f.UploadStatus, &f.RemoteName, &f.RemotePath, &itemPath, &itemUploaded,
+			&samePathPending); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -306,6 +311,10 @@ func (s *LocalFileService) List(ctx context.Context, folder string) (*LocalFileL
 			f.Reason = "進行中任務正在使用該檔案"
 		case f.Exists && safeErr != nil:
 			f.Reason = "路徑不安全，拒絕刪除：" + safeErr.Error()
+		case samePathPending > 0:
+			// 同一實體路徑另有未上傳的登記列（例如覆蓋式重新下載後的新檔）：
+			// 刪除實體檔會連它一起毀掉，因此不得視為可清理。
+			f.Reason = "同一路徑仍有未上傳的登記（避免覆蓋式重新下載的新檔被誤刪）"
 		case f.UploadStatus != "uploaded":
 			if f.LocalPath == "" && f.EffectivePath == "" {
 				f.Reason = "無本地路徑（僅殘留資料庫記錄，未上傳）"

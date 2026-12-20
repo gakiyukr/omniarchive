@@ -160,27 +160,39 @@ func (s *AccountService) create(ctx context.Context, p CreateAccountParams, allo
 		}
 	}
 	now := time.Now().UnixMilli()
-	res, err := s.db.ExecContext(ctx, `INSERT INTO accounts
-		(label, phone, tg_user_id, name, username, session_path, enabled, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)`,
-		label, p.Phone, userID, p.Name, p.Username, now, now)
-	if err != nil {
-		return nil, fmt.Errorf("寫入賬號卡片失敗: %w", err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+	var id int64
+	var sessionPath string
+	// 插入卡片與回填 session_path 必須同一事務：UPDATE 失敗時若只留下 INSERT，
+	// accounts 會出現 session_path='' 的孤兒卡，且 HasAnyAccount 會讓舊 session.enc
+	// 永不再遷移，該卡永久不可用。
+	if err := s.db.WithTx(func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO accounts
+			(label, phone, tg_user_id, name, username, session_path, enabled, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)`,
+			label, p.Phone, userID, p.Name, p.Username, now, now)
+		if err != nil {
+			return fmt.Errorf("寫入賬號卡片失敗: %w", err)
+		}
+		id, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		sessionPath = filepath.Join(s.sessionsDir, fmt.Sprintf("%d.enc", id))
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE accounts SET session_path = ?, updated_at = ? WHERE id = ?",
+			sessionPath, now, id); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	sessionPath := filepath.Join(s.sessionsDir, fmt.Sprintf("%d.enc", id))
+	// session 檔案寫在事務外（檔案系統無法回滾）：失敗時補刪剛建立的卡片列。
 	if err := telegram.SaveSessionData(
 		telegram.NewEncryptedStorage(sessionPath, s.key), p.Data); err != nil {
 		_, _ = s.db.ExecContext(ctx, "DELETE FROM accounts WHERE id = ?", id)
+		_ = os.Remove(sessionPath)
 		return nil, fmt.Errorf("寫入賬號 session 失敗: %w", err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		"UPDATE accounts SET session_path = ?, updated_at = ? WHERE id = ?",
-		sessionPath, time.Now().UnixMilli(), id); err != nil {
-		return nil, err
 	}
 	return s.Get(ctx, id)
 }

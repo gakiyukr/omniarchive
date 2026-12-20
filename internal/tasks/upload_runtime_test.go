@@ -32,8 +32,10 @@ func TestEffectiveUploadConfigReadsRuntimeSettings(t *testing.T) {
 	w := &Worker{svc: NewService(db), uploadCfg: base}
 	ctx := context.Background()
 
-	// 無 settings 覆寫時完全沿用啟動配置
+	// 無 settings 覆寫時沿用啟動配置；Path 會被 effectiveDataDir 的託管工具
+	// 解析成絕對路徑（ResolveEffectiveToolPath 的正常行為），因此只比對其餘欄位。
 	got := w.effectiveUploadConfig(ctx)
+	got.Path = base.Path
 	if !reflect.DeepEqual(got, base) {
 		t.Fatalf("無覆寫時應沿用啟動配置，得 %+v", got)
 	}

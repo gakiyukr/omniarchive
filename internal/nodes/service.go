@@ -442,6 +442,12 @@ func (s *Service) QueueCommand(ctx context.Context, id, command string) error {
 // Delete 吊銷並刪除子節點：自動解除該節點綁定的全部 Telegram 帳號，並將該節點名下在跑任務回收。
 func (s *Service) Delete(ctx context.Context, id string) error {
 	now := time.Now().UnixMilli()
+	// 不直接刪除節點記錄，改為「停用 + 撤銷密鑰」：
+	// 直接刪除會讓該節點的下一次心跳全部 401，其上仍在執行的任務就再也收不到
+	// CancelTaskIDs（Heartbeat 只在能認證成功時下發取消），節點會繼續下載／上傳
+	// （TG session 與 rclone 設定仍有效）；中控 resume 後另一節點重做，造成遠端
+	// 重複寫入，且同一 auth_key 可能在兩處並發使用（AUTH_KEY_DUPLICATED）。
+	// 保留記錄後，節點下一次心跳仍能認證並收到取消，之後才真正失敗離線。
 	err := s.db.WithTx(func(tx *sql.Tx) error {
 		// 1. 解除此節點所有 Telegram 帳號綁定，歸還中控本機避免變成孤兒帳號
 		if _, err := tx.ExecContext(ctx,
@@ -469,8 +475,21 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 			now, id); err != nil {
 			return err
 		}
-		// 3. 刪除節點記錄（同時失效密鑰）
-		res, err := tx.ExecContext(ctx, "DELETE FROM nodes WHERE id = ?", id)
+		// 2b. 原本 pin 到此節點的待處理任務：節點已不存在，路由條件永遠不匹配，
+		// 必須把 pin 改回自動，否則任務會永久 pending（且 pending 無法 Pause）。
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET
+			config = json_set(config, '$.node_policy', 'auto', '$.target_node_id', ''),
+			error = '原指定的子節點已被移除，已改為自動路由', error_code = 'TGA-NODE-3006', updated_at = ?
+			WHERE status = 'pending' AND COALESCE(json_extract(config, '$.target_node_id'), '') = ?`,
+			now, id); err != nil {
+			return err
+		}
+		// 3. 停用節點並撤銷密鑰（清空 token_hash，後續心跳認證即失敗）：
+		// 記錄保留一個心跳週期，讓節點仍能認證並收到 CancelTaskIDs；
+		// 之後其心跳因 401 自動失效。
+		res, err := tx.ExecContext(ctx, `UPDATE nodes SET
+			status = 'disabled', token_hash = '', running_count = 0, updated_at = ?
+			WHERE id = ?`, now, id)
 		if err != nil {
 			return err
 		}
@@ -580,16 +599,19 @@ func (s *Service) Heartbeat(ctx context.Context, nodeID string, req HeartbeatReq
 }
 
 // ReclaimExpiredLeases 週期掃描：
-// 1. 將超過 OfflineThreshold 未心跳的節點標為 offline；
-// 2. 將租約過期的遠端活動任務回收：keep_local=false 自動回 pending 由其他健康節點接手；
-//    keep_local=true 則轉 paused 並說明原因，避免同一資料夾散落多台機器。
+//  1. 將超過 OfflineThreshold 未心跳的節點標為 offline；
+//  2. 將租約過期的遠端活動任務回收：keep_local=false 自動回 pending 由其他健康節點接手；
+//     keep_local=true 則轉 paused 並說明原因，避免同一資料夾散落多台機器。
 func (s *Service) ReclaimExpiredLeases(ctx context.Context) {
 	now := time.Now().UnixMilli()
 	cutoff := now - OfflineThreshold.Milliseconds()
 
+	// 只把 online 節點標為 offline。draining 是管理員的排空意圖，僅代表「不再領新單」——
+	// 若斷線時一併改寫成 offline，心跳回來後會被當成 online 自動上線並恢復領單，
+	// 排空維護被靜默取消。draining 節點斷線時維持 draining（不領單本身已是安全狀態）。
 	if res, err := s.db.ExecContext(ctx, `UPDATE nodes SET
 		status = 'offline', running_count = 0, updated_at = ?
-		WHERE status IN ('online','draining') AND last_heartbeat_at > 0 AND last_heartbeat_at < ?`,
+		WHERE status = 'online' AND last_heartbeat_at > 0 AND last_heartbeat_at < ?`,
 		now, cutoff); err == nil {
 		if n, _ := res.RowsAffected(); n > 0 {
 			s.log.Warn("偵測到子節點心跳超時，已標記為離線", "count", n)

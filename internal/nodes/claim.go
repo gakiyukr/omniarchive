@@ -236,10 +236,16 @@ func (s *Service) ClaimForNode(ctx context.Context, nodeID string, req ClaimRequ
 		bundle, err := s.buildJobBundle(ctx, c.id, nodeID, c.accID)
 		if err != nil {
 			s.log.Warn("組裝子節點工單失敗，退回任務", "task_id", c.id, "node_id", nodeID, "error", err)
+			// 退回 pending 而非 failed：帳號改綁、節點能力暫缺等屬可恢復狀態，
+			// 直接判死會逼使用者手動 retry。attempts 累加並在超過上限時才標失敗，
+			// 避免壞任務在掃描迴圈中無限重試。
+			now := time.Now().UnixMilli()
 			_, _ = s.db.ExecContext(ctx, `UPDATE tasks SET
-				status = 'failed', phase = '', assigned_node_id = '', lease_until = 0,
+				status = CASE WHEN attempts + 1 >= 5 THEN 'failed' ELSE 'pending' END,
+				phase = '', assigned_node_id = '', lease_until = 0,
+				attempts = attempts + 1,
 				error = ?, error_code = ?, updated_at = ? WHERE id = ?`,
-				fmt.Sprintf("派發至子節點失敗：%v", err), string(errcode.NodeDispatchFailed), time.Now().UnixMilli(), c.id)
+				fmt.Sprintf("派發至子節點失敗：%v", err), string(errcode.NodeDispatchFailed), now, c.id)
 			return nil, nil
 		}
 
@@ -388,9 +394,13 @@ func (s *Service) buildTaskSettings(ctx context.Context, cfg tasks.Config) map[s
 		"mediafire.chrome_mode",
 		"mediafire.browser_timeout_sec",
 		"mediafire.chrome_headless",
-		"ytdlp.proxies",
-		"aria2.rpc_url",
 	}
+	// ytdlp.proxies 與 aria2.rpc_url 刻意不下發：
+	//   · 代理清單常含帳密，複製到每台節點等於把所有出口憑證外洩；
+	//     節點所需的單一代理已由下方 external.proxies 依任務裁剪。
+	//   · rpc_url 指向中控的 127.0.0.1，節點照用必定失敗；
+	//     且 aria2.secret 不在白名單，即使位址可達也無法認證。
+	// 節點端的 aria2 改由節點本機設定（或 Web 一鍵安裝的託管 daemon）提供。
 	for _, k := range copyKeys {
 		if v := s.readSettingRaw(ctx, k); v != "" {
 			out[k] = v
@@ -635,10 +645,19 @@ func (s *Service) CompleteJob(ctx context.Context, nodeID string, taskID int64, 
 
 func (s *Service) busyAccountIDsForNode(ctx context.Context, nodeID string) map[int64]bool {
 	out := make(map[int64]bool)
+	// 除了活動中任務，近期（一個租約週期內）曾被此節點使用過的帳號也要排除：
+	// 使用者 Pause 後任務立即不再算「活動」，但節點要等下一次心跳（預設 5 秒）
+	// 才會取消舊執行。這段窗口內若派新任務給同一帳號，同機就會出現兩個
+	// MTProto Client 共用同一 auth_key（正是註解聲稱要防的 AUTH_KEY_DUPLICATED）。
+	coolingSince := time.Now().Add(-LeaseTTL).UnixMilli()
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT COALESCE(account_id,0) FROM tasks
 		WHERE assigned_node_id = ?
-		  AND status IN ('scanning','downloading','extracting','uploading')
-		  AND COALESCE(account_id,0) > 0`, nodeID)
+		  AND COALESCE(account_id,0) > 0
+		  AND (
+		        status IN ('scanning','downloading','extracting','uploading')
+		     OR (lease_until > 0 AND lease_until > ?)
+		     OR (updated_at > ? AND status IN ('paused','failed','cancelled'))
+		  )`, nodeID, coolingSince, coolingSince)
 	if err != nil {
 		return out
 	}

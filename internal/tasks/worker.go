@@ -241,9 +241,18 @@ func (w *Worker) RunTask(ctx context.Context, taskID int64) error {
 			// 而不是標 failed——填入憑證／啟用賬號卡片後即可自動執行。
 			now := time.Now().UnixMilli()
 			ec := string(errcode.ClassifyMessage(err.Error(), "tg"))
-			_, _ = w.svc.db.ExecContext(ctx,
-				"UPDATE tasks SET status = 'pending', phase = '', error = ?, error_code = ?, updated_at = ? WHERE id = ?",
-				err.Error(), ec, now, taskID)
+			// 必須帶狀態 CAS：使用者可能剛好在取連線與此 UPDATE 之間 Pause／Cancel，
+			// 無條件覆寫會把已暫停／取消的任務拉回 pending 並被重新派發。
+			res, uerr := w.svc.db.ExecContext(ctx,
+				"UPDATE tasks SET status = 'pending', phase = '', error = ?, error_code = ?, updated_at = ? "+
+					"WHERE id = ? AND status = ?",
+				err.Error(), ec, now, taskID, string(start))
+			if uerr == nil {
+				if n, _ := res.RowsAffected(); n == 0 {
+					// 狀態已被使用者改變，不再記錄「回到待命」事件，直接結束本次執行
+					return nil
+				}
+			}
 			w.svc.recordEvent(ctx, taskID, StatusPending, err.Error(), ec)
 			return nil
 		}
@@ -645,8 +654,50 @@ func (w *Worker) fetchToPart(ctx context.Context, cfg Config, item Item, partPat
 	if err != nil {
 		return 0, "", err
 	}
+	// 416：只有 Content-Range 的總長度與本地 .part 完全一致才算「已完成」，
+	// 否則（資源已變更、.part 過時或過長）必須截斷重下，不能直接沿用。
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
+		_ = resp.Body.Close()
+		total, ok := external.ParseTotalFrom416(resp.Header.Get("Content-Range"))
+		if ok && total == offset {
+			if st, statErr := os.Stat(partPath); statErr == nil && st.Size() == offset {
+				return st.Size(), resp.Header.Get("Content-Type"), nil
+			}
+		}
+		_ = os.Remove(partPath)
+		offset = 0
+		req2, rerr := http.NewRequestWithContext(ctx, http.MethodGet, item.SourceURL, nil)
+		if rerr != nil {
+			return 0, "", rerr
+		}
+		req2.Header.Set("User-Agent", "tg-archive/1.0 (telegraph image archiver)")
+		resp, err = httpClient.Do(req2)
+		if err != nil {
+			return 0, "", err
+		}
+	}
 	defer resp.Body.Close()
 	contentType := resp.Header.Get("Content-Type")
+	// 206：校驗 Content-Range 起始位移確實等於 offset，錯位則截斷重下，
+	// 避免把新資源的中段接到舊內容後方拼出損壞檔（並被永久入庫）。
+	if resp.StatusCode == http.StatusPartialContent && offset > 0 {
+		if start, ok := external.ParseStartFrom206(resp.Header.Get("Content-Range")); ok && start != offset {
+			_ = resp.Body.Close()
+			_ = os.Remove(partPath)
+			offset = 0
+			req3, rerr := http.NewRequestWithContext(ctx, http.MethodGet, item.SourceURL, nil)
+			if rerr != nil {
+				return 0, "", rerr
+			}
+			req3.Header.Set("User-Agent", "tg-archive/1.0 (telegraph image archiver)")
+			resp, err = httpClient.Do(req3)
+			if err != nil {
+				return 0, "", err
+			}
+			defer resp.Body.Close()
+			contentType = resp.Header.Get("Content-Type")
+		}
+	}
 	if resp.ContentLength > maxTelegraphImageBytes {
 		return 0, contentType, fmt.Errorf("圖片過大（%d > %d 位元組）",
 			resp.ContentLength, maxTelegraphImageBytes)
@@ -1055,9 +1106,12 @@ func (w *Worker) maybeUploadPhase(ctx context.Context, t *Task) error {
 // 資料夾則不重複建立。純上傳任務不再產生 <task_id>/ 這類自動層級。
 func remoteDestination(remote, remotePath, folder, fileName string, isDir bool) string {
 	base := strings.Trim(remotePath, "/")
-	f := sanitizeFileName(folder)
-	if f == "unnamed" {
-		f = ""
+	f := ""
+	// 空資料夾名代表「不要這一層」；但非空輸入經 sanitize 退化成 unnamed 時
+	// （全為符號／控制字元）必須保留該層，否則檔案會被平鋪到遠端路徑根目錄，
+	// 繞過「不得靜默平鋪」的防呆。本機產物同樣落在 unnamed/，兩邊結構一致。
+	if strings.TrimSpace(folder) != "" {
+		f = sanitizeFileName(folder)
 	}
 	if f != "" && base != "" && path.Base(base) == f {
 		f = ""
@@ -1285,6 +1339,16 @@ func (w *Worker) runUploadPhase(ctx context.Context, t *Task) error {
 		}(item)
 	}
 	wg.Wait()
+
+	// Pause／Cancel 會讓在途 uploadItem 以 context 取消返回，而取消路徑不會呼叫
+	// finishUpload，該筆 uploads 會永遠停在 'uploading'（唯一清理點是重啟時的
+	// RecoverForRestart）。此處就地收尾本任務的所有殘留 uploading 記錄。
+	if ctx.Err() != nil || w.taskStopped(ctx, t.ID) {
+		_, _ = w.svc.db.ExecContext(context.WithoutCancel(ctx), `UPDATE uploads SET
+			status = 'failed', error = '上傳隨任務取消而中止', error_code = ?, updated_at = ?
+			WHERE task_id = ? AND status = 'uploading'`,
+			string(errcode.ClassifyMessage("上傳隨任務取消而中止", "upload")), time.Now().UnixMilli(), t.ID)
+	}
 
 	if ctx.Err() != nil {
 		return nil
@@ -1661,15 +1725,17 @@ func (w *Worker) uploadItem(ctx context.Context, t *Task, item Item, taskCfg upl
 	// 本地清理：僅在確認上傳成功後（架構 §7.5；keep_local=false 時刪除）
 	if !t.Config.KeepLocal {
 		if item.ExtractedDir != "" && item.Status != ItemDownloaded {
+			// 先刪解壓產物、成功後才刪原始壓縮包：若產物目錄刪不掉（檔案佔用、IO 錯誤）
+			// 而原檔已被刪，資料就只剩雲端片段，本地無從補救。
 			if err := os.RemoveAll(item.ExtractedDir); err == nil {
 				// 清空 DB 引用，避免 CreateUpload / 本地檔案列表指向已刪目錄
 				_, _ = w.svc.db.ExecContext(ctx,
 					"UPDATE task_items SET extracted_dir = '', updated_at = ? WHERE id = ?",
 					time.Now().UnixMilli(), item.ID)
 				w.pruneEmptyParentDirs(filepath.Dir(item.ExtractedDir))
-			}
-			if t.Config.DeleteArchiveAfterExtract && item.LocalPath != "" {
-				w.removeArchiveAndSecondaryVolumes(ctx, t.ID, item, nil)
+				if t.Config.DeleteArchiveAfterExtract && item.LocalPath != "" {
+					w.removeArchiveAndSecondaryVolumes(ctx, t.ID, item, nil)
+				}
 			}
 		}
 		if item.LocalPath != "" && item.ExtractedDir == "" {
@@ -1780,13 +1846,24 @@ func (w *Worker) finalizeTask(ctx context.Context, taskID int64) error {
 
 // extractItem 執行單項解壓：magic bytes 驗證 → ZipSlip/限額預檢 → 密碼候選迭代 → 記錄。
 func (w *Worker) extractItem(ctx context.Context, t *Task, item Item, plan *multipartPlan) error {
-	// 1. crash 殘留清理：曾解壓到一半的產物目錄清空重來
+	// 1. crash 殘留清理：曾解壓到一半的產物目錄一律清空重來。
+	// 不能只在 DB 已有 extracted_dir 時才清：解壓成功但 FlattenDir 搬移途中崩潰時，
+	// extracted_dir 尚未寫入，殘留的改名副本會與重解檔案並存而造成重複上傳。
 	extractDir := item.ExtractedDir
 	if extractDir == "" {
 		extractDir = filepath.Join(w.extractDir, fmt.Sprintf("%d", t.ID), fmt.Sprintf("%d", item.ID))
-	} else if item.Status != ItemExtracted {
+	}
+	if item.Status != ItemExtracted {
 		if err := archive.ClearDir(extractDir); err != nil {
 			return err
+		}
+	}
+	// 1.5 解壓空間預檢：解壓產物可能遠大於原壓縮包，磁碟不足時應暫停（可 resume）
+	// 而非讓 7z 中途失敗、收斂成 failed_ex 逼使用者手動 retry。
+	if w.minFreeSpace > 0 && w.extractDir != "" {
+		if free, ferr := FreeSpace(w.extractDir); ferr == nil && free < w.minFreeSpace {
+			return fmt.Errorf("%w：目錄 %s 可用空間 %d 位元組，低於閾值 %d",
+				ErrDiskFull, w.extractDir, free, w.minFreeSpace)
 		}
 	}
 	if item.LocalPath == "" {
@@ -2107,8 +2184,15 @@ func (w *Worker) downloadItemWithAccount(ctx context.Context, accountID int64, i
 		peer.HasAccessHash = true
 	}
 
-	// 1. 磁碟空間預估（架構風險 #13：不足即暫停，等騰出空間後 resume）
-	if w.minFreeSpace > 0 {
+	// 1. 磁碟空間預估（架構風險 #13：不足即暫停，等騰出空間後 resume）。
+	// stream 直傳（零落盤）不寫本機磁碟，磁碟緊張正是它最有價值的場景，不應被擋下；
+	// 判定條件與 tryStreamDownloadUpload 的入口閘門保持一致（此時尚未取得 task 物件，
+	// 先讀出任務列）。
+	streamMode := false
+	if taskRow, terr := w.svc.Get(ctx, item.TaskID); terr == nil {
+		streamMode = w.streamEligible(taskRow)
+	}
+	if w.minFreeSpace > 0 && !streamMode {
 		for _, dir := range w.spaceCheckDirs(destName) {
 			free, ferr := FreeSpace(dir)
 			if ferr == nil && free < w.minFreeSpace {
@@ -2690,6 +2774,11 @@ func (w *Worker) copyRegisteredToDestWithStatus(ctx context.Context, item Item, 
 	}
 	// 內容 hash 來自既有登記（findRegisteredFile 場景無 hash——從 files 表取）
 	hash, _ := w.fileHashByKey(ctx, item.MediaKey)
+	// 副本必須建立自己的 files 登記：只 settleItem 會讓目標資料夾的實體檔
+	// 成為 files 表看不見的孤兒（本地檔案頁看不到、清理永不觸及）。
+	if err := w.registerAliasFile(ctx, target, item.MediaKey, hash); err != nil {
+		return err
+	}
 	if taskObj, gerr := w.svc.Get(ctx, item.TaskID); gerr == nil {
 		var sz int64
 		if st, serr := os.Stat(target); serr == nil {
@@ -2702,6 +2791,36 @@ func (w *Worker) copyRegisteredToDestWithStatus(ctx context.Context, item Item, 
 		LocalPath:   target,
 		ContentHash: hash,
 	})
+}
+
+// registerAliasFile 為「複製到目標資料夾的副本」建立獨立的 files 登記列。
+// media_key 必須唯一，因此附加目標路徑雜湊作為後綴，避免與來源列衝突；
+// 同鍵重複（重試）則僅更新路徑與大小，不重複累加引用。
+func (w *Worker) registerAliasFile(ctx context.Context, path, srcKey, hash string) error {
+	if path == "" || srcKey == "" || w.svc == nil || w.svc.db == nil {
+		return nil
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(path)))
+	key := srcKey + "@" + hex.EncodeToString(sum[:6])
+	st, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("登記目標副本失敗: %w", err)
+	}
+	now := time.Now().UnixMilli()
+	_, err = w.svc.db.ExecContext(ctx, `INSERT INTO files
+		(media_key, content_hash, file_name, file_size, mime_type, local_path, upload_status, ref_count, created_at, updated_at)
+		VALUES (?, ?, ?, ?, '', ?, 'none', 1, ?, ?)
+		ON CONFLICT(media_key) DO UPDATE SET
+			content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE files.content_hash END,
+			file_name = excluded.file_name,
+			file_size = excluded.file_size,
+			local_path = excluded.local_path,
+			updated_at = excluded.updated_at`,
+		key, hash, filepath.Base(path), st.Size(), path, now, now)
+	if err != nil {
+		return fmt.Errorf("登記目標副本失敗: %w", err)
+	}
+	return nil
 }
 
 // removeLocalIfUnshared 在安全前提下刪除本地檔案：
@@ -2963,4 +3082,13 @@ func replaceFileAtomically(src, dst string) error {
 		return err
 	}
 	return os.Rename(tmpPath, dst)
+}
+
+// streamEligible 回報此任務是否會走零落盤的 stream 直傳：
+// 與 tryStreamDownloadUpload 的入口條件一致（同一組設定開關）。
+func (w *Worker) streamEligible(t *Task) bool {
+	if t == nil || !t.Config.Stream || t.Config.KeepLocal || t.Config.Extract || !t.Config.AutoUpload {
+		return false
+	}
+	return strings.TrimSpace(t.Config.TargetRemote) != ""
 }

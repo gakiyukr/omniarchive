@@ -152,9 +152,9 @@ func (d *ManagedAria2Daemon) Start(binPath, downloadDir, stateDir, secret string
 		d.mu.Unlock()
 	}(cmd)
 
-	// 最多等待 3 秒確認本機 RPC 埠完成監聽
+	// 最多等待 8 秒確認本機 RPC 埠完成監聽（慢速 VPS 首次啟動可能更久）
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		conn, derr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
 		if derr == nil {
@@ -166,7 +166,10 @@ func (d *ManagedAria2Daemon) Start(binPath, downloadDir, stateDir, secret string
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	return d.Status(), nil
+	// 逾時必須回錯：若這裡回 nil，呼叫端會把不可達的 RPC URL 持久化進 settings，
+	// UI 顯示「已啟動」而所有 Aria2 任務連線失敗。同時停掉剛拉起的進程避免洩漏。
+	d.Stop()
+	return d.Status(), fmt.Errorf("external: 託管 Aria2 Next 未在 8 秒內開始監聽 %s，已停止並放棄本次啟動", addr)
 }
 
 // Stop 終止由程式託管的 aria2c 子進程。

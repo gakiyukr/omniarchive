@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -273,6 +274,14 @@ func (r *Runner) tryClaimAndRun(ctx context.Context, wg *sync.WaitGroup) {
 			r.mu.Lock()
 			delete(r.inFlight, taskID)
 			r.mu.Unlock()
+		}()
+		// 單一任務的 panic 不得帶崩整個 Agent：否則同節點所有併發任務一起被殺，
+		// 本任務也無法回報終態，只能等租約回收重跑。
+		defer func() {
+			if rec := recover(); rec != nil {
+				r.log.Error("工單執行 panic，已隔離該任務",
+					"task_id", taskID, "panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
+			}
 		}()
 		r.executor.Execute(jobCtx, bundle, r.shuttingDown.Load)
 	}()

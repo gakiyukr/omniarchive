@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -483,6 +484,13 @@ func (c *Client) RCat(ctx context.Context, reader io.Reader, dst string, totalBy
 	if _, _, err := SplitRemotePath(dst); err != nil {
 		return nil, err
 	}
+	// rcat 是無條件覆寫的串流寫入，--ignore-existing 對它不起作用；
+	// skip 策略必須在上傳前顯式判斷目標是否已存在。
+	if strings.EqualFold(strings.TrimSpace(c.cfg.ConflictPolicy), "skip") {
+		if exists, err := c.remotePathExists(ctx, dst); err == nil && exists {
+			return &UploadResult{Skipped: true, TotalBytes: totalBytes}, nil
+		}
+	}
 	args := append([]string{}, c.baseArgs()...)
 	args = append(args, "rcat")
 	if totalBytes > 0 {
@@ -645,6 +653,41 @@ type UploadResult struct {
 	TotalBytes int64
 	Elapsed    float64
 	SpeedBps   float64
+	// Skipped 表示目標已存在且策略為 skip：本輪未傳輸任何位元組（非失敗）。
+	Skipped bool
+}
+
+// remotePathExists 以 `rclone lsjson` 檢查遠端單一檔案是否已存在；
+// 供 rcat 這類無條件覆寫的操作實作 skip 衝突策略。
+func (c *Client) remotePathExists(ctx context.Context, dst string) (bool, error) {
+	remote, p, err := SplitRemotePath(dst)
+	if err != nil {
+		return false, err
+	}
+	// 取父目錄與檔名：lsjson 對單一檔案路徑回傳含該檔的陣列，不存在時為空陣列
+	dir, name := pathDirBase(p)
+	args := append([]string{}, c.baseArgs()...)
+	args = append(args, "lsjson", "--contimeout", "10s", "--timeout", "20s", "--retries", "1", "--", remote+":"+dir)
+	cmd := exec.CommandContext(ctx, c.cfg.Path, args...)
+	cmd.Env = c.env()
+	var stdout strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		return false, err
+	}
+	var entries []struct {
+		Name string `json:"Name"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &entries); err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if e.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // CopyTo 上傳單一檔案到 remote 目標（rclone copyto：目標可指定不同檔名）。
@@ -760,7 +803,10 @@ func (c *Client) upload(ctx context.Context, command, src, dst string, onProgres
 		// 成功但本地結算失敗後的重試」——目標內容與來源一致正是上傳成功的
 		// 證明，視為冪等成功；否則此類 item 會永遠 failed_up（除非手動清空
 		// 雲端檔案）。
-		if exit == 9 {
+		// 但源目錄被外部清空（使用者清理、清理競態）時同樣是零傳輸：此時不能
+		// 當成成功，否則 item 標 done、extracted_dir 清空，若再搭配
+		// DeleteArchiveAfterExtract 就會「雲端沒有新產物而本地來源已滅」。
+		if exit == 9 && sourceHasFiles(src) {
 			if last == nil {
 				last = &Stats{}
 			}
@@ -900,4 +946,46 @@ func SplitRemotePath(dst string) (string, string, error) {
 		return "", "", fmt.Errorf("upload: 目標 %q 看似本地盤符路徑而非 remote:path", dst)
 	}
 	return remote, filepath.ToSlash(path), nil
+}
+
+// pathDirBase 將遠端路徑拆為父目錄與檔名（以 / 分隔的 POSIX 形式）。
+func pathDirBase(p string) (string, string) {
+	p = strings.Trim(strings.TrimSpace(p), "/")
+	if p == "" {
+		return "", ""
+	}
+	dir := path.Dir(p)
+	if dir == "." {
+		dir = ""
+	}
+	return dir, path.Base(p)
+}
+
+// sourceHasFiles 回報本地來源是否「確實存在但沒有任何內容」；
+// 供 exit 9 區分「目標已齊、真的無需傳輸」與「來源已被外部清空」。
+// 來源不存在時回傳 true（沿用冪等語意）：本地清理後重試、或來源為遠端路徑時，
+// 不應因 stat 失敗而破壞冪等成功。
+func sourceHasFiles(src string) bool {
+	st, err := os.Stat(src)
+	if err != nil {
+		return true
+	}
+	if st.Mode().IsRegular() {
+		return st.Size() > 0
+	}
+	if !st.IsDir() {
+		return true
+	}
+	found := false
+	_ = filepath.WalkDir(src, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }

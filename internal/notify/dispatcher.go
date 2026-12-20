@@ -255,7 +255,12 @@ func (s *Service) Update(ctx context.Context, id int64, in HookInput) (HookRow, 
 		if err != nil {
 			return HookRow{}, err
 		}
-	} else if in.KeepSecret {
+	} else {
+		// 未提供新 secret 時一律保留既有值：原本只在 KeepSecret 為 true 才保留，
+		// 任何只改名稱／啟用狀態的更新都會把 secret_enc 覆寫成 NULL，webhook
+		// 從此不再簽章且沒有任何提示（接收端會拒收全部請求）。
+		// 清除簽章密鑰必須送 secret 為空且 keep_secret=false 以外的方式，
+		// 這裡選擇「永遠保留」，避免任何誤刪路徑。
 		secEnc = existingSec
 	}
 	events := normalizeEvents(in.Events)

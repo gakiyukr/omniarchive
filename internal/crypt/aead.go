@@ -31,6 +31,11 @@ func EnsureKey(path string) ([KeySize]byte, error) {
 			return key, fmt.Errorf("crypt: master key 長度為 %d 位元組，預期 %d（檔案可能損毀）", len(data), KeySize)
 		}
 		copy(key[:], data)
+		// 既有金鑰也必須收緊權限：備份還原、手工複製或事後被 chmod 成 0644 時，
+		// 同機其他使用者可讀取金鑰並解密所有 session、API hash 與密碼庫。
+		if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm()&0o077 != 0 {
+			_ = os.Chmod(path, 0o600)
+		}
 		return key, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return key, fmt.Errorf("crypt: 讀取 master key 失敗: %w", err)

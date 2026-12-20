@@ -79,27 +79,44 @@ func FlattenDir(extractDir string) (int, error) {
 		return all[i].relPath < all[j].relPath
 	})
 
-	// 追蹤已佔用的根目錄檔名（小寫比對，兼容大小寫不敏感的雲端網盤如 PikPak / OneDrive）
+	// 追蹤已佔用的根目錄檔名（小寫比對，兼容大小寫不敏感的雲端網盤如 PikPak / OneDrive）。
+	// 根目錄已有大小寫重名（IMG.jpg 與 img.jpg）時，僅保留第一個、其餘改名避讓：
+	// Linux 可共存，但上傳到大小寫不敏感的後端時會被合併，其中一個檔案靜默消失。
 	used := make(map[string]bool, len(all))
+	renamedRoot := make(map[string]bool) // 已被避讓改名的根目錄項目（以 relPath 識別）
 	for _, f := range all {
 		if f.junk && realCount > 0 {
 			continue
 		}
 		if !strings.Contains(f.relPath, "/") {
-			used[strings.ToLower(f.base)] = true
+			key := strings.ToLower(f.base)
+			if used[key] {
+				// 已有同（不分大小寫）檔名：改名避讓，確保雲端不會合併丟檔
+				targetName := pickUniqueFlatName(f.relPath, f.base, used)
+				targetPath := filepath.Join(absRoot, targetName)
+				if err := os.Rename(f.absPath, targetPath); err != nil {
+					return 0, fmt.Errorf("archive: 根目錄重名避讓 %q 失敗: %w", f.base, err)
+				}
+				used[strings.ToLower(targetName)] = true
+				renamedRoot[f.relPath] = true
+				continue
+			}
+			used[key] = true
 		}
 	}
 
-	kept := 0
+	kept := len(renamedRoot) // 已避讓改名的根目錄項目同樣計入保留數
 	for _, f := range all {
 		// 若壓縮包內有實際內容檔，順手清理 macOS / Windows 系統垃圾檔
 		if f.junk && realCount > 0 {
 			_ = os.Remove(f.absPath)
 			continue
 		}
-		// 已在根目錄者原地保留
+		// 已在根目錄者原地保留（避讓改名的已在上方處理）
 		if !strings.Contains(f.relPath, "/") {
-			kept++
+			if !renamedRoot[f.relPath] {
+				kept++
+			}
 			continue
 		}
 

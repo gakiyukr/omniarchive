@@ -57,6 +57,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "event: ping\ndata: {\"ts\":%d}\n\n", time.Now().UnixMilli())
 			flusher.Flush()
 		case <-poll.C:
+			// 每次輪詢都複檢會話：只在心跳（15 秒）驗證會讓登出／撤銷後仍有
+			// 最多 15 秒可讀取新任務事件（檔名、本機與遠端路徑、錯誤訊息）。
+			if _, err := s.lookupSession(r); err != nil {
+				return
+			}
 			events, err := s.pollEvents(ctx, lastID, taskID)
 			if err != nil {
 				return

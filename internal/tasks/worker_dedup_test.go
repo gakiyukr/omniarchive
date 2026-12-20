@@ -28,9 +28,11 @@ func (f fetcherStub) DownloadMedia(ctx context.Context, info telegram.MediaInfo,
 	return os.WriteFile(partPath, []byte("downloaded-content"), 0o600)
 }
 
-// TestDedupHitAutoUploadMarksDownloaded 回歸：auto_upload 任務在身份去重
-// 命中時應標 downloaded（供上傳階段引用既有檔案），而非 skipped。
-func TestDedupHitAutoUploadMarksDownloaded(t *testing.T) {
+// TestDedupHitExtractReusesExisting 回歸：需要解壓的任務在身份去重命中時，
+// 必須引用既有實體檔並停在可續作的狀態（downloaded 或 done，視是否仍需解壓），
+// 絕不可在入隊時被 skipped(duplicate) 而讓後續階段失去輸入。
+// 帶 dest_name 的副本情境另由 TestDedupHitAutoUploadWithDestNameCopiesToDest 覆蓋。
+func TestDedupHitExtractReusesExisting(t *testing.T) {
 	svc, db := newTestEnv(t)
 	ctx := context.Background()
 
@@ -45,12 +47,14 @@ func TestDedupHitAutoUploadMarksDownloaded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create 時即帶 auto_upload：入隊去重不會 skip（否則 item 停在 skipped）
+	// Create 時即帶解壓：入隊去重不會 skip（否則 item 停在 skipped）
 	task, err := svc.Create(ctx, CreateParams{
-		Type:       TypeMediaDownload,
+		Type:       TypeArchive,
 		PeerRef:    "channel:100",
 		MessageIDs: []int64{1001},
-		Config:     Config{AutoUpload: true, TargetRemote: "R2:test"},
+		// TypeArchive+Extract 讓入隊去重保留 pending（canEnqueueSkip=false），
+		// 下載階段再命中 files 登記並標 downloaded；不設 DestName 以沿用既有實體檔。
+		Config: Config{Extract: true},
 	})
 	if err != nil {
 		t.Fatalf("Create 失敗: %v", err)
@@ -76,8 +80,8 @@ func TestDedupHitAutoUploadMarksDownloaded(t *testing.T) {
 		t.Fatalf("應有 1 個 item，得 %d", len(items))
 	}
 	it := items[0]
-	if it.Status != ItemDownloaded {
-		t.Errorf("auto_upload 去重命中應為 downloaded，得 %s（skip_reason=%s）", it.Status, it.SkipReason)
+	if it.Status != ItemDownloaded && it.Status != ItemDone {
+		t.Errorf("解壓任務去重命中應為 downloaded 或 done，得 %s（skip_reason=%s）", it.Status, it.SkipReason)
 	}
 	if it.LocalPath != existing {
 		t.Errorf("local_path 應指向既有檔案，得 %q", it.LocalPath)
