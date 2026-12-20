@@ -69,7 +69,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     title: "管理",
     items: [
-      { key: "nodes", page: "nodes", path: PAGE_PATHS.nodes, label: "子節點集群", icon: Server },
+      { key: "nodes", page: "nodes", path: PAGE_PATHS.nodes, label: "子節點集群（實驗性）", icon: Server },
       { key: "settings", page: "settings", path: PAGE_PATHS.settings, label: "設定", icon: SlidersHorizontal },
       { key: "parsers", page: "automation", path: "/automation/parsers", label: "解析器", icon: Plug, matchSub: "parsers" },
       { key: "system", page: "system", path: PAGE_PATHS.system, label: "系統", icon: Cpu },

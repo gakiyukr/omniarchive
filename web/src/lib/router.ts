@@ -39,7 +39,7 @@ export const PAGE_TITLES: Record<Page, string> = {
   uploads: "遠端儲存",
   automation: "自動化與插件",
   localfiles: "本地檔案",
-  nodes: "子節點集群",
+  nodes: "子節點集群（實驗性）",
   settings: "設定",
   system: "系統",
   logs: "日誌",

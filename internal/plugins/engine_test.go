@@ -68,10 +68,12 @@ func TestServiceCRUDAndResolveWithGHTTP(t *testing.T) {
 	}
 
 	svc := NewService(db, nil)
+	// 這組測試注入 httptest 的 HTTPClient，只能在進程內執行（子進程拿不到該 client）。
 	svc.engine = &Engine{
-		HTTPClient:   apiSrv.Client(),
-		Timeout:      3 * time.Second,
-		AllowPrivate: true,
+		HTTPClient:     apiSrv.Client(),
+		Timeout:        3 * time.Second,
+		AllowPrivate:   true,
+		disableSandbox: true,
 	}
 
 	script := `registerParser({
@@ -114,7 +116,7 @@ func TestServiceCRUDAndResolveWithGHTTP(t *testing.T) {
 }
 
 func TestEngineRejectsNullParseAndSSRF(t *testing.T) {
-	eng := &Engine{Timeout: 2 * time.Second}
+	eng := &Engine{Timeout: 2 * time.Second, disableSandbox: true}
 	ctx := context.Background()
 
 	nullScript := `registerParser({

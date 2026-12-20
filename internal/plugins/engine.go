@@ -69,6 +69,8 @@ type Engine struct {
 	Timeout       time.Duration
 	AllowPrivate  bool // 測試環境允許存取 httptest.Server
 	ProxyProvider func(ctx context.Context) string
+	// disableSandbox 僅供測試關閉子進程隔離（測試執行檔不是可重入的 CLI）。
+	disableSandbox bool
 }
 
 func (e *Engine) timeout() time.Duration {
@@ -296,7 +298,21 @@ func (e *Engine) ValidateScript(ctx context.Context, script string) (Metadata, e
 }
 
 // Execute 測試並執行單個插件對目標 URL 的匹配與解析。
+// Linux 上改以獨立子進程執行（見 executeInSandbox）：goja 沒有記憶體上限，
+// 只有在另一個進程裡跑並由核心設限，才能保證失控腳本不會拖垮主控進程。
 func (e *Engine) Execute(ctx context.Context, script, targetURL string) (*ParseResult, bool, error) {
+	if sandboxSupported() && !e.disableSandbox {
+		return e.executeInSandbox(ctx, script, targetURL, e.timeout())
+	}
+	return e.executeInProcess(ctx, script, targetURL)
+}
+
+// ExecuteInProcess 直接在本進程執行插件，僅供沙盒子進程自身使用。
+func (e *Engine) ExecuteInProcess(ctx context.Context, script, targetURL string) (*ParseResult, bool, error) {
+	return e.executeInProcess(ctx, script, targetURL)
+}
+
+func (e *Engine) executeInProcess(ctx context.Context, script, targetURL string) (*ParseResult, bool, error) {
 	lp, err := e.load(ctx, script)
 	if err != nil {
 		return nil, false, err

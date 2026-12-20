@@ -248,7 +248,12 @@ export default function NodesPage() {
       {/* 頂部標題與按鈕列 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold text-main">子節點集群</h1>
+          <h1 className="flex items-center gap-2 text-lg font-semibold text-main">
+            子節點集群
+            <span className="rounded border border-amber-500/25 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-normal text-amber-700 dark:text-amber-400">
+              實驗性
+            </span>
+          </h1>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="secondary" size="sm" onPress={() => load()}>
