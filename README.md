@@ -174,36 +174,40 @@ tg-archive run --web                   # http://127.0.0.1:8080
 ```
 
 - 預設僅監聽 `127.0.0.1`；遠端訪問請以 SSH 隧道（`ssh -L 8080:127.0.0.1:8080 vps`）或 **TLS 反向代理**（nginx/caddy，並設配置 `server.tls: true` 啟用 Cookie Secure）。
-- **首次初始化（OOBE）**：尚未設定管理員帳號時，訪問 Web 會顯示初始化頁面，由使用者自行指定使用者名稱與密碼（密碼以 PBKDF2-SHA256 加鹽雜湊存於 `settings`）。若服務將對外開放，建議先在伺服器執行 `sudo -u tg-archive tg-archive admin init` 完成設定，再開放存取，避免初始化窗口被他人搶佔。**OIDC 啟用後 OOBE 自動跳過**，SSO 登入成功即為管理員。
+- **首次初始化（OOBE）**：尚未設定管理員帳號時，訪問 Web 會顯示初始化頁面，由使用者自行指定本地管理員使用者名稱與密碼（密碼以 PBKDF2-SHA256 加鹽雜湊存於 `settings`），並可**一併勾選設定 SSO（OIDC，含測試連線按鈕）**。若服務將對外開放，建議先在伺服器執行 `sudo -u tg-archive tg-archive admin init` 完成設定，再開放存取，避免初始化窗口被他人搶佔。**OOBE 完成後端點永久廢棄（404）**，即使日後憑證雜湊被移除也不重新開放。**OIDC 已在設定檔或環境變數啟用時 OOBE 自動跳過**，SSO 登入成功即為管理員。
 - **忘記密碼**：於伺服器執行 `sudo -u tg-archive tg-archive admin reset-password`（可加 `--username` 一併改名），不需要舊密碼；服務運行中執行亦立即生效。
 - 登入限流：同 (IP, 帳號) 15 分鐘 5 次失敗即鎖定 15 分鐘（SQLite 持久化，重啟仍生效）。
 - 所有狀態變更請求經 CSRF 雙重驗證；會話以 HttpOnly Cookie 承載，登出伺服器端撤銷。
 
 #### OIDC SSO（單一登入）
 
-支援任何標準 OIDC Provider（Authentik、Keycloak、Authelia、Google 等）。兩種設定途徑，**優先級：Web 設定 > config.yaml > 環境變數**：
+支援任何標準 OIDC Provider（Authentik、Keycloak、Authelia、Google 等）。三種設定途徑，**優先級：Web 設定 > config.yaml > 環境變數**：
 
-1. **設定頁**：「設定 → 帳戶安全 → 單一登入（OIDC SSO）」填寫 Issuer / Client ID / Client Secret / Redirect URL，按「保存 SSO 設定」。**保存前後端會強制做連線測試**（discovery、issuer 相符、JWKS 可取得、client 憑證可用），失敗不寫入任何值。
-2. **config.yaml / 環境變數**（適合自動化部署）：
+1. **OOBE 頁面**：首次啟動時可在「首次設定」頁一併勾選設定 SSO（含「測試 SSO 連線」按鈕）；完成後 OOBE 端點**永久停用**（404），不再開放。
+2. **設定頁**：「設定 → 帳戶安全 → 單一登入（OIDC SSO）」填寫 Issuer / Client ID / Client Secret / Redirect URL，按「保存 SSO 設定」。**保存前後端會強制做連線測試**（discovery、issuer 相符、JWKS 可取得、client 憑證可用），失敗不寫入任何值。
+3. **config.yaml / 環境變數**（適合自動化部署），可用 `tg-archive oidc test` 測試目前生效設定：
 
 ```yaml
 auth:
+  rescue_password: ""          # 可選救援密碼（見下方）；建議改用環境變數注入
   local_login_enabled: false   # SSO 啟用後預設關閉本地密碼登入
   oidc:
     enabled: true
     issuer: https://auth.example.com/application/o/tg-archive/
     client_id: tg-archive
+    client_secret: ""          # 也可設於此（建議 0600 權限）；環境變數優先
     redirect_url: https://tg.example.com/api/auth/oidc/callback
     scopes: [openid, profile, email]
     username_claim: preferred_username
     allowed_emails: []         # 空 = 不限制；填入則僅白名單 email 可登入
 ```
 
-`client_secret` **不落 YAML**：以 `TG_ARCHIVE_OIDC_CLIENT_SECRET` 環境變數注入，或在 Web 設定（AES-256-GCM 加密存 `settings`）。其他可用環境變數：`TG_ARCHIVE_OIDC_ENABLED/ISSUER/CLIENT_ID/REDIRECT_URL/SCOPES/USERNAME_CLAIM/ALLOWED_EMAILS`、`TG_ARCHIVE_LOCAL_LOGIN_ENABLED`。
+`client_secret` 可設於 config.yaml、環境變數 `TG_ARCHIVE_OIDC_CLIENT_SECRET`，或在 Web 設定（AES-256-GCM 加密存 `settings`）。其他環境變數：`TG_ARCHIVE_OIDC_ENABLED/ISSUER/CLIENT_ID/REDIRECT_URL/SCOPES/USERNAME_CLAIM/ALLOWED_EMAILS`、`TG_ARCHIVE_LOCAL_LOGIN_ENABLED`、`TG_ARCHIVE_RESCUE_PASSWORD`。
 
 - **IdP 端必須先註冊 Redirect URL**（`https://<你的網域>/api/auth/oidc/callback`）。保存設定時無法驗證這一項，第一次登入才會發現。
 - 登入流程：Authorization Code + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽、iss/aud/exp/nonce 全部比對。
 - **救援路徑**：若 IdP 設定錯誤導致無法登入，把 `auth.local_login_enabled` 設回 `true`（config 或 `TG_ARCHIVE_LOCAL_LOGIN_ENABLED=true`）重啟服務，即可用本地密碼登入；`admin reset-password` 仍可重設密碼。OIDC 未啟用時本地登入一律可用（不會被鎖死）。
+- **救援密碼**：設定 `auth.rescue_password` 或 `TG_ARCHIVE_RESCUE_PASSWORD` 後，**每次啟動都會確保本地管理員密碼等於此值**（未初始化時直接初始化；與目前密碼不同則覆寫）。用途：SSO 失效時即使忘了本地密碼，只要設定檔或環境變數有救援密碼，重啟後即可登入。注意：啟用後 Web「修改密碼」的變更會在下次重啟被救援密碼覆蓋，且設定救援密碼會讓 OOBE 直接視為已初始化（OOBE 端點不開放）。
 - 「設定 → 帳戶安全」會顯示目前登入方式（本地密碼或 SSO email）。
 
 **頁面職責**（避免功能散落）：
@@ -371,8 +375,8 @@ pending → downloading → downloaded → extracting → extracted → uploadin
 | master.key | session 與密碼庫的加密根金鑰（0600）；遺失 = session/密碼庫不可解密 |
 | API Hash / 密碼 | 環境變數注入，不入配置檔與日誌 |
 | Web 認證 | HttpOnly Cookie + SameSite=Strict + CSRF 雙重驗證 + 登入限流（反代採 XFF 最右 IP、鎖定不刷新視窗、定期清理過期嘗試）；`PUT /api/settings` 鍵白名單與型別校驗；預設僅 127.0.0.1 |
-| OIDC SSO | 授權碼 + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽與 iss/aud/exp/nonce 全比對；client secret 僅經環境變數或 Web 設定（AES-256-GCM 加密存 `settings`）提供，不落 YAML、不回傳前端；保存設定前強制連線測試（discovery/JWKS/client 認證），失敗不寫入；可選 email 白名單 |
-| 管理員帳號 | 首次訪問以 OOBE 設定，或於伺服器執行 `tg-archive admin init`；密碼僅以 PBKDF2-SHA256（600k 迭代、隨機鹽）雜湊存於 `settings`，資料庫外洩無法還原。不讀取 `TG_ARCHIVE_ADMIN_PASSWORD` 或任何密碼檔。可於「設定 → 帳戶安全」修改（需驗證當前密碼，失敗計入登入限流）；修改或 `admin reset-password` 後撤銷其他裝置會話、保留當前，並寫入審計事件。OIDC 啟用後本地登入預設關閉，可經 config/env 重新開啟作為救援入口 |
+| OIDC SSO | 授權碼 + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽與 iss/aud/exp/nonce 全比對；client secret 可設於 config.yaml（建議 0600）、環境變數或 Web 設定（AES-256-GCM 加密存 `settings`），不回傳前端；OOBE、設定頁與 `tg-archive oidc test` 皆提供連線測試（discovery/JWKS/client 認證），保存失敗不寫入；可選 email 白名單 |
+| 管理員帳號 | 首次訪問以 OOBE 設定（可一併設定 SSO），或於伺服器執行 `tg-archive admin init`；**OOBE 完成後端點永久廢棄（404，含 `auth.setup_completed` 旗標）**。密碼僅以 PBKDF2-SHA256（600k 迭代、隨機鹽）雜湊存於 `settings`，資料庫外洩無法還原。不讀取 `TG_ARCHIVE_ADMIN_PASSWORD` 或任何密碼檔；可選 `auth.rescue_password` / `TG_ARCHIVE_RESCUE_PASSWORD` 宣告救援密碼（每次啟動同步）。可於「設定 → 帳戶安全」修改（需驗證當前密碼，失敗計入登入限流）；修改或 `admin reset-password` 後撤銷其他裝置會話、保留當前，並寫入審計事件。OIDC 啟用後本地登入預設關閉，可經設定檔或環境變數重新開啟作為救援入口 |
 | 壓縮包 | Magic Bytes 驗證 + Zip Slip 預檢 + 解壓限額 + symlink 拒絕 + 獨立目錄 |
 | rclone | `user_config` 寫入採 0600 原子替換 + `.bak` 自動備份 + INI 注入與加密檔防護；敏感鍵列表脫敏且不入審計事件；密碼經 `rclone obscure -` stdin 混淆 |
 | 本地檔案清理 | 預設只刪 `upload_status=uploaded` 檔案（未上傳需顯式雙重確認）；路徑須落於允許目錄且驗證父目錄非符號連結逃逸；進行中任務引用中檔案禁止刪除；支援 dry-run 預覽 |

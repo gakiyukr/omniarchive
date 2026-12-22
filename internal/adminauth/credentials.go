@@ -251,5 +251,24 @@ func SetUsername(ctx context.Context, db *database.DB, username string) error {
 	return nil
 }
 
+// EnsureRescuePassword 確保本地管理員憑證等於宣告的救援密碼（config / env）。
+// 未初始化時直接初始化；已初始化且使用者名稱與密碼皆相符時不動作（避免每次
+// 啟動重算雜湊），否則覆寫——語義與 admin reset-password 相同，不需要舊密碼。
+// 呼叫端負責只在救援密碼非空時呼叫。
+func EnsureRescuePassword(ctx context.Context, db *database.DB, username, password string) error {
+	username = strings.TrimSpace(username)
+	password = strings.TrimSpace(password)
+	if err := ValidateUsername(username); err != nil {
+		return err
+	}
+	if err := ValidatePassword(password); err != nil {
+		return err
+	}
+	if Initialized(ctx, db) && Username(ctx, db) == username && Verify(ctx, db, password) {
+		return nil
+	}
+	return SetCredentials(ctx, db, username, password)
+}
+
 // nowMillis 回傳 UTC 毫秒時間戳，與 settings 表的 updated_at 慣例一致。
 func nowMillis() int64 { return time.Now().UnixMilli() }

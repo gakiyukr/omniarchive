@@ -352,30 +352,43 @@ func TestOIDCSettingsPutRequiresPassingTest(t *testing.T) {
 	}
 }
 
-// status 端點公開回報登入方式；setup/status 帶 oidc_enabled。
+// status 端點公開回報登入方式；未初始化時 setup/status 帶 oidc_enabled。
 func TestOIDCStatusEndpoints(t *testing.T) {
 	srv, _ := newTestServerForAuth(t)
 	idp := newTestIdP(t)
 	enableOIDC(t, srv, idp)
-	h := srv.Handler()
 
-	for path, key := range map[string]string{
-		"/api/auth/oidc/status": "local_login_enabled",
-		"/api/setup/status":     "oidc_enabled",
-	} {
-		req := httptest.NewRequest("GET", path, nil)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
-			t.Fatalf("%s 應回 200，得 %d", path, w.Code)
-		}
-		var body map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := body[key]; !ok {
-			t.Fatalf("%s 回應缺少 %q：%s", path, key, w.Body.String())
-		}
+	req := httptest.NewRequest("GET", "/api/auth/oidc/status", nil)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/api/auth/oidc/status 應回 200，得 %d", w.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["local_login_enabled"]; !ok {
+		t.Fatalf("回應缺少 local_login_enabled：%s", w.Body.String())
+	}
+
+	// setup/status 僅在 OOBE 開放時提供（未初始化）；已初始化後永久 404
+	setupReq := httptest.NewRequest("GET", "/api/setup/status", nil)
+	setupW := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(setupW, setupReq)
+	if setupW.Code != http.StatusNotFound {
+		t.Fatalf("已初始化後 setup/status 應回 404，得 %d", setupW.Code)
+	}
+
+	// OIDC 已啟用（設定檔或環境變數）但本地尚未初始化時：
+	// SSO 登入即為管理員，OOBE 視為已廢棄（404），前端改顯示 SSO 登入頁
+	unsrv, _ := newUninitializedServer(t)
+	enableOIDC(t, unsrv, idp)
+	req2 := httptest.NewRequest("GET", "/api/setup/status", nil)
+	w2 := httptest.NewRecorder()
+	unsrv.Handler().ServeHTTP(w2, req2)
+	if w2.Code != http.StatusNotFound {
+		t.Fatalf("OIDC 已啟用時 setup/status 應回 404，得 %d", w2.Code)
 	}
 }
 

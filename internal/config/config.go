@@ -46,6 +46,7 @@ const (
 	envOIDCClaim        = envPrefix + "OIDC_USERNAME_CLAIM"
 	envOIDCAllowed      = envPrefix + "OIDC_ALLOWED_EMAILS"
 	envLocalLogin       = envPrefix + "LOCAL_LOGIN_ENABLED"
+	envRescuePassword   = envPrefix + "RESCUE_PASSWORD"
 )
 
 // 上傳配置模式；對應架構文件 §7.5 的 rclone 雙模式設計。
@@ -84,6 +85,9 @@ type ServerConfig struct {
 type AuthConfig struct {
 	// Username 僅作為尚未初始化（OOBE）時的建議值；初始化後以 settings 表為準。
 	Username string `yaml:"username"`
+	// RescuePassword 為宣告式救援密碼：設定後每次啟動會確保本地管理員密碼為此值，
+	// 用於 SSO 失效時以本地密碼登入；建議以環境變數 TG_ARCHIVE_RESCUE_PASSWORD 注入。
+	RescuePassword string `yaml:"rescue_password"`
 	// LocalLoginEnabled 控制是否允許本地管理員密碼登入；未配置 OIDC 時一律視為啟用。
 	LocalLoginEnabled bool       `yaml:"local_login_enabled"`
 	OIDC              OIDCConfig `yaml:"oidc"`
@@ -94,12 +98,13 @@ type AuthConfig struct {
 }
 
 // OIDCConfig 定義 SSO（OpenID Connect）認證參數。
-// ClientSecret 不落 YAML：僅經 TG_ARCHIVE_OIDC_CLIENT_SECRET 或 Web 設定（AES-GCM 加密）提供。
+// ClientSecret 可設於配置檔（建議 0600 權限）、環境變數 TG_ARCHIVE_OIDC_CLIENT_SECRET，
+// 或在 Web 設定頁保存（AES-256-GCM 加密存於 settings，優先於此處）。
 type OIDCConfig struct {
 	Enabled       bool     `yaml:"enabled"`
 	Issuer        string   `yaml:"issuer"`
 	ClientID      string   `yaml:"client_id"`
-	ClientSecret  string   `yaml:"-"`
+	ClientSecret  string   `yaml:"client_secret"`
 	RedirectURL   string   `yaml:"redirect_url"`
 	Scopes        []string `yaml:"scopes"`
 	UsernameClaim string   `yaml:"username_claim"`
@@ -328,7 +333,7 @@ func applyEnv(c *Config) {
 	setInt(envDownloadWorkers, &c.Limits.DownloadWorkers)
 	setInt(envUploadWorkers, &c.Limits.UploadWorkers)
 
-	// OIDC / 本地登入開關（secret 僅能由此或 Web 設定提供）
+	// OIDC / 本地登入開關（secret 可由環境變數或 Web 設定覆蓋配置檔）
 	setBool(envOIDCEnabled, &c.Auth.OIDC.Enabled)
 	setStr(envOIDCIssuer, &c.Auth.OIDC.Issuer)
 	setStr(envOIDCClientID, &c.Auth.OIDC.ClientID)
@@ -338,6 +343,7 @@ func applyEnv(c *Config) {
 	setList(envOIDCScopes, &c.Auth.OIDC.Scopes)
 	setList(envOIDCAllowed, &c.Auth.OIDC.AllowedEmails)
 	setBool(envLocalLogin, &c.Auth.LocalLoginEnabled)
+	setStr(envRescuePassword, &c.Auth.RescuePassword)
 }
 
 // Normalize 派生路徑並驗證關鍵欄位；Load 內部已自動呼叫。
@@ -464,6 +470,8 @@ func ExampleYAML() string {
 #
 # Web 管理員帳號在首次啟動後於 Web 介面（OOBE）設定，或於伺服器上以
 # tg-archive admin init 設定；不讀取任何環境變數或密碼檔。
+# 若需要在配置檔宣告救援密碼（例如 SSO 失效時），可設 auth.rescue_password
+# 或 TG_ARCHIVE_RESCUE_PASSWORD；設定後每次啟動都會確保本地密碼為此值。
 
 server:
   # 預設僅監聽本機回環；對外提供服務時請以 TLS 反向代理轉發
@@ -474,13 +482,19 @@ server:
 auth:
   # 本地管理員帳號（OOBE 或 tg-archive admin init 設定）；OIDC 啟用時作為救援入口
   username: admin
+  # 救援密碼（可選）：設定後每次啟動會確保本地管理員密碼等於此值，
+  # 用於 SSO 失效時以本地密碼登入；建議改用 TG_ARCHIVE_RESCUE_PASSWORD 注入。
+  # rescue_password: ""
   # 是否允許本地密碼登入；未配置 OIDC 時一律視為啟用（否則無法登入）
   local_login_enabled: false
-  # SSO（OpenID Connect）；client_secret 僅經 TG_ARCHIVE_OIDC_CLIENT_SECRET 或 Web 設定提供
+  # SSO（OpenID Connect）。client_secret 可設於此處（建議 0600 權限），
+  # 或經 TG_ARCHIVE_OIDC_CLIENT_SECRET 環境變數，或在 Web「設定 → 帳戶安全」填寫
+  #（Web 保存值以 AES-256-GCM 加密存於 settings，優先於本檔）。
   oidc:
     enabled: false
     issuer: https://auth.example.com/application/o/tg-archive/
     client_id: tg-archive
+    client_secret: ""
     redirect_url: https://tg.example.com/api/auth/oidc/callback
     scopes: [openid, profile, email]
     username_claim: preferred_username

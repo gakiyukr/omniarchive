@@ -6,12 +6,15 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/adminauth"
 	"github.com/gakiyukr/tg-archive/internal/bot"
 	"github.com/gakiyukr/tg-archive/internal/config"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
@@ -142,6 +145,17 @@ func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySi
 	if err := s.prepareSchema(); err != nil {
 		return nil, err
 	}
+	// 宣告式救援密碼（config / env）：每次啟動確保本地管理員密碼等於此值，
+	// 供 SSO 失效時以本地密碼登入。格式錯誤時啟動失敗（fail fast）。
+	if pw := strings.TrimSpace(cfg.Auth.RescuePassword); pw != "" {
+		username := strings.TrimSpace(cfg.Auth.Username)
+		if username == "" {
+			username = "admin"
+		}
+		if err := adminauth.EnsureRescuePassword(context.Background(), db, username, pw); err != nil {
+			return nil, fmt.Errorf("server: 套用救援密碼失敗: %w", err)
+		}
+	}
 	return s, nil
 }
 
@@ -250,9 +264,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/channel-scans/{id}/cancel", s.requireAuthCSRF(s.handleChannelScanCancel))
 	mux.Handle("POST /api/channel-scans/{id}/task", s.requireAuthCSRF(s.handleChannelScanTask))
 
-	// 首次初始化（OOBE）：公開端點，僅在尚未設定管理員憑證時可用
+	// 首次初始化（OOBE）：公開端點，僅在尚未設定管理員憑證時可用；
+	// 完成後端點永久廢棄（404）
 	mux.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
 	mux.HandleFunc("POST /api/setup", s.handleSetup)
+	mux.HandleFunc("POST /api/setup/oidc/test", s.handleSetupOIDCTest)
 
 	// 認證
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)

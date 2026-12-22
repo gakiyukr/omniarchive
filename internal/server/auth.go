@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gakiyukr/tg-archive/internal/adminauth"
+	"github.com/gakiyukr/tg-archive/internal/oidc"
 )
 
 // sessionRecord 為會話的資料庫表示（token 只存 SHA-256 雜湊）。
@@ -412,25 +413,49 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 // setupLimiter 限制未初始化期間 OOBE 端點的單 IP 請求頻率。
 var setupLimiter = &ipWindowLimiter{counts: make(map[string][]int64)}
 
+// setupCompletedSetting 為 OOBE 完成旗標：一旦寫入 true，OOBE 端點永久廢棄，
+// 即使本地憑證雜湊日後被移除也不重新開放（避免 OOBE 成為永久攻擊面）。
+const setupCompletedSetting = "auth.setup_completed"
+
+// setupOpen 回報 OOBE 端點是否仍開放：僅在尚未初始化、OIDC 未啟用
+// 且未完成過 OOBE 時開放。OIDC 已啟用時 SSO 登入即為管理員，OOBE 視為已廢棄。
+func (s *Server) setupOpen(ctx context.Context) bool {
+	if adminauth.Initialized(ctx, s.db) {
+		return false
+	}
+	if s.oidcConfig(ctx).Enabled {
+		return false
+	}
+	return !strings.EqualFold(s.settingString(ctx, setupCompletedSetting), "true")
+}
+
 // handleSetupStatus 回報是否已完成管理員初始化（公開端點；前端據此顯示 OOBE）。
 // OIDC 已啟用時前端跳過 OOBE（本地憑證可在需要救援時再由 CLI 設定）。
+// OOBE 完成後端點永久廢棄（404）；前端將 404 視為已初始化。
 // 只暴露布林與建議使用者名稱，不洩露任何憑證狀態細節。
 func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if !s.setupOpen(ctx) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "OOBE 端點已停用")
+		return
+	}
 	suggested := strings.TrimSpace(s.cfg.Auth.Username)
 	if suggested == "" {
 		suggested = "admin"
 	}
-	oidcEnabled := s.oidcConfig(r.Context()).Enabled
+	oidcCfg := s.oidcConfig(ctx)
 	writeJSON(w, map[string]any{
-		"initialized":        adminauth.Initialized(r.Context(), s.db),
-		"suggested_username": suggested,
-		"oidc_enabled":       oidcEnabled,
+		"initialized":         false,
+		"suggested_username":  suggested,
+		"oidc_enabled":        oidcCfg.Enabled,
+		"local_login_enabled": s.localLoginEnabledFor(ctx, oidcCfg),
 	})
 }
 
-// handleSetup 完成首次初始化：設定管理員使用者名稱與密碼，並直接建立會話，
-// 讓使用者完成 OOBE 後無需再登入一次。僅在未初始化時可用——已初始化一律 409，
-// 避免被用來覆寫憑證；重設需在伺服器上執行 `tg-archive admin reset-password`。
+// handleSetup 完成首次初始化：設定管理員使用者名稱與密碼（可選一併設定 SSO），
+// 並直接建立會話，讓使用者完成 OOBE 後無需再登入一次。
+// 僅在未初始化時可用；完成後 OOBE 端點永久廢棄（404），重設需在伺服器上執行
+// `tg-archive admin reset-password`。
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	if !setupLimiter.allow(ip) {
@@ -438,25 +463,73 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if !s.setupOpen(ctx) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "OOBE 端點已停用")
+		return
+	}
 	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username string               `json:"username"`
+		Password string               `json:"password"`
+		OIDC     *oidcSettingsRequest `json:"oidc"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
 		return
 	}
+
+	// OOBE 可選一併設定 SSO：先驗證並測試連線，失敗不初始化任何憑證
+	var oidcCfg oidc.Config
+	if req.OIDC != nil {
+		cfg, err := s.oidcRequestConfig(ctx, *req.OIDC)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+			return
+		}
+		if cfg.Enabled {
+			if _, terr := oidc.TestConnection(ctx, cfg, oidcClient); terr != nil {
+				writeError(w, http.StatusBadRequest, "OIDC_TEST_FAILED",
+					"未完成初始化：SSO 連線測試失敗 — "+terr.Error())
+				return
+			}
+		}
+		oidcCfg = cfg
+	}
+
 	if err := adminauth.Initialize(ctx, s.db, req.Username, req.Password); err != nil {
 		switch {
 		case errors.Is(err, adminauth.ErrAlreadyInitialized):
-			writeError(w, http.StatusConflict, "ALREADY_INITIALIZED",
-				"管理員憑證已完成初始化；如需重設請於伺服器執行 tg-archive admin reset-password")
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "OOBE 端點已停用")
 		case errors.Is(err, adminauth.ErrInvalidCredentials):
 			writeError(w, http.StatusBadRequest, "INVALID", strings.TrimPrefix(err.Error(), "adminauth: "))
 		default:
 			writeError(w, http.StatusInternalServerError, "INTERNAL", "初始化失敗")
 		}
 		return
+	}
+
+	// 可選 SSO 設定：初始化成功後寫入（與 Web 設定頁共用同一保存函式）
+	if req.OIDC != nil {
+		if err := s.persistOIDCSettings(ctx, oidcCfg, req.OIDC.LocalLoginEnabled, req.OIDC.ClientSecret); err != nil {
+			s.log.Warn("OOBE 寫入 OIDC 設定失敗", "error", err)
+			writeError(w, http.StatusInternalServerError, "INTERNAL", "寫入 SSO 設定失敗")
+			return
+		}
+		s.invalidateOIDCProvider()
+		payload, _ := json.Marshal(map[string]any{
+			"enabled": oidcCfg.Enabled, "issuer": oidcCfg.Issuer, "client_id": oidcCfg.ClientID,
+			"local_login_enabled": req.OIDC.LocalLoginEnabled, "ip": ip, "source": "oobe",
+		})
+		_, _ = s.db.ExecContext(ctx,
+			`INSERT INTO events (ts, level, task_id, type, payload) VALUES (?, 'warn', NULL, 'auth_oidc_config_changed', ?)`,
+			time.Now().UnixMilli(), string(payload))
+	}
+
+	// 永久廢棄 OOBE：寫入完成旗標（即使日後本地憑證被移除也不重新開放）
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		setupCompletedSetting, mustJSONString("true"), time.Now().UnixMilli()); err != nil {
+		s.log.Warn("寫入 OOBE 完成旗標失敗", "error", err)
 	}
 
 	token, csrf, err := s.createSession(ip, "local", strings.TrimSpace(req.Username), "")
@@ -466,7 +539,8 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, ptrCookie(s.sessionCookieValue(token)))
 	http.SetCookie(w, ptrCookie(s.csrfCookieValue(csrf)))
-	s.log.Warn("管理員憑證已完成初始化（OOBE）", "username", strings.TrimSpace(req.Username), "ip", ip)
+	s.log.Warn("管理員憑證已完成初始化（OOBE）", "username", strings.TrimSpace(req.Username),
+		"oidc_enabled", oidcCfg.Enabled, "ip", ip)
 	writeJSON(w, map[string]any{
 		"ok":          true,
 		"username":    strings.TrimSpace(req.Username),
@@ -474,6 +548,41 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		"expires_in":  s.cfg.Auth.SessionMaxHours * 3600,
 		"csrf_cookie": csrfCookie,
 	})
+}
+
+// handleSetupOIDCTest 在 OOBE 期間以表單值（未保存）測試 OIDC 設定。
+// 公開端點，僅未初始化且 OOBE 仍開放時可用；與 setup 共用 setupLimiter 限流。
+func (s *Server) handleSetupOIDCTest(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	if !setupLimiter.allow(ip) {
+		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "請求過於頻繁，請稍後再試")
+		return
+	}
+	ctx := r.Context()
+	if !s.setupOpen(ctx) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "OOBE 端點已停用")
+		return
+	}
+	var req oidcSettingsRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+	cfg, err := s.oidcRequestConfig(ctx, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
+		return
+	}
+	if !cfg.Enabled {
+		writeError(w, http.StatusBadRequest, "INVALID", "請先勾選啟用 SSO 再測試連線")
+		return
+	}
+	res, err := oidc.TestConnection(ctx, cfg, oidcClient)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "OIDC_TEST_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "result": res})
 }
 
 // constantTimeEqual 恆定時間字串比對（防時序側信道）。

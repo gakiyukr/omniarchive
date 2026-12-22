@@ -281,6 +281,62 @@ func (s *Server) handleOIDCSettingsTest(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, map[string]any{"ok": true, "result": res})
 }
 
+// persistOIDCSettings 在單一事務中寫入 OIDC 設定（Web 設定頁與 OOBE 共用）。
+// secret 為空代表沿用既有值；提供新值時以 AES-256-GCM 加密存於 client_secret_enc。
+func (s *Server) persistOIDCSettings(ctx context.Context, cfg oidc.Config, localLoginEnabled bool, secret string) error {
+	now := time.Now().UnixMilli()
+	return s.db.WithTx(func(tx *sql.Tx) error {
+		put := func(key, value string) error {
+			_, err := tx.ExecContext(ctx,
+				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+				key, value, now)
+			return err
+		}
+		boolJSON := func(b bool) string {
+			if b {
+				return "true"
+			}
+			return "false"
+		}
+		values := map[string]string{
+			settingOIDCEnabled:       boolJSON(cfg.Enabled),
+			settingOIDCIssuer:        cfg.Issuer,
+			settingOIDCClientID:      cfg.ClientID,
+			settingOIDCRedirectURL:   cfg.RedirectURL,
+			settingOIDCUsernameClaim: cfg.UsernameClaim,
+			settingLocalLogin:        boolJSON(localLoginEnabled),
+		}
+		scopesJSON, _ := json.Marshal(cfg.Scopes)
+		values[settingOIDCScopes] = string(scopesJSON)
+		emailsJSON, _ := json.Marshal(cfg.AllowedEmails)
+		values[settingOIDCAllowedEmails] = string(emailsJSON)
+		for k, v := range values {
+			if err := put(k, mustJSONString(v)); err != nil {
+				return err
+			}
+		}
+		if secret = strings.TrimSpace(secret); secret != "" {
+			enc, err := crypt.EncryptBase64(s.key, []byte(secret))
+			if err != nil {
+				return err
+			}
+			if err := put(settingOIDCClientSecret, mustJSONString(enc)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// invalidateOIDCProvider 讓設定變更後舊 Provider（含 discovery 快取）失效。
+func (s *Server) invalidateOIDCProvider() {
+	s.oidcMu.Lock()
+	s.oidcCached = nil
+	s.oidcCachedKey = ""
+	s.oidcMu.Unlock()
+}
+
 // handleOIDCSettingsPut 保存 OIDC 設定：啟用時必須先通過連線測試，
 // 測試失敗不寫入任何值，避免把可用環境鎖死。
 func (s *Server) handleOIDCSettingsPut(w http.ResponseWriter, r *http.Request) {
@@ -306,59 +362,11 @@ func (s *Server) handleOIDCSettingsPut(w http.ResponseWriter, r *http.Request) {
 		testResult = res
 	}
 
-	now := time.Now().UnixMilli()
-	if err := s.db.WithTx(func(tx *sql.Tx) error {
-		put := func(key, value string) error {
-			_, err := tx.ExecContext(ctx,
-				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-				key, value, now)
-			return err
-		}
-		boolJSON := func(b bool) string {
-			if b {
-				return "true"
-			}
-			return "false"
-		}
-		values := map[string]string{
-			settingOIDCEnabled:       boolJSON(cfg.Enabled),
-			settingOIDCIssuer:        cfg.Issuer,
-			settingOIDCClientID:      cfg.ClientID,
-			settingOIDCRedirectURL:   cfg.RedirectURL,
-			settingOIDCUsernameClaim: cfg.UsernameClaim,
-			settingLocalLogin:        boolJSON(req.LocalLoginEnabled),
-		}
-		scopesJSON, _ := json.Marshal(cfg.Scopes)
-		values[settingOIDCScopes] = string(scopesJSON)
-		emailsJSON, _ := json.Marshal(cfg.AllowedEmails)
-		values[settingOIDCAllowedEmails] = string(emailsJSON)
-		for k, v := range values {
-			if err := put(k, mustJSONString(v)); err != nil {
-				return err
-			}
-		}
-		// secret 只在提供了新值時寫入；留空代表沿用
-		if secret := strings.TrimSpace(req.ClientSecret); secret != "" {
-			enc, err := crypt.EncryptBase64(s.key, []byte(secret))
-			if err != nil {
-				return err
-			}
-			if err := put(settingOIDCClientSecret, mustJSONString(enc)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
+	if err := s.persistOIDCSettings(ctx, cfg, req.LocalLoginEnabled, req.ClientSecret); err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "保存 OIDC 設定失敗")
 		return
 	}
-
-	// 設定變更後舊 Provider（含 discovery 快取）失效
-	s.oidcMu.Lock()
-	s.oidcCached = nil
-	s.oidcCachedKey = ""
-	s.oidcMu.Unlock()
+	s.invalidateOIDCProvider()
 
 	payload, _ := json.Marshal(map[string]any{
 		"enabled": cfg.Enabled, "issuer": cfg.Issuer, "client_id": cfg.ClientID,

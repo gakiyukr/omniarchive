@@ -22,16 +22,20 @@ auth:
   idle_max_minutes: 60
   max_login_failures: 5
   lockout_minutes: 15
+  # 救援密碼（可選）：設定後每次啟動會確保本地管理員密碼等於此值，
+  # 用於 SSO 失效時以本地密碼登入；建議改用 TG_ARCHIVE_RESCUE_PASSWORD 注入。
+  # rescue_password: ""
   # 是否允許本地管理員密碼登入（救援入口）。未配置 OIDC 時一律視為啟用，
   # 否則將完全無法登入；OIDC 啟用後預設關閉。
   local_login_enabled: false
-  # SSO（OpenID Connect）。client_secret 不落 YAML：以
-  # TG_ARCHIVE_OIDC_CLIENT_SECRET 環境變數注入，或在 Web「設定 → 帳戶安全」填寫
-  #（AES-256-GCM 加密存於 settings，優先於此處設定）。
+  # SSO（OpenID Connect）。client_secret 可設於此（建議 0600 權限）、
+  # 經 TG_ARCHIVE_OIDC_CLIENT_SECRET 環境變數，或在 Web「設定 → 帳戶安全」填寫
+  #（Web 保存值以 AES-256-GCM 加密存於 settings，優先於此處設定）。
   oidc:
     enabled: false
     issuer: https://auth.example.com/application/o/tg-archive/
     client_id: tg-archive
+    client_secret: ""
     # 必須在 IdP 端註冊此回呼位址
     redirect_url: https://tg.example.com/api/auth/oidc/callback
     scopes: [openid, profile, email]

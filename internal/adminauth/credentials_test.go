@@ -171,3 +171,34 @@ func writeSettingForTest(ctx context.Context, db *database.DB, hash string) erro
 		SettingHash, `"`+hash+`"`)
 	return err
 }
+
+// EnsureRescuePassword：未初始化時初始化；相同時不重算；不同時覆寫；
+// 格式錯誤時回錯且不改動既有憑證。
+func TestEnsureRescuePassword(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	if err := EnsureRescuePassword(ctx, db, "admin", "rescue-password-1"); err != nil {
+		t.Fatalf("未初始化時應成功: %v", err)
+	}
+	if !Initialized(ctx, db) || !Verify(ctx, db, "rescue-password-1") {
+		t.Fatal("應已初始化且密碼為救援密碼")
+	}
+
+	if err := SetCredentials(ctx, db, "admin", "web-changed-password-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureRescuePassword(ctx, db, "admin", "rescue-password-1"); err != nil {
+		t.Fatalf("覆寫應成功: %v", err)
+	}
+	if !Verify(ctx, db, "rescue-password-1") || Verify(ctx, db, "web-changed-password-1") {
+		t.Fatal("應還原為救援密碼")
+	}
+
+	if err := EnsureRescuePassword(ctx, db, "admin", "short"); err == nil {
+		t.Fatal("過短密碼應回錯")
+	}
+	if !Verify(ctx, db, "rescue-password-1") {
+		t.Fatal("格式錯誤不得改動既有憑證")
+	}
+}

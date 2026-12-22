@@ -33,7 +33,7 @@ var (
 	ErrEmailNotAllowed = errors.New("oidc: 此帳號未被允許登入")
 )
 
-// Config 為執行期的 OIDC 設定（已由呼叫端合併 settings/config/env 並正規化）。
+// Config 為執行期的 OIDC 設定（已由呼叫端合併 settings/env 並正規化）。
 type Config struct {
 	Enabled       bool
 	Issuer        string

@@ -114,12 +114,16 @@ func TestSetupCreatesAdminAndSession(t *testing.T) {
 	if w, _ := loginAs(t, h, "ops-admin", "first-setup-password-1"); w.Code != http.StatusOK {
 		t.Fatalf("初始化後應可登入，得 %d（%s）", w.Code, w.Body.String())
 	}
-	if initialized, _ := setupStatus(t, h); !initialized {
-		t.Fatal("status 應轉為已初始化")
+	// OOBE 完成後端點永久廢棄：status 應回 404
+	req := httptest.NewRequest("GET", "/api/setup/status", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("OOBE 完成後 setup/status 應回 404，得 %d", rec.Code)
 	}
 }
 
-// 已初始化後再次 POST 應回 409，不得覆寫憑證。
+// 已初始化後再次 POST 應回 404（端點永久廢棄），不得覆寫憑證。
 func TestSetupRejectedAfterInitialization(t *testing.T) {
 	srv, _ := newInitializedServerForSetup(t)
 	h := srv.Handler()
@@ -129,8 +133,8 @@ func TestSetupRejectedAfterInitialization(t *testing.T) {
 	}
 
 	rec := postSetup(t, h, "attacker", "takeover-password-1")
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("已初始化後 setup 應回 409，得 %d（%s）", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("已初始化後 setup 應回 404，得 %d（%s）", rec.Code, rec.Body.String())
 	}
 	// 原憑證不受影響
 	if w, _ := loginAs(t, h, "admin", "secret-password"); w.Code != http.StatusOK {

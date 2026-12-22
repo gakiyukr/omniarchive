@@ -41,10 +41,12 @@ if [[ ! -f "$CONF_DIR/env" ]]; then
 # 敏感憑證（0600）。於 https://my.telegram.org/apps 申請：
 TG_ARCHIVE_API_ID=
 TG_ARCHIVE_API_HASH=
-# OIDC SSO（可選）：client secret 只經此注入或 Web「設定 → 帳戶安全」保存
+# OIDC SSO（可選）：client secret 可經此注入、config.yaml 或 Web「設定 → 帳戶安全」保存
 # TG_ARCHIVE_OIDC_CLIENT_SECRET=
 # 忘記 SSO 或 IdP 設定錯誤時的救援入口（重啟後可用本地密碼登入）
 # TG_ARCHIVE_LOCAL_LOGIN_ENABLED=true
+# 宣告式救援密碼：每次啟動確保本地管理員密碼等於此值
+# TG_ARCHIVE_RESCUE_PASSWORD=
 # Web 管理員帳號在首次訪問 Web 介面（OOBE）時設定，或於伺服器執行：
 #   sudo -u tg-archive tg-archive admin init
 EOF
