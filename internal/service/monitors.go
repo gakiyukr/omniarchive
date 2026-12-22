@@ -848,31 +848,10 @@ func normalizeRemoteSpec(raw string) string {
 	return s
 }
 
+// saveMonitorMessages 將掃描結果落庫；與頻道歷史掃描共用同一份 upsert 邏輯，
+// 確保兩條路徑寫出的 messages 欄位完全一致。
 func (s *MonitorService) saveMonitorMessages(ctx context.Context, peer telegram.PeerRef, rows []telegram.MessageRow) error {
-	now := time.Now().UnixMilli()
-	return s.db.WithTx(func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `INSERT INTO messages
-			(peer_type, peer_id, message_id, date, text, media_type, file_name, file_size, mime_type, media_key, media_group_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(peer_type, peer_id, message_id) DO UPDATE SET
-				date = excluded.date, text = excluded.text,
-				media_type = excluded.media_type, file_name = excluded.file_name,
-				file_size = excluded.file_size, mime_type = excluded.mime_type,
-				media_key = excluded.media_key, media_group_id = excluded.media_group_id`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, r := range rows {
-			if _, err := stmt.ExecContext(ctx,
-				string(peer.Type), peer.ID, r.MessageID, r.Date, r.Text,
-				r.MediaType, r.FileName, r.FileSize, r.MimeType, r.MediaKey, r.MediaGroupID, now,
-			); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return saveMessageRows(ctx, s.db, peer, rows)
 }
 
 func (s *MonitorService) defaultRemoteTarget(ctx context.Context) string {

@@ -14,6 +14,7 @@
 | 檔名模板與衝突策略 | 自訂檔名模板（`{date}`/`{time}`/`{msg_id}`/`{name}`/`{ext}`/`{caption}`）與三種衝突策略（`rename` / `overwrite` / `skip`） |
 | 連結下載 | 貼 `t.me/...` 連結即解析（公開 username 經 resolveUsername、私有 `c/<id>` 直查）；解析後由使用者**手動勾選**下載範圍：訊息媒體 / 評論區 / 訊息＋評論區（**單一任務**混合兩個 peer，產物落同一資料夾） / 壓縮文件（下載後解壓），程式不自行判斷；**轉發消息**顯示 fwd 溯源並可**反查原消息與原帖評論區**（原頻道可達時）；**相冊組**自動探測整組消息 ID 支援下載整組 |
 | 外部下載源 | 內建 **yt-dlp**（含安全旗標黑名單與多代理自動輪換）、**安全 HTTP 直鏈**（SSRF 防護 + `.part` Range 續傳）與 **Aria2 JSON-RPC**（支援磁力連結與直鏈），並無縫銜接解壓與 Rclone 上傳 |
+| 頻道歷史下載 | 從頻道**最新一則往舊掃描**，收集圖片與視頻（含 GIF／圓形影片），直到指定日期、指定訊息 ID 或頻道最早一則，再建立下載任務；終點必須明確指定（防誤觸全量），收集上限預設 10000；CLI `channel download` 與 Web「新增任務 → 頻道歷史」皆可，Web 端為背景掃描＋進度輪詢 |
 | MediaFire 下載 | 貼 `mediafire.com` 單檔／資料夾連結（或 `download*.mediafire.com` 直鏈）即展開並下載；**遇 Cloudflare 人機驗證時以 Chrome 自動通過，Turnstile 核取方塊自動點擊**（chromedp，純 Go，有頭模式走 Xvfb），可由 Chrome 直接下載，或取直鏈＋Cookie／UA 後交 HTTP 續傳（被拒自動回退）；沿用外部代理清單與任務級代理模式，代理帳密經 CDP 回覆、不進命令列 |
 | JS 解析器插件 | 內建純 Go 沙盒（`goja`，零 CGO），相容 ABI v1（`registerParser` / `ghttp` / `console`），15 秒執行逾時保護，內建 FxTwitter 範例，支援 Web 即時試跑與一鍵建任務 |
 | Telegraph 圖片 | 貼 `telegra.ph/<頁面>` 連結，經官方 `api.telegra.ph/getPage` 解析頁面並下載**全部圖片**（jpg/png/gif/webp）；不需 Telegram 帳號，`.part` 續傳 + SHA-256 去重，可選下載後上傳 |
@@ -132,6 +133,9 @@ tg-archive tasks list
 tg-archive tasks show 1
 tg-archive tasks pause 1 / resume 1 --run / cancel 1 / retry 1 --run
 
+# 頻道歷史下載：從最新媒體掃到指定日期（三選一：--since / --until-id / --all）
+tg-archive channel download --peer @some_channel --since 2026-01-01   --dest-name "some-channel" --remote gdrive:archive --no-run
+
 # Telegraph 頁面圖片（不需 Telegram 帳號；--folder 預設取頁面標題）
 tg-archive telegraph info https://telegra.ph/some-page-11-16     # 只列出圖片
 tg-archive telegraph get https://telegra.ph/some-page-11-16 \
@@ -182,7 +186,7 @@ tg-archive run --web                   # http://127.0.0.1:8080
 | 運行總覽 | 統計、任務 / 上傳概況 |
 | Telegram | 賬號卡片管理：每張卡對應一個賬號（啟用/停用、同步聊天、獨立 API 憑證、綁定執行節點、移除）；「+ 新增賬號」手機號 / QR / tdata 登入；聊天同步 |
 | 頻道監聽 | 新增／編輯／啟停頻道監聽規則（自訂輪詢間隔、目標資料夾、解壓與上傳目標）、即時檢視游標與最近任務、手動觸發檢查 |
-| 任務 | 概況卡片 + 任務隊列（all / active / completed / failed / paused 篩選）；「+ 新增任務」彈窗（Telegram 連結 / Telegraph 圖片 / 外部下載三個頁籤，外部下載內含 MediaFire、yt-dlp、HTTP 直鏈、JS 插件與 Aria2，依所選引擎切換表單）、點列開啟詳情彈窗（進度 / 設定 / 項目明細 / 暫停 / 繼續 / 取消 / 重試 / 換密碼重試解壓 / 補上傳 / 下載賬號） |
+| 任務 | 概況卡片 + 任務隊列（all / active / completed / failed / paused 篩選）；「+ 新增任務」彈窗（Telegram 連結 / Telegraph 圖片 / 頻道歷史 / 外部下載四個頁籤，外部下載內含 MediaFire、yt-dlp、HTTP 直鏈、JS 插件與 Aria2，依所選引擎切換表單）、點列開啟詳情彈窗（進度 / 設定 / 項目明細 / 暫停 / 繼續 / 取消 / 重試 / 換密碼重試解壓 / 補上傳 / 下載賬號） |
 | 壓縮包與密碼 | 解壓記錄（含刪除／清理）與密碼庫 |
 | 遠端儲存 | **預設上傳目標**、**可視化 rclone 配置編輯器**（新增／編輯／複製／刪除 Remote、一鍵測試連線、原始 INI 編輯）、**跨 Remote 互傳** |
 | 自動化與插件 | 分類規則引擎（含預設匯入）與 JS 解析器插件（試跑 / 建任務）；Webhook、Bot 與 Helper Bots 配置 |
@@ -415,6 +419,8 @@ docs/                  架構設計與開發進度記錄
 ```
 
 ### 已知限制
+
+頻道歷史下載受 Telegram 限流（FloodWait）約束：掃描每頁間隔 200ms，數萬則的大頻道建議用日期或訊息 ID 縮小範圍；收集上限預設 10000 則（硬上限 200000），超過即停止並提示。Web 端背景掃描狀態存於記憶體，服務重啟後需重新掃描（已落庫的訊息資料不受影響）；只掃頻道主體，不含評論區。
 
 目前仍可持續增強的項目包括：SQLite 單連線在高併發下的效能調優、失敗任務自動指數退避重試、SSE 逐塊（per-chunk）即時進度推送（現為 1 秒輪詢 events 表 + 15 秒心跳）。`limits.*` 與 `extract.*` 為啟動引導項，修改後需重啟（Web「系統」頁可一鍵重啟）。MediaFire 的 Chrome 下載引擎受限於瀏覽器本身的資源需求：每個 Chrome 實例約需數百 MB 記憶體，且全系統同時只執行一個實例。分散式子節點目前每個任務綁定單一 Telegram 帳號執行，且 `local_process`／`upload` 任務不參與遠端派發（檔案在中控磁碟）。
 

@@ -72,6 +72,8 @@ type Server struct {
 	aria2Daemon   *external.ManagedAria2Daemon
 	// telegraphAPIBase 覆蓋 telegra.ph API 前綴（測試用；空 = 官方端點）
 	telegraphAPIBase string
+	// channelScans 管理背景頻道歷史掃描（同時最多一個，完成後短期保留結果）。
+	channelScans *channelScanManager
 	// startedAt 記錄進程啟動時間（供 /api/system/info 計算運行時長）
 	startedAt time.Time
 	// restartFn 供 /api/system/restart 與 /api/system/update 觸發優雅關機並重啟
@@ -101,7 +103,8 @@ func (s *Server) triggerRestart(w http.ResponseWriter) {
 
 // New 建立伺服器（含管理員密碼確保邏輯）。
 func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySize]byte) (*Server, error) {
-	s := &Server{cfg: cfg, log: log, db: db, key: key, startedAt: time.Now()}
+	s := &Server{cfg: cfg, log: log, db: db, key: key, startedAt: time.Now(),
+		channelScans: newChannelScanManager()}
 	s.credStore = service.NewCredentialStore(db, key, cfg.Telegram)
 	s.accounts = service.NewAccountService(db, key, cfg.Paths.AccountSessions,
 		s.credStore, cfg.Telegram, log)
@@ -232,6 +235,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/telegraph/resolve", s.requireAuthCSRF(s.handleTelegraphResolve))
 	mux.Handle("POST /api/telegraph/tasks", s.requireAuthCSRF(s.handleTelegraphCreate))
 	mux.Handle("GET /api/telegram/qrimage", s.requireAuth(s.handleTelegramQRImage))
+
+	// 頻道歷史掃描：背景掃描 + 輪詢，完成後以結果建立任務
+	mux.Handle("POST /api/channel-scans", s.requireAuthCSRF(s.handleChannelScanCreate))
+	mux.Handle("GET /api/channel-scans/{id}", s.requireAuth(s.handleChannelScanGet))
+	mux.Handle("POST /api/channel-scans/{id}/cancel", s.requireAuthCSRF(s.handleChannelScanCancel))
+	mux.Handle("POST /api/channel-scans/{id}/task", s.requireAuthCSRF(s.handleChannelScanTask))
 
 	// 首次初始化（OOBE）：公開端點，僅在尚未設定管理員憑證時可用
 	mux.HandleFunc("GET /api/setup/status", s.handleSetupStatus)

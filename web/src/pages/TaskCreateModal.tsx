@@ -1,17 +1,19 @@
 import { useState } from "react";
 import Modal, { secondaryBtn } from "../components/Modal";
+import ChannelDownload from "./ChannelDownload";
 import ExternalDownload from "./ExternalDownload";
 import LinkDownload from "./LinkDownload";
 import TelegraphDownload from "./TelegraphDownload";
 
-// 「+ 新增任務」彈窗：三種來源分頁——Telegram 連結（t.me）、Telegraph 圖片（telegra.ph）
-// 與外部下載（內含 MediaFire、yt-dlp、HTTP 直鏈／JS 插件、Aria2，依所選引擎切換對應表單）。
+// 「+ 新增任務」彈窗：四種來源分頁——Telegram 連結（t.me）、Telegraph 圖片（telegra.ph）、
+// 頻道歷史（從最新掃描到指定終點）與外部下載（內含 MediaFire、yt-dlp、HTTP 直鏈／JS 插件、Aria2）。
 
-type Source = "telegram" | "telegraph" | "external";
+type Source = "telegram" | "telegraph" | "channel" | "external";
 
 const TABS: { key: Source; label: string }[] = [
   { key: "telegram", label: "Telegram 連結" },
   { key: "telegraph", label: "Telegraph 圖片" },
+  { key: "channel", label: "頻道歷史" },
   { key: "external", label: "外部下載" },
 ];
 
@@ -73,6 +75,13 @@ export default function TaskCreateModal({
             onChanged={() => onCreated()}
             onCreated={() => {
               onCreated("任務已建立，調度器將自動執行。");
+              onClose();
+            }}
+          />
+        ) : source === "channel" ? (
+          <ChannelDownload
+            onCreated={(msg) => {
+              onCreated(msg || "頻道歷史任務已建立，調度器將自動執行。");
               onClose();
             }}
           />
