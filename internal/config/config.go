@@ -2,7 +2,7 @@
 //
 // 配置優先順序（高 → 低）：
 //  1. 命令列旗標（由呼叫方傳入 Overrides）
-//  2. 環境變數 TG_ARCHIVE_*（敏感值如 API Hash、管理員密碼僅能由此注入，不落配置檔）
+//  2. 環境變數 TG_ARCHIVE_*（敏感值如 API Hash 僅能由此注入，不落配置檔）
 //  3. YAML 配置檔
 //  4. 內建預設值
 package config
@@ -27,7 +27,6 @@ const (
 	envAPIID           = envPrefix + "API_ID"
 	envAPIHash         = envPrefix + "API_HASH"
 	envDeviceModel     = envPrefix + "DEVICE_MODEL"
-	envAdminPassword   = envPrefix + "ADMIN_PASSWORD"
 	envRclonePath      = envPrefix + "RCLONE_PATH"
 	envRcloneCfgPath   = envPrefix + "RCLONE_CONFIG_PATH"
 	envUploadMode      = envPrefix + "UPLOAD_MODE"
@@ -70,8 +69,8 @@ type ServerConfig struct {
 
 // AuthConfig 定義 Web 管理員認證參數。
 type AuthConfig struct {
+	// Username 僅作為尚未初始化（OOBE）時的建議值；初始化後以 settings 表為準。
 	Username         string `yaml:"username"`
-	AdminPassword    string `yaml:"-"` // 僅接受環境變數 TG_ARCHIVE_ADMIN_PASSWORD，明文不入配置檔
 	SessionMaxHours  int    `yaml:"session_max_hours"`
 	IdleMaxMinutes   int    `yaml:"idle_max_minutes"`
 	MaxLoginFailures int    `yaml:"max_login_failures"`
@@ -265,7 +264,6 @@ func applyEnv(c *Config) {
 	setStr(envLogLevel, &c.Logging.Level)
 	setStr(envAPIHash, &c.Telegram.APIHash)
 	setStr(envDeviceModel, &c.Telegram.DeviceModel)
-	setStr(envAdminPassword, &c.Auth.AdminPassword)
 	setStr(envRclonePath, &c.Upload.RclonePath)
 	setStr(envRcloneCfgPath, &c.Upload.RcloneConfigPath)
 	setStr(envUploadMode, &c.Upload.ConfigMode)
@@ -385,9 +383,6 @@ func (c *Config) Redacted() *Config {
 	if cp.Telegram.APIHash != "" {
 		cp.Telegram.APIHash = "***"
 	}
-	if cp.Auth.AdminPassword != "" {
-		cp.Auth.AdminPassword = "***"
-	}
 	return &cp
 }
 
@@ -399,7 +394,9 @@ func ExampleYAML() string {
 #
 # 敏感值建議以環境變數注入而不寫入本檔：
 #   TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH  — Telegram API 憑證
-#   TG_ARCHIVE_ADMIN_PASSWORD                — Web 管理員初始密碼
+#
+# Web 管理員帳號在首次啟動後於 Web 介面（OOBE）設定，或於伺服器上以
+# tg-archive admin init 設定；不讀取任何環境變數或密碼檔。
 
 server:
   # 預設僅監聽本機回環；對外提供服務時請以 TLS 反向代理轉發

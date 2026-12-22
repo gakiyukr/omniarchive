@@ -6,12 +6,9 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -129,9 +126,8 @@ func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySi
 		cfg.Paths.Files, cfg.Paths.Downloads, cfg.Paths.Extract, cfg.Paths.Temp)
 	s.nodes = nodes.NewService(db, key, cfg, s.taskSvc, s.accounts,
 		service.NewPasswordService(db, key, log), log)
-	if err := s.ensureAdminPassword(); err != nil {
-		return nil, err
-	}
+	// 管理員憑證不再於啟動時生成：未初始化時由 OOBE 頁面或
+	// `tg-archive admin init` 設定（見 adminauth）。
 	if err := s.prepareSchema(); err != nil {
 		return nil, err
 	}
@@ -181,41 +177,6 @@ func (s *Server) SetNodeService(ns *nodes.Service) {
 	if ns != nil {
 		s.nodes = ns
 	}
-}
-
-// ensureAdminPassword 確保管理員密碼可用：
-// 環境變數 TG_ARCHIVE_ADMIN_PASSWORD > 配置已注入值 > data/admin_password.txt
-// （首次啟動生成隨機密碼，0600，並提示路徑）。
-func (s *Server) ensureAdminPassword() error {
-	// Web 修改過的密碼存於 settings（加密），優先於啟動配置；
-	// 此時不應再生成明文檔案，否則會留下一個已失效卻看似可用的密碼檔。
-	// db 為 nil 時（單元測試直接建 Server）跳過查詢。
-	if s.db != nil {
-		if enc := strings.TrimSpace(s.settingString(context.Background(), settingAdminPasswordEnc)); enc != "" {
-			return nil
-		}
-	}
-	if s.cfg.Auth.AdminPassword != "" {
-		return nil
-	}
-	path := filepath.Join(s.cfg.Storage.DataDir, adminPasswordFile)
-	if data, err := os.ReadFile(path); err == nil {
-		if pw := strings.TrimRight(string(data), "\r\n"); pw != "" {
-			s.cfg.Auth.AdminPassword = pw
-			return nil
-		}
-	}
-	// 生成 24 字元隨機密碼
-	pw, err := randomPassword(24)
-	if err != nil {
-		return fmt.Errorf("server: 生成管理員密碼失敗: %w", err)
-	}
-	if err := os.WriteFile(path, []byte(pw), 0o600); err != nil {
-		return fmt.Errorf("server: 寫入管理員密碼檔失敗: %w", err)
-	}
-	s.cfg.Auth.AdminPassword = pw
-	s.log.Warn("已生成 Web 管理員初始密碼（請立即查閱並妥善保存）", "path", path)
-	return nil
 }
 
 // prepareSchema 建立認證相關表（sessions/auth_attempts 已在遷移檔中，
@@ -271,6 +232,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/telegraph/resolve", s.requireAuthCSRF(s.handleTelegraphResolve))
 	mux.Handle("POST /api/telegraph/tasks", s.requireAuthCSRF(s.handleTelegraphCreate))
 	mux.Handle("GET /api/telegram/qrimage", s.requireAuth(s.handleTelegramQRImage))
+
+	// 首次初始化（OOBE）：公開端點，僅在尚未設定管理員憑證時可用
+	mux.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
+	mux.HandleFunc("POST /api/setup", s.handleSetup)
 
 	// 認證
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)

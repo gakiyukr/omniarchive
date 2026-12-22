@@ -54,9 +54,10 @@ interface SettingsView {
     mediafire_browser_timeout_sec?: number;
     mediafire_chrome_headless?: boolean;
   };
-  /** 僅暴露「是否已在 Web 改過管理員密碼」，不含密碼或密文。 */
+  /** 管理員帳號狀態：使用者名稱與是否已初始化，不含密碼或雜湊。 */
   auth?: {
-    password_customized?: boolean;
+    username?: string;
+    initialized?: boolean;
   };
 }
 
@@ -1638,14 +1639,11 @@ export default function SettingsPage() {
               {section === "security" && (
                 <div className="space-y-5">
                   <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-panel2/40 px-4 py-3">
-                    <span className="text-sm font-medium text-main">管理員登入密碼</span>
+                    <span className="text-sm font-medium text-main">管理員帳號</span>
+                    <span className="font-mono text-xs text-soft">{settings.auth?.username || "—"}</span>
                     <StatusChip
-                      status={settings.auth?.password_customized ? "enabled" : "default"}
-                      label={
-                        settings.auth?.password_customized
-                          ? "使用自訂密碼（Web 設定）"
-                          : "使用啟動配置密碼"
-                      }
+                      status={settings.auth?.initialized ? "enabled" : "disabled"}
+                      label={settings.auth?.initialized ? "已初始化" : "未初始化"}
                     />
                   </div>
 
@@ -1680,7 +1678,7 @@ export default function SettingsPage() {
                   </div>
 
                   <p className="max-w-xl text-[11px] leading-relaxed text-dim">
-                    {"密碼以 AES-256-GCM 加密存於 settings 表，優先於環境變數與 admin_password.txt；修改成功後會立即撤銷其他裝置的登入，僅保留當前會話。"}
+                    {"密碼以 PBKDF2-SHA256 加鹽雜湊存於 settings 表，資料庫外洩也無法還原；修改成功後會立即撤銷其他裝置的登入，僅保留當前會話。若忘記密碼，可在伺服器執行 tg-archive admin reset-password。"}
                   </p>
 
                   <div className="flex justify-end">

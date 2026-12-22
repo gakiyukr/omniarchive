@@ -86,7 +86,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now tg-archive
 
 ```bash
 # 於 https://my.telegram.org/apps 申請 API ID / API Hash
-sudoedit /etc/tg-archive/env          # TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH / TG_ARCHIVE_ADMIN_PASSWORD
+sudoedit /etc/tg-archive/env          # TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH
 sudo systemctl restart tg-archive
 
 # 互動登入（手機號 → 驗證碼 → 2FA；session 加密落盤）
@@ -170,7 +170,8 @@ tg-archive run --web                   # http://127.0.0.1:8080
 ```
 
 - 預設僅監聽 `127.0.0.1`；遠端訪問請以 SSH 隧道（`ssh -L 8080:127.0.0.1:8080 vps`）或 **TLS 反向代理**（nginx/caddy，並設配置 `server.tls: true` 啟用 Cookie Secure）。
-- 初始管理員密碼：`TG_ARCHIVE_ADMIN_PASSWORD` 環境變數，或首次啟動自動生成於 `data/admin_password.txt`（0600，請立即查閱）。
+- **首次初始化（OOBE）**：尚未設定管理員帳號時，訪問 Web 會顯示初始化頁面，由使用者自行指定使用者名稱與密碼（密碼以 PBKDF2-SHA256 加鹽雜湊存於 `settings`）。若服務將對外開放，建議先在伺服器執行 `sudo -u tg-archive tg-archive admin init` 完成設定，再開放存取，避免初始化窗口被他人搶佔。
+- **忘記密碼**：於伺服器執行 `sudo -u tg-archive tg-archive admin reset-password`（可加 `--username` 一併改名），不需要舊密碼；服務運行中執行亦立即生效。
 - 登入限流：同 (IP, 帳號) 15 分鐘 5 次失敗即鎖定 15 分鐘（SQLite 持久化，重啟仍生效）。
 - 所有狀態變更請求經 CSRF 雙重驗證；會話以 HttpOnly Cookie 承載，登出伺服器端撤銷。
 
@@ -339,13 +340,18 @@ pending → downloading → downloaded → extracting → extracted → uploadin
 | master.key | session 與密碼庫的加密根金鑰（0600）；遺失 = session/密碼庫不可解密 |
 | API Hash / 密碼 | 環境變數注入，不入配置檔與日誌 |
 | Web 認證 | HttpOnly Cookie + SameSite=Strict + CSRF 雙重驗證 + 登入限流（反代採 XFF 最右 IP、鎖定不刷新視窗、定期清理過期嘗試）；`PUT /api/settings` 鍵白名單與型別校驗；預設僅 127.0.0.1 |
-| 管理員密碼 | 可於「設定 → 帳戶安全」修改：需驗證當前密碼（失敗計入登入限流），新密碼以 AES-256-GCM 加密存於 `settings`（`auth.admin_password_enc`），**優先於環境變數與 `admin_password.txt`**；修改成功即撤銷其他裝置會話（保留當前）並刪除舊明文密碼檔；審計事件寫入日誌 |
+| 管理員帳號 | 首次訪問以 OOBE 設定，或於伺服器執行 `tg-archive admin init`；密碼僅以 PBKDF2-SHA256（600k 迭代、隨機鹽）雜湊存於 `settings`，資料庫外洩無法還原。不讀取 `TG_ARCHIVE_ADMIN_PASSWORD` 或任何密碼檔。可於「設定 → 帳戶安全」修改（需驗證當前密碼，失敗計入登入限流）；修改或 `admin reset-password` 後撤銷其他裝置會話、保留當前，並寫入審計事件 |
 | 壓縮包 | Magic Bytes 驗證 + Zip Slip 預檢 + 解壓限額 + symlink 拒絕 + 獨立目錄 |
 | rclone | `user_config` 寫入採 0600 原子替換 + `.bak` 自動備份 + INI 注入與加密檔防護；敏感鍵列表脫敏且不入審計事件；密碼經 `rclone obscure -` stdin 混淆 |
 | 本地檔案清理 | 預設只刪 `upload_status=uploaded` 檔案（未上傳需顯式雙重確認）；路徑須落於允許目錄且驗證父目錄非符號連結逃逸；進行中任務引用中檔案禁止刪除；支援 dry-run 預覽 |
 | 分散式節點 | 註冊採一次性權杖（明文僅回傳一次）；子節點 API（`/api/agent/*`）以節點專屬密鑰經 `Authorization` 標頭認證，可吊銷；工單僅含該任務所需的最小資料，master.key 與整庫不出中控；子節點零入站埠 |
 
 ## 備份與升級
+
+> **v0.8.6 起的管理員帳號變更**：`TG_ARCHIVE_ADMIN_PASSWORD` 與自動生成的
+> `admin_password.txt` 已**完全廢棄且不讀取**。升級後首次訪問 Web 會進入 OOBE
+> 初始化頁面；若服務對外開放，請先執行 `sudo -u tg-archive tg-archive admin init`
+> 完成設定再開放存取。舊密碼不會被遷移。
 
 ```bash
 # 備份（含資料庫、master.key、session、密碼——全部敏感資產）

@@ -41,8 +41,8 @@ if [[ ! -f "$CONF_DIR/env" ]]; then
 # 敏感憑證（0600）。於 https://my.telegram.org/apps 申請：
 TG_ARCHIVE_API_ID=
 TG_ARCHIVE_API_HASH=
-# Web 管理員密碼（留空則首次啟動自動生成至 /var/lib/tg-archive/admin_password.txt）
-TG_ARCHIVE_ADMIN_PASSWORD=
+# Web 管理員帳號在首次訪問 Web 介面（OOBE）時設定，或於伺服器執行：
+#   sudo -u tg-archive tg-archive admin init
 EOF
   chown root:"$SERVICE_USER" "$CONF_DIR/env"
   chmod 600 "$CONF_DIR/env"
@@ -71,6 +71,8 @@ echo "  1. 編輯 /etc/tg-archive/env 填入 API 憑證"
 echo "  2. sudo systemctl start tg-archive"
 echo "  3. sudo -u $SERVICE_USER $INSTALL_BIN login   # 互動登入（SSH 終端）"
 echo "  4. Web UI: http://127.0.0.1:8080（經 SSH 隧道或 TLS 反代訪問）"
+echo "  5. 首次訪問會顯示初始化頁面（OOBE）；若服務將對外開放，建議先執行："
+echo "     sudo -u $SERVICE_USER $INSTALL_BIN admin init"
 echo ""
 echo "資料目錄 $DATA_DIR 含敏感檔案（master.key、session.enc、資料庫），請定期備份："
 echo "  sudo tar czf /root/tg-archive-backup.tgz -C /var/lib tg-archive"

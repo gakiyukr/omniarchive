@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/adminauth"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/errcode"
 	"github.com/gakiyukr/tg-archive/internal/external"
@@ -122,8 +123,8 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 			SaveToVault      bool     `json:"save_to_vault"`
 			SaveLabel        string   `json:"save_label"`
 			DestName         string   `json:"dest_name"`
-			Stream           bool    `json:"stream"`
-			SaveMetadata     bool    `json:"save_metadata"`
+			Stream           bool     `json:"stream"`
+			SaveMetadata     bool     `json:"save_metadata"`
 			ConflictPolicy   string   `json:"conflict_policy"`
 			FilenameTemplate string   `json:"filename_template"`
 			NodePolicy       string   `json:"node_policy"`
@@ -904,9 +905,10 @@ type settingsData struct {
 		// 以 CredentialStore（settings 優先）為準，與 Telegram 頁顯示一致
 		CredentialsSet bool `json:"credentials_set"`
 	} `json:"telegram"`
-	// Auth 僅暴露「是否已在 Web 改過管理員密碼」，絕不回傳密碼或密文。
+	// Auth 只暴露使用者名稱與是否已初始化，絕不回傳密碼或雜湊。
 	Auth struct {
-		PasswordCustomized bool `json:"password_customized"`
+		Username    string `json:"username"`
+		Initialized bool   `json:"initialized"`
 	} `json:"auth"`
 	Archive struct {
 		SaveMetadata     bool   `json:"save_metadata"`
@@ -985,7 +987,8 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.Limits.EventsRetentionDays = s.settingInt(ctx, "limits.events_retention_days", v.Limits.EventsRetentionDays)
 
 	v.Telegram.CredentialsSet = s.credStore.CredentialsSet(ctx)
-	v.Auth.PasswordCustomized = strings.TrimSpace(s.settingString(ctx, settingAdminPasswordEnc)) != ""
+	v.Auth.Username = adminauth.Username(ctx, s.db)
+	v.Auth.Initialized = adminauth.Initialized(ctx, s.db)
 	v.Archive.SaveMetadata = strings.EqualFold(s.settingString(ctx, "archive.save_metadata"), "true")
 	v.Archive.FilenameTemplate = s.settingString(ctx, "archive.filename_template")
 	v.Archive.ConflictPolicy = s.settingString(ctx, "archive.conflict_policy")

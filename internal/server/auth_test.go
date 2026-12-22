@@ -7,11 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/gakiyukr/tg-archive/internal/adminauth"
 	"github.com/gakiyukr/tg-archive/internal/config"
 	"github.com/gakiyukr/tg-archive/internal/crypt"
 	"github.com/gakiyukr/tg-archive/internal/database"
@@ -53,10 +52,16 @@ func TestClientIPTrustsForwardedHeaderBehindTLS(t *testing.T) {
 
 func newTestServerForAuth(t *testing.T) (*Server, *database.DB) {
 	t.Helper()
+	srv, db, _ := newTestServerWithAdmin(t, "admin", "secret-password")
+	return srv, db
+}
+
+// newTestServerWithAdmin 建立已初始化管理員憑證的測試 Server，回傳 cfg 以便模擬重啟。
+func newTestServerWithAdmin(t *testing.T, username, password string) (*Server, *database.DB, *config.Config) {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.Storage.DataDir = dir
-	cfg.Auth.AdminPassword = "secret-password"
 	if err := cfg.Normalize(); err != nil {
 		t.Fatal(err)
 	}
@@ -68,12 +73,15 @@ func newTestServerForAuth(t *testing.T) (*Server, *database.DB) {
 	if err := db.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if err := adminauth.SetCredentials(context.Background(), db, username, password); err != nil {
+		t.Fatal(err)
+	}
 	var key [crypt.KeySize]byte
 	srv, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), db, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return srv, db
+	return srv, db, cfg
 }
 
 func TestLoginLockoutDoesNotExtendAndCleanupPrunesAttempts(t *testing.T) {
@@ -113,24 +121,6 @@ func TestLoginLockoutDoesNotExtendAndCleanupPrunesAttempts(t *testing.T) {
 	}
 	if oldCount != 0 {
 		t.Errorf("CleanupSessions 應清理超過 24 小時的 auth_attempts，仍剩 %d 筆", oldCount)
-	}
-}
-
-func TestEnsureAdminPasswordTrimsNewline(t *testing.T) {
-	dir := t.TempDir()
-	pwFile := filepath.Join(dir, "admin_password.txt")
-	if err := os.WriteFile(pwFile, []byte("my-admin-pass\r\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg := config.Default()
-	cfg.Storage.DataDir = dir
-	cfg.Auth.AdminPassword = ""
-	s := &Server{cfg: cfg, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	if err := s.ensureAdminPassword(); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Auth.AdminPassword != "my-admin-pass" {
-		t.Errorf("應去除尾端換行，得 %q", cfg.Auth.AdminPassword)
 	}
 }
 

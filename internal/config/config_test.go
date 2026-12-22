@@ -105,14 +105,10 @@ func TestOverridesWinOverEnv(t *testing.T) {
 func TestRedacted(t *testing.T) {
 	cfg := Default()
 	cfg.Telegram.APIHash = "super-secret"
-	cfg.Auth.AdminPassword = "hunter2"
 
 	r := cfg.Redacted()
 	if r.Telegram.APIHash != "***" {
 		t.Errorf("API Hash 應被遮罩，得 %q", r.Telegram.APIHash)
-	}
-	if r.Auth.AdminPassword != "***" {
-		t.Errorf("管理員密碼應被遮罩，得 %q", r.Auth.AdminPassword)
 	}
 	// 原物件不應被修改
 	if cfg.Telegram.APIHash != "super-secret" {

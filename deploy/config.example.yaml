@@ -5,7 +5,10 @@
 #
 # 敏感值建議以環境變數注入而不寫入本檔（見 deploy/install.sh 的 env 骨架）：
 #   TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH  — Telegram API 憑證
-#   TG_ARCHIVE_ADMIN_PASSWORD                — Web 管理員初始密碼
+#
+# Web 管理員帳號在首次訪問 Web 介面（OOBE）時設定，或於伺服器執行
+#   tg-archive admin init
+# 不讀取任何環境變數或密碼檔。
 
 server:
   # 預設僅監聽本機回環；對外提供服務時請以 TLS 反向代理轉發（nginx/caddy）
