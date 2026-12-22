@@ -187,10 +187,18 @@ func (s *Server) SetNodeService(ns *nodes.Service) {
 // 環境變數 TG_ARCHIVE_ADMIN_PASSWORD > 配置已注入值 > data/admin_password.txt
 // （首次啟動生成隨機密碼，0600，並提示路徑）。
 func (s *Server) ensureAdminPassword() error {
+	// Web 修改過的密碼存於 settings（加密），優先於啟動配置；
+	// 此時不應再生成明文檔案，否則會留下一個已失效卻看似可用的密碼檔。
+	// db 為 nil 時（單元測試直接建 Server）跳過查詢。
+	if s.db != nil {
+		if enc := strings.TrimSpace(s.settingString(context.Background(), settingAdminPasswordEnc)); enc != "" {
+			return nil
+		}
+	}
 	if s.cfg.Auth.AdminPassword != "" {
 		return nil
 	}
-	path := filepath.Join(s.cfg.Storage.DataDir, "admin_password.txt")
+	path := filepath.Join(s.cfg.Storage.DataDir, adminPasswordFile)
 	if data, err := os.ReadFile(path); err == nil {
 		if pw := strings.TrimRight(string(data), "\r\n"); pw != "" {
 			s.cfg.Auth.AdminPassword = pw
@@ -268,6 +276,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.Handle("POST /api/auth/logout", s.requireAuthCSRF(s.handleLogout))
 	mux.Handle("POST /api/auth/logout_all", s.requireAuthCSRF(s.handleLogoutAll))
+	mux.Handle("PUT /api/auth/password", s.requireAuthCSRF(s.handleChangePassword))
 	mux.Handle("GET /api/auth/session", s.requireAuth(s.handleSessionInfo))
 
 	// API（需認證；狀態變更另經 CSRF）

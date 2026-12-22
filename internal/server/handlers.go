@@ -904,6 +904,10 @@ type settingsData struct {
 		// 以 CredentialStore（settings 優先）為準，與 Telegram 頁顯示一致
 		CredentialsSet bool `json:"credentials_set"`
 	} `json:"telegram"`
+	// Auth 僅暴露「是否已在 Web 改過管理員密碼」，絕不回傳密碼或密文。
+	Auth struct {
+		PasswordCustomized bool `json:"password_customized"`
+	} `json:"auth"`
 	Archive struct {
 		SaveMetadata     bool   `json:"save_metadata"`
 		FilenameTemplate string `json:"filename_template"`
@@ -981,6 +985,7 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.Limits.EventsRetentionDays = s.settingInt(ctx, "limits.events_retention_days", v.Limits.EventsRetentionDays)
 
 	v.Telegram.CredentialsSet = s.credStore.CredentialsSet(ctx)
+	v.Auth.PasswordCustomized = strings.TrimSpace(s.settingString(ctx, settingAdminPasswordEnc)) != ""
 	v.Archive.SaveMetadata = strings.EqualFold(s.settingString(ctx, "archive.save_metadata"), "true")
 	v.Archive.FilenameTemplate = s.settingString(ctx, "archive.filename_template")
 	v.Archive.ConflictPolicy = s.settingString(ctx, "archive.conflict_policy")

@@ -187,7 +187,7 @@ tg-archive run --web                   # http://127.0.0.1:8080
 | 自動化與插件 | 分類規則引擎（含預設匯入）與 JS 解析器插件（試跑 / 建任務）；Webhook、Bot 與 Helper Bots 配置 |
 | 本地檔案 | **資料夾優先視圖**：資料夾卡片 → 點入檔案清單；整資料夾補上傳、逐項刪除、解壓與上傳任務（`local_process`）；清理預覽與勾選確認 |
 | 子節點集群 | 節點列表與狀態（心跳、租約、磁碟、併發、綁定賬號）、發註冊權杖、draining / 恢復 / 刪除、遠端升級與安裝 Chrome；中控本機 Worker 開關 |
-| 設定 | 運行時設置熱更新（鍵白名單與數值範圍校驗）、憑證脫敏顯示、外部下載代理（含連通測試）、各依賴工具一鍵安裝模組、MediaFire 下載引擎（含 Chrome 一鍵安裝與測試） |
+| 設定 | 運行時設置熱更新（鍵白名單與數值範圍校驗）、憑證脫敏顯示、外部下載代理（含連通測試）、各依賴工具一鍵安裝模組、MediaFire 下載引擎（含 Chrome 一鍵安裝與測試）、**帳戶安全（修改管理員密碼）** |
 | 系統 | 版本與自我更新、一鍵重啟、統一錯誤碼查詢 |
 | 日誌 | 事件等級過濾 |
 
@@ -339,6 +339,7 @@ pending → downloading → downloaded → extracting → extracted → uploadin
 | master.key | session 與密碼庫的加密根金鑰（0600）；遺失 = session/密碼庫不可解密 |
 | API Hash / 密碼 | 環境變數注入，不入配置檔與日誌 |
 | Web 認證 | HttpOnly Cookie + SameSite=Strict + CSRF 雙重驗證 + 登入限流（反代採 XFF 最右 IP、鎖定不刷新視窗、定期清理過期嘗試）；`PUT /api/settings` 鍵白名單與型別校驗；預設僅 127.0.0.1 |
+| 管理員密碼 | 可於「設定 → 帳戶安全」修改：需驗證當前密碼（失敗計入登入限流），新密碼以 AES-256-GCM 加密存於 `settings`（`auth.admin_password_enc`），**優先於環境變數與 `admin_password.txt`**；修改成功即撤銷其他裝置會話（保留當前）並刪除舊明文密碼檔；審計事件寫入日誌 |
 | 壓縮包 | Magic Bytes 驗證 + Zip Slip 預檢 + 解壓限額 + symlink 拒絕 + 獨立目錄 |
 | rclone | `user_config` 寫入採 0600 原子替換 + `.bak` 自動備份 + INI 注入與加密檔防護；敏感鍵列表脫敏且不入審計事件；密碼經 `rclone obscure -` stdin 混淆 |
 | 本地檔案清理 | 預設只刪 `upload_status=uploaded` 檔案（未上傳需顯式雙重確認）；路徑須落於允許目錄且驗證父目錄非符號連結逃逸；進行中任務引用中檔案禁止刪除；支援 dry-run 預覽 |

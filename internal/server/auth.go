@@ -6,14 +6,41 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/gakiyukr/tg-archive/internal/crypt"
 )
+
+// settingAdminPasswordEnc 為 Web 修改後的管理員密碼（AES-256-GCM，settings 表）。
+// 刻意不放進 PUT /api/settings 的鍵白名單：修改密碼必須經專用端點驗證當前密碼，
+// 不能讓任何持有 CSRF 的設定寫入繞過這一步。
+const settingAdminPasswordEnc = "auth.admin_password_enc"
+
+// adminPasswordFile 為首次啟動自動生成的管理員密碼檔（相對於資料目錄）。
+const adminPasswordFile = "admin_password.txt"
+
+// effectiveAdminPassword 回傳目前有效的管理員密碼。
+// 順序：settings 表的加密值 > 啟動配置（TG_ARCHIVE_ADMIN_PASSWORD 或 admin_password.txt）。
+// Web 上改過的密碼必須優先，否則重啟後會被環境變數的舊值蓋回去；
+// 這與 Telegram 憑證「Web 填寫優先於啟動配置」的語意一致。
+func (s *Server) effectiveAdminPassword(ctx context.Context) string {
+	if enc := strings.TrimSpace(s.settingString(ctx, settingAdminPasswordEnc)); enc != "" {
+		if plain, err := crypt.DecryptBase64(s.key, enc); err == nil {
+			if pw := strings.TrimSpace(string(plain)); pw != "" {
+				return pw
+			}
+		}
+	}
+	return s.cfg.Auth.AdminPassword
+}
 
 // sessionRecord 為會話的資料庫表示（token 只存 SHA-256 雜湊）。
 type sessionRecord struct {
@@ -299,7 +326,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if username != s.cfg.Auth.Username ||
-		!constantTimeEqual(req.Password, s.cfg.Auth.AdminPassword) {
+		!constantTimeEqual(req.Password, s.effectiveAdminPassword(r.Context())) {
 		// 失敗先記帳（同一事務內 INSERT 後再 COUNT）：並發請求不會全部通過鎖定檢查
 		if _, err := s.discountLoginAttempt(r.Context(), ip, username, false); err != nil {
 			writeError(w, http.StatusInternalServerError, "INTERNAL", "內部錯誤")
@@ -330,6 +357,107 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		"expires_in":  s.cfg.Auth.SessionMaxHours * 3600,
 		"csrf_cookie": csrfCookie,
 	})
+}
+
+// handleChangePassword 修改管理員密碼：驗證當前密碼 → 加密寫入 settings →
+// 撤銷其他會話（保留當前）→ 清除舊明文密碼檔 → 寫審計事件。
+// 路由掛 requireAuthCSRF，因此呼叫端必須已登入且帶有效 CSRF token。
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID", "請求格式錯誤")
+		return
+	}
+
+	ip := s.clientIP(r)
+	username := s.cfg.Auth.Username
+	start := time.Now()
+
+	// 當前密碼錯誤與登入失敗同樣記入限流：此端點需要已登入，但若攻擊者拿到
+	// 一個有效會話，仍不應能在這裡無限次猜測當前密碼。
+	if !constantTimeEqual(req.CurrentPassword, s.effectiveAdminPassword(r.Context())) {
+		if _, err := s.discountLoginAttempt(r.Context(), ip, username, false); err != nil {
+			writeError(w, http.StatusInternalServerError, "INTERNAL", "內部錯誤")
+			return
+		}
+		time.Sleep(time.Until(start.Add(200 * time.Millisecond)))
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "當前密碼不正確")
+		return
+	}
+
+	newPw := req.NewPassword
+	if n := len([]rune(newPw)); n < 8 || n > 128 {
+		writeError(w, http.StatusBadRequest, "INVALID", "新密碼長度必須為 8–128 個字元")
+		return
+	}
+	// 控制字元會讓環境檔與日誌難以處理；與設定值驗證採用同一條規則。
+	if strings.ContainsAny(newPw, "\r\n\x00") {
+		writeError(w, http.StatusBadRequest, "INVALID", "新密碼不可包含控制字元")
+		return
+	}
+	if constantTimeEqual(newPw, req.CurrentPassword) {
+		writeError(w, http.StatusBadRequest, "INVALID", "新密碼不可與當前密碼相同")
+		return
+	}
+
+	encB64, err := crypt.EncryptBase64(s.key, []byte(newPw))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "加密新密碼失敗")
+		return
+	}
+	encJSON, err := json.Marshal(encB64)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "序列化新密碼失敗")
+		return
+	}
+
+	// 保留當前會話：requireAuthCSRF 已確認 Cookie 有效，因此這裡必定能取到 token。
+	var keepHash string
+	if c, cerr := r.Cookie(sessionCookie); cerr == nil {
+		keepHash = hashToken(c.Value)
+	}
+
+	now := time.Now().UnixMilli()
+	var revoked int64
+	err = s.db.WithTx(func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(r.Context(),
+			`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			settingAdminPasswordEnc, string(encJSON), now); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(r.Context(),
+			`UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL AND token_hash <> ?`,
+			now, keepHash)
+		if err != nil {
+			return err
+		}
+		revoked, _ = res.RowsAffected()
+		payload, _ := json.Marshal(map[string]any{"revoked_sessions": revoked, "ip": ip})
+		if _, err := tx.ExecContext(r.Context(),
+			`INSERT INTO events (ts, level, task_id, type, payload) VALUES (?, 'warn', NULL, 'auth_password_changed', ?)`,
+			now, string(payload)); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "寫入新密碼失敗")
+		return
+	}
+
+	// 舊的明文密碼檔（首次啟動生成）已不再有效：刪除避免旁人誤以為它仍可用。
+	// 檔案刪除失敗不影響改密碼結果（settings 已優先），僅記錄。
+	if dataDir := strings.TrimSpace(s.cfg.Storage.DataDir); dataDir != "" {
+		if err := os.Remove(filepath.Join(dataDir, adminPasswordFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.log.Warn("舊明文管理員密碼檔刪除失敗", "error", err)
+		}
+	}
+	s.log.Warn("管理員密碼已變更", "ip", ip, "revoked_sessions", revoked)
+	writeJSON(w, map[string]any{"ok": true, "revoked_sessions": revoked})
 }
 
 // constantTimeEqual 恆定時間字串比對（防時序側信道）。

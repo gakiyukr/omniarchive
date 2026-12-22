@@ -77,6 +77,14 @@ function formatEventPayload(type: string, payload: unknown): string {
     if (typeof obj.path === "string" && obj.path) parts.push(obj.path);
     if (parts.length > 0) return parts.join(" · ");
   }
+  if (type === "auth_password_changed") {
+    const parts: string[] = [];
+    if (typeof obj.revoked_sessions === "number" && obj.revoked_sessions > 0) {
+      parts.push(`已撤銷其他會話：${obj.revoked_sessions}`);
+    }
+    if (typeof obj.ip === "string" && obj.ip) parts.push(`來源：${obj.ip}`);
+    if (parts.length > 0) return parts.join(" · ");
+  }
   if (typeof obj.message === "string" && obj.message) {
     const prefix = typeof obj.node === "string" && obj.node ? `[${obj.node}] ` : "";
     return `${prefix}${obj.message}`;

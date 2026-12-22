@@ -152,6 +152,7 @@ export const EVENT_TYPE_LABELS: Record<string, string> = {
   upload_adaptive: "上傳參數自動適配",
   mediafire_stage: "MediaFire 下載階段",
   chrome_install: "Chrome 模組安裝",
+  auth_password_changed: "管理員密碼變更",
   NODE_CLAIMED: "子節點領單",
   AGENT_INIT_FAILED: "子節點初始化失敗",
 };

@@ -54,6 +54,10 @@ interface SettingsView {
     mediafire_browser_timeout_sec?: number;
     mediafire_chrome_headless?: boolean;
   };
+  /** 僅暴露「是否已在 Web 改過管理員密碼」，不含密碼或密文。 */
+  auth?: {
+    password_customized?: boolean;
+  };
 }
 
 type SectionKey =
@@ -65,7 +69,8 @@ type SectionKey =
   | "mediafire"
   | "aria2"
   | "ytdlp"
-  | "telegram";
+  | "telegram"
+  | "security";
 
 const SECTIONS: { key: SectionKey; label: string }[] = [
   { key: "core", label: "核心" },
@@ -77,6 +82,7 @@ const SECTIONS: { key: SectionKey; label: string }[] = [
   { key: "aria2", label: "Aria2 Next" },
   { key: "ytdlp", label: "yt-dlp" },
   { key: "telegram", label: "Telegram 憑證" },
+  { key: "security", label: "帳戶安全" },
 ];
 
 function sectionFromURL(): SectionKey {
@@ -319,6 +325,13 @@ export default function SettingsPage() {
   // 代理 ip.sb 檢測狀態（key: "__direct__" | "__draft__" | entry.id）
   const [testingProxyKey, setTestingProxyKey] = useState<string | null>(null);
   const [proxyTestResults, setProxyTestResults] = useState<Record<string, ProxyTestResult>>({});
+
+  // 帳戶安全：修改管理員密碼。密碼欄位刻意不進 draft（不參與通用保存流程），
+  // 提交後立即清空，避免留在表單狀態裡。
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [changingPassword, setChangingPassword] = useState(false);
 
   useEffect(() => {
     return subscribeRoute(() => setSection(sectionFromURL()));
@@ -687,6 +700,43 @@ export default function SettingsPage() {
       notify.error(`Chrome 測試失敗：${errMsg}`);
     } finally {
       setTestingBrowser(false);
+    }
+  };
+
+  // changePassword 獨立於通用保存流程：需要驗證當前密碼，且成功後會撤銷其他會話。
+  const changePassword = async () => {
+    if (!currentPassword) {
+      notify.error("請輸入當前密碼");
+      return;
+    }
+    if (newPassword.length < 8) {
+      notify.error("新密碼長度至少 8 個字元");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      notify.error("兩次輸入的新密碼不一致");
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      const res = await api.put<{ ok: boolean; revoked_sessions?: number }>("/api/auth/password", {
+        current_password: currentPassword,
+        new_password: newPassword,
+      });
+      const revoked = res?.revoked_sessions ?? 0;
+      notify.success(
+        revoked > 0
+          ? `密碼已更新；已登出其他 ${revoked} 個裝置`
+          : "密碼已更新",
+      );
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      await loadSettings();
+    } catch (e: any) {
+      notify.error(e.message || "修改密碼失敗");
+    } finally {
+      setChangingPassword(false);
     }
   };
 
@@ -1584,9 +1634,70 @@ export default function SettingsPage() {
                   </Button>
                 </div>
               )}
+
+              {section === "security" && (
+                <div className="space-y-5">
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-panel2/40 px-4 py-3">
+                    <span className="text-sm font-medium text-main">管理員登入密碼</span>
+                    <StatusChip
+                      status={settings.auth?.password_customized ? "enabled" : "default"}
+                      label={
+                        settings.auth?.password_customized
+                          ? "使用自訂密碼（Web 設定）"
+                          : "使用啟動配置密碼"
+                      }
+                    />
+                  </div>
+
+                  <div className="grid max-w-xl gap-4">
+                    <SettingField label="當前密碼">
+                      <Input
+                        type="password"
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        placeholder="輸入目前的管理員密碼"
+                        autoComplete="current-password"
+                      />
+                    </SettingField>
+                    <SettingField label="新密碼" hint="至少 8 個字元；不可與當前密碼相同。">
+                      <Input
+                        type="password"
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="8–128 個字元"
+                        autoComplete="new-password"
+                      />
+                    </SettingField>
+                    <SettingField label="確認新密碼">
+                      <Input
+                        type="password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="再次輸入新密碼"
+                        autoComplete="new-password"
+                      />
+                    </SettingField>
+                  </div>
+
+                  <p className="max-w-xl text-[11px] leading-relaxed text-dim">
+                    {"密碼以 AES-256-GCM 加密存於 settings 表，優先於環境變數與 admin_password.txt；修改成功後會立即撤銷其他裝置的登入，僅保留當前會話。"}
+                  </p>
+
+                  <div className="flex justify-end">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      isDisabled={changingPassword}
+                      onPress={changePassword}
+                    >
+                      {changingPassword ? "更新中…" : "更新密碼"}
+                    </Button>
+                  </div>
+                </div>
+              )}
             </Card.Content>
 
-            {section !== "telegram" && section !== "proxy" && (
+            {section !== "telegram" && section !== "proxy" && section !== "security" && (
               <Card.Footer className="justify-end">
                 <Button
                   variant="primary"
