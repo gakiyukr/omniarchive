@@ -17,16 +17,17 @@ import (
 
 // settings 表鍵名：OIDC 與本地登入開關。這些鍵只由專用端點寫入
 // （需先通過連線測試），不在通用 PUT /api/settings 的白名單內。
+// 實際鍵值定義在 internal/oidc（Web 與 CLI 共用），此處以別名保留可讀性。
 const (
-	settingOIDCEnabled       = "auth.oidc.enabled"
-	settingOIDCIssuer        = "auth.oidc.issuer"
-	settingOIDCClientID      = "auth.oidc.client_id"
-	settingOIDCClientSecret  = "auth.oidc.client_secret_enc"
-	settingOIDCRedirectURL   = "auth.oidc.redirect_url"
-	settingOIDCScopes        = "auth.oidc.scopes"
-	settingOIDCUsernameClaim = "auth.oidc.username_claim"
-	settingOIDCAllowedEmails = "auth.oidc.allowed_emails"
-	settingLocalLogin        = "auth.local_login_enabled"
+	settingOIDCEnabled       = oidc.SettingEnabled
+	settingOIDCIssuer        = oidc.SettingIssuer
+	settingOIDCClientID      = oidc.SettingClientID
+	settingOIDCClientSecret  = oidc.SettingClientSecret
+	settingOIDCRedirectURL   = oidc.SettingRedirectURL
+	settingOIDCScopes        = oidc.SettingScopes
+	settingOIDCUsernameClaim = oidc.SettingUsernameClaim
+	settingOIDCAllowedEmails = oidc.SettingAllowedEmails
+	settingLocalLogin        = oidc.SettingLocalLogin
 )
 
 // oidcClient 為存取 IdP 的 HTTP 客戶端。discovery 與 token 端點皆為短請求，
@@ -37,7 +38,7 @@ var oidcClient = &http.Client{Timeout: 15 * time.Second}
 // 優先順序與 Telegram 憑證一致：Web 保存的值覆蓋配置檔。
 func (s *Server) oidcConfig(ctx context.Context) oidc.Config {
 	base := s.cfg.Auth.OIDC
-	cfg := oidc.Config{
+	return oidc.LoadSettingsConfig(ctx, s.db, s.key, oidc.Config{
 		Enabled:       base.Enabled,
 		Issuer:        base.Issuer,
 		ClientID:      base.ClientID,
@@ -46,58 +47,7 @@ func (s *Server) oidcConfig(ctx context.Context) oidc.Config {
 		Scopes:        base.Scopes,
 		UsernameClaim: base.UsernameClaim,
 		AllowedEmails: base.AllowedEmails,
-	}
-	if v := s.settingString(ctx, settingOIDCEnabled); v != "" {
-		cfg.Enabled = strings.EqualFold(v, "true")
-	}
-	if v := s.settingString(ctx, settingOIDCIssuer); v != "" {
-		cfg.Issuer = v
-	}
-	if v := s.settingString(ctx, settingOIDCClientID); v != "" {
-		cfg.ClientID = v
-	}
-	if v := s.settingString(ctx, settingOIDCRedirectURL); v != "" {
-		cfg.RedirectURL = v
-	}
-	if v := s.settingString(ctx, settingOIDCUsernameClaim); v != "" {
-		cfg.UsernameClaim = v
-	}
-	if list := s.settingStringList(ctx, settingOIDCScopes); len(list) > 0 {
-		cfg.Scopes = list
-	}
-	if list := s.settingStringList(ctx, settingOIDCAllowedEmails); list != nil {
-		cfg.AllowedEmails = list
-	}
-	if enc := s.settingString(ctx, settingOIDCClientSecret); enc != "" {
-		if plain, err := crypt.DecryptBase64(s.key, enc); err == nil {
-			cfg.ClientSecret = string(plain)
-		} else {
-			s.log.Warn("OIDC client secret 解密失敗，沿用配置檔值", "error", err)
-		}
-	}
-	_ = oidc.Normalize(&cfg)
-	return cfg
-}
-
-// settingStringList 讀取以 JSON 字串陣列保存的設定項；未設定時回 nil。
-func (s *Server) settingStringList(ctx context.Context, key string) []string {
-	raw := strings.TrimSpace(s.settingString(ctx, key))
-	if raw == "" {
-		return nil
-	}
-	var list []string
-	if err := json.Unmarshal([]byte(raw), &list); err == nil {
-		return list
-	}
-	// 容忍逗號分隔的舊格式
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if v := strings.TrimSpace(p); v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
+	})
 }
 
 // localLoginEnabled 回報本地管理員密碼登入是否可用。

@@ -67,6 +67,7 @@ func NewRootCmd() *cobra.Command {
 		newAgentCmd(),
 		newAdminCmd(f),
 		newChannelCmd(f),
+		newOIDCCmd(f),
 		newPluginSandboxCmd(),
 	)
 	return root
