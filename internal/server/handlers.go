@@ -905,10 +905,12 @@ type settingsData struct {
 		// 以 CredentialStore（settings 優先）為準，與 Telegram 頁顯示一致
 		CredentialsSet bool `json:"credentials_set"`
 	} `json:"telegram"`
-	// Auth 只暴露使用者名稱與是否已初始化，絕不回傳密碼或雜湊。
+	// Auth 只暴露使用者名稱、初始化狀態與 OIDC 設定（secret 僅回報是否已設定）。
 	Auth struct {
-		Username    string `json:"username"`
-		Initialized bool   `json:"initialized"`
+		Username          string         `json:"username"`
+		Initialized       bool           `json:"initialized"`
+		OIDC              oidcStatusView `json:"oidc"`
+		LocalLoginEnabled bool           `json:"local_login_enabled"`
 	} `json:"auth"`
 	Archive struct {
 		SaveMetadata     bool   `json:"save_metadata"`
@@ -989,6 +991,8 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.Telegram.CredentialsSet = s.credStore.CredentialsSet(ctx)
 	v.Auth.Username = adminauth.Username(ctx, s.db)
 	v.Auth.Initialized = adminauth.Initialized(ctx, s.db)
+	v.Auth.OIDC = s.oidcView(ctx)
+	v.Auth.LocalLoginEnabled = v.Auth.OIDC.LocalLoginEnabled
 	v.Archive.SaveMetadata = strings.EqualFold(s.settingString(ctx, "archive.save_metadata"), "true")
 	v.Archive.FilenameTemplate = s.settingString(ctx, "archive.filename_template")
 	v.Archive.ConflictPolicy = s.settingString(ctx, "archive.conflict_policy")

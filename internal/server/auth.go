@@ -19,11 +19,14 @@ import (
 
 // sessionRecord 為會話的資料庫表示（token 只存 SHA-256 雜湊）。
 type sessionRecord struct {
-	ID        int64
-	TokenHash string
-	CSRFToken string
-	ExpiresAt int64
-	RevokedAt sql.NullInt64
+	ID         int64
+	TokenHash  string
+	CSRFToken  string
+	ExpiresAt  int64
+	RevokedAt  sql.NullInt64
+	AuthMethod string
+	Subject    sql.NullString
+	Email      sql.NullString
 }
 
 // loginAttemptContext 為登入限流檢查結果。
@@ -99,8 +102,9 @@ func boolToInt(b bool) int64 {
 }
 
 // createSession 建立會話：生成 token 與 CSRF token，DB 存雜湊。
+// authMethod 記錄身份來源（local/oidc）；OIDC 會話一併保存 IdP 的 sub 與 email。
 // 回傳 (明文 token, csrf token)。
-func (s *Server) createSession(ip string) (string, string, error) {
+func (s *Server) createSession(ip, authMethod, subject, email string) (string, string, error) {
 	token, err := randomToken()
 	if err != nil {
 		return "", "", err
@@ -109,12 +113,16 @@ func (s *Server) createSession(ip string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	if strings.TrimSpace(authMethod) == "" {
+		authMethod = "local"
+	}
 	now := time.Now()
 	_, err = s.db.Exec(`INSERT INTO sessions
-		(token_hash, csrf_token, created_ip, created_at, last_seen_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
+		(token_hash, csrf_token, created_ip, created_at, last_seen_at, expires_at, auth_method, subject, email)
+		VALUES (?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''))`,
 		hashToken(token), csrf, ip, now.UnixMilli(), now.UnixMilli(),
-		now.Add(time.Duration(s.cfg.Auth.SessionMaxHours)*time.Hour).UnixMilli())
+		now.Add(time.Duration(s.cfg.Auth.SessionMaxHours)*time.Hour).UnixMilli(),
+		authMethod, strings.TrimSpace(subject), strings.TrimSpace(email))
 	if err != nil {
 		return "", "", err
 	}
@@ -129,9 +137,11 @@ func (s *Server) lookupSession(r *http.Request) (*sessionRecord, error) {
 	}
 	var rec sessionRecord
 	var lastSeen sql.NullInt64
-	err = s.db.QueryRow(`SELECT token_hash, csrf_token, expires_at, revoked_at, last_seen_at
+	err = s.db.QueryRow(`SELECT token_hash, csrf_token, expires_at, revoked_at, last_seen_at,
+		auth_method, subject, email
 		FROM sessions WHERE token_hash = ?`, hashToken(c.Value)).
-		Scan(&rec.TokenHash, &rec.CSRFToken, &rec.ExpiresAt, &rec.RevokedAt, &lastSeen)
+		Scan(&rec.TokenHash, &rec.CSRFToken, &rec.ExpiresAt, &rec.RevokedAt, &lastSeen,
+			&rec.AuthMethod, &rec.Subject, &rec.Email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("session not found")
 	}
@@ -272,6 +282,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		username = s.cfg.Auth.Username
 	}
 
+	// 本地登入開關：OIDC 啟用且未開啟本地登入時，密碼登入一律拒絕。
+	// OIDC 未啟用時此檢查自動放行（否則完全無法登入）。
+	if !s.localLoginEnabled(r.Context()) {
+		writeError(w, http.StatusForbidden, "LOCAL_LOGIN_DISABLED",
+			"本地密碼登入已停用，請使用 SSO 登入")
+		return
+	}
+
 	ip := s.clientIP(r)
 	start := time.Now()
 
@@ -307,7 +325,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "內部錯誤")
 		return
 	}
-	token, csrf, err := s.createSession(ip)
+	token, csrf, err := s.createSession(ip, "local", username, "")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "建立會話失敗")
 		return
@@ -395,15 +413,18 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 var setupLimiter = &ipWindowLimiter{counts: make(map[string][]int64)}
 
 // handleSetupStatus 回報是否已完成管理員初始化（公開端點；前端據此顯示 OOBE）。
+// OIDC 已啟用時前端跳過 OOBE（本地憑證可在需要救援時再由 CLI 設定）。
 // 只暴露布林與建議使用者名稱，不洩露任何憑證狀態細節。
 func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 	suggested := strings.TrimSpace(s.cfg.Auth.Username)
 	if suggested == "" {
 		suggested = "admin"
 	}
+	oidcEnabled := s.oidcConfig(r.Context()).Enabled
 	writeJSON(w, map[string]any{
 		"initialized":        adminauth.Initialized(r.Context(), s.db),
 		"suggested_username": suggested,
+		"oidc_enabled":       oidcEnabled,
 	})
 }
 
@@ -438,7 +459,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, csrf, err := s.createSession(ip)
+	token, csrf, err := s.createSession(ip, "local", strings.TrimSpace(req.Username), "")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "建立會話失敗")
 		return
@@ -500,6 +521,8 @@ func (s *Server) handleSessionInfo(w http.ResponseWriter, r *http.Request) {
 		"csrf_token":  rec.CSRFToken,
 		"expires_at":  rec.ExpiresAt,
 		"csrf_cookie": csrfCookie,
+		"auth_method": rec.AuthMethod,
+		"email":       rec.Email.String,
 	})
 }
 

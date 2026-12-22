@@ -126,7 +126,7 @@ func TestLoginLockoutDoesNotExtendAndCleanupPrunesAttempts(t *testing.T) {
 
 func TestSettingsPutWhitelistAndValidation(t *testing.T) {
 	srv, _ := newTestServerForAuth(t)
-	token, csrf, err := srv.createSession("127.0.0.1")
+	token, csrf, err := srv.createSession("127.0.0.1", "local", "admin", "")
 	if err != nil {
 		t.Fatal(err)
 	}

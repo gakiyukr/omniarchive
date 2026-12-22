@@ -19,6 +19,7 @@ import (
 	"github.com/gakiyukr/tg-archive/internal/external"
 	"github.com/gakiyukr/tg-archive/internal/nodes"
 	"github.com/gakiyukr/tg-archive/internal/notify"
+	"github.com/gakiyukr/tg-archive/internal/oidc"
 	"github.com/gakiyukr/tg-archive/internal/plugins"
 	"github.com/gakiyukr/tg-archive/internal/rules"
 	"github.com/gakiyukr/tg-archive/internal/service"
@@ -74,6 +75,13 @@ type Server struct {
 	telegraphAPIBase string
 	// channelScans 管理背景頻道歷史掃描（同時最多一個，完成後短期保留結果）。
 	channelScans *channelScanManager
+	// OIDC SSO：provider 依設定指紋快取（設定變更即重建），
+	// states 保存進行中的授權請求（單次使用、10 分鐘過期）。
+	oidcMu        sync.Mutex
+	oidcCached    *oidc.Provider
+	oidcCachedKey string
+	oidcStateMu   sync.Mutex
+	oidcStates    *oidc.StateStore
 	// startedAt 記錄進程啟動時間（供 /api/system/info 計算運行時長）
 	startedAt time.Time
 	// restartFn 供 /api/system/restart 與 /api/system/update 觸發優雅關機並重啟
@@ -104,7 +112,7 @@ func (s *Server) triggerRestart(w http.ResponseWriter) {
 // New 建立伺服器（含管理員密碼確保邏輯）。
 func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySize]byte) (*Server, error) {
 	s := &Server{cfg: cfg, log: log, db: db, key: key, startedAt: time.Now(),
-		channelScans: newChannelScanManager()}
+		channelScans: newChannelScanManager(), oidcStates: oidc.NewStateStore()}
 	s.credStore = service.NewCredentialStore(db, key, cfg.Telegram)
 	s.accounts = service.NewAccountService(db, key, cfg.Paths.AccountSessions,
 		s.credStore, cfg.Telegram, log)
@@ -252,6 +260,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/auth/logout_all", s.requireAuthCSRF(s.handleLogoutAll))
 	mux.Handle("PUT /api/auth/password", s.requireAuthCSRF(s.handleChangePassword))
 	mux.Handle("GET /api/auth/session", s.requireAuth(s.handleSessionInfo))
+	// OIDC SSO：status/start/callback 為公開端點（登入前流程），
+	// 測試與保存需管理員會話 + CSRF
+	mux.HandleFunc("GET /api/auth/oidc/status", s.handleOIDCStatus)
+	mux.HandleFunc("GET /api/auth/oidc/start", s.handleOIDCStart)
+	mux.HandleFunc("GET /api/auth/oidc/callback", s.handleOIDCCallback)
+	mux.Handle("POST /api/settings/oidc/test", s.requireAuthCSRF(s.handleOIDCSettingsTest))
+	mux.Handle("PUT /api/settings/oidc", s.requireAuthCSRF(s.handleOIDCSettingsPut))
 
 	// API（需認證；狀態變更另經 CSRF）
 	mux.Handle("GET /api/chats", s.requireAuth(s.handleChatsList))

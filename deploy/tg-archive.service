@@ -12,11 +12,14 @@ Type=simple
 User=tg-archive
 Group=tg-archive
 
-# 敏感值（API Hash）建議經 EnvironmentFile 注入（0600 權限）；Web 管理員帳號
-# 改由首次訪問的 OOBE 頁面或 `tg-archive admin init` 設定：
+# 敏感值（API Hash、OIDC client secret）建議經 EnvironmentFile 注入（0600 權限）；
+# Web 管理員帳號改由首次訪問的 OOBE 頁面或 `tg-archive admin init` 設定：
 #   /etc/tg-archive/env 內容示例：
 #     TG_ARCHIVE_API_ID=123456
 #     TG_ARCHIVE_API_HASH=xxxx
+#     TG_ARCHIVE_OIDC_CLIENT_SECRET=xxxx
+#     # 忘記 SSO / IdP 設定錯誤時的救援入口（重啟後可用本地密碼登入）
+#     TG_ARCHIVE_LOCAL_LOGIN_ENABLED=true
 EnvironmentFile=-/etc/tg-archive/env
 
 # 配置檔（啟動引導；運行時設置走 SQLite 熱更新）

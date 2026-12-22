@@ -5,10 +5,13 @@ go 1.27
 require (
 	github.com/chromedp/cdproto v0.161.4
 	github.com/chromedp/chromedp v0.24.8
+	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/dop251/goja v0.0.0-20261217183848-33019b5bd0fd
+	github.com/go-jose/go-jose/v4 v4.1.8
 	github.com/gotd/contrib v0.26.0
 	github.com/gotd/td v0.166.0
 	github.com/spf13/cobra v1.10.2
+	golang.org/x/oauth2 v0.38.0
 	golang.org/x/term v0.48.0
 	golang.org/x/time v0.15.0
 	gopkg.in/yaml.v3 v3.0.1

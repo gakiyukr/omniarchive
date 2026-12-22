@@ -90,18 +90,22 @@ export default function App() {
 
   // 啟動時先確認是否已完成初始化（OOBE）：未初始化時任何請求都會 401，
   // 必須先讓使用者設定管理員帳號，否則會看到一個永遠登不進去的登入頁。
+  // OIDC 已啟用時跳過 OOBE：SSO 登入成功即為管理員，本地憑證僅作救援用途。
   useEffect(() => {
     api
-      .get<{ initialized?: boolean; suggested_username?: string }>("/api/setup/status")
+      .get<{ initialized?: boolean; suggested_username?: string; oidc_enabled?: boolean }>(
+        "/api/setup/status",
+      )
       .then((st) => {
-        setInitialized(st.initialized !== false);
+        setInitialized(st.initialized !== false || Boolean(st.oidc_enabled));
         if (st.suggested_username) setSuggestedUsername(st.suggested_username);
       })
       // 舊版後端沒有此端點時視為已初始化，維持原本登入流程
       .catch(() => setInitialized(true));
   }, []);
 
-  // 啟動時以 /api/auth/session 檢查會話有效性（HttpOnly Cookie 由瀏覽器自動攜帶）
+  // 啟動時以 /api/auth/session 檢查會話有效性（HttpOnly Cookie 由瀏覽器自動攜帶）。
+  // 依賴 initialized：初始化狀態確定前 authed 必須保持 null，否則會誤顯示登入頁。
   useEffect(() => {
     if (initialized !== true) return;
     api
@@ -111,7 +115,7 @@ export default function App() {
     const onUnauth = () => setAuthed(false);
     window.addEventListener("tgarch:unauthorized", onUnauth);
     return () => window.removeEventListener("tgarch:unauthorized", onUnauth);
-  }, []);
+  }, [initialized]);
 
   const logout = useCallback(async () => {
     try {

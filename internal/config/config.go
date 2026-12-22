@@ -16,6 +16,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/gakiyukr/tg-archive/internal/oidc"
 )
 
 // 環境變數名稱常數；統一以 TG_ARCHIVE_ 為前綴，避免與其他工具衝突。
@@ -33,6 +35,17 @@ const (
 	envSevenZip        = envPrefix + "SEVENZIP_PATH"
 	envDownloadWorkers = envPrefix + "DOWNLOAD_WORKERS"
 	envUploadWorkers   = envPrefix + "UPLOAD_WORKERS"
+
+	// OIDC SSO（secret 僅經環境變數或 Web 設定注入，不落 YAML）
+	envOIDCEnabled      = envPrefix + "OIDC_ENABLED"
+	envOIDCIssuer       = envPrefix + "OIDC_ISSUER"
+	envOIDCClientID     = envPrefix + "OIDC_CLIENT_ID"
+	envOIDCClientSecret = envPrefix + "OIDC_CLIENT_SECRET"
+	envOIDCRedirectURL  = envPrefix + "OIDC_REDIRECT_URL"
+	envOIDCScopes       = envPrefix + "OIDC_SCOPES"
+	envOIDCClaim        = envPrefix + "OIDC_USERNAME_CLAIM"
+	envOIDCAllowed      = envPrefix + "OIDC_ALLOWED_EMAILS"
+	envLocalLogin       = envPrefix + "LOCAL_LOGIN_ENABLED"
 )
 
 // 上傳配置模式；對應架構文件 §7.5 的 rclone 雙模式設計。
@@ -70,11 +83,28 @@ type ServerConfig struct {
 // AuthConfig 定義 Web 管理員認證參數。
 type AuthConfig struct {
 	// Username 僅作為尚未初始化（OOBE）時的建議值；初始化後以 settings 表為準。
-	Username         string `yaml:"username"`
-	SessionMaxHours  int    `yaml:"session_max_hours"`
-	IdleMaxMinutes   int    `yaml:"idle_max_minutes"`
-	MaxLoginFailures int    `yaml:"max_login_failures"`
-	LockoutMinutes   int    `yaml:"lockout_minutes"`
+	Username string `yaml:"username"`
+	// LocalLoginEnabled 控制是否允許本地管理員密碼登入；未配置 OIDC 時一律視為啟用。
+	LocalLoginEnabled bool       `yaml:"local_login_enabled"`
+	OIDC              OIDCConfig `yaml:"oidc"`
+	SessionMaxHours   int        `yaml:"session_max_hours"`
+	IdleMaxMinutes    int        `yaml:"idle_max_minutes"`
+	MaxLoginFailures  int        `yaml:"max_login_failures"`
+	LockoutMinutes    int        `yaml:"lockout_minutes"`
+}
+
+// OIDCConfig 定義 SSO（OpenID Connect）認證參數。
+// ClientSecret 不落 YAML：僅經 TG_ARCHIVE_OIDC_CLIENT_SECRET 或 Web 設定（AES-GCM 加密）提供。
+type OIDCConfig struct {
+	Enabled       bool     `yaml:"enabled"`
+	Issuer        string   `yaml:"issuer"`
+	ClientID      string   `yaml:"client_id"`
+	ClientSecret  string   `yaml:"-"`
+	RedirectURL   string   `yaml:"redirect_url"`
+	Scopes        []string `yaml:"scopes"`
+	UsernameClaim string   `yaml:"username_claim"`
+	// AllowedEmails 為空代表不限制（單人使用情境）。
+	AllowedEmails []string `yaml:"allowed_emails"`
 }
 
 // TelegramConfig 定義 MTProto 帳號參數（https://my.telegram.org/apps 取得）。
@@ -154,6 +184,10 @@ func Default() *Config {
 			IdleMaxMinutes:   60,
 			MaxLoginFailures: 5,
 			LockoutMinutes:   15,
+			OIDC: OIDCConfig{
+				Scopes:        []string{"openid", "profile", "email"},
+				UsernameClaim: "preferred_username",
+			},
 		},
 		Telegram: TelegramConfig{
 			DeviceModel: "tg-archive",
@@ -259,6 +293,24 @@ func applyEnv(c *Config) {
 			}
 		}
 	}
+	setBool := func(env string, dst *bool) {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+			*dst = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+		}
+	}
+	setList := func(env string, dst *[]string) {
+		v := strings.TrimSpace(os.Getenv(env))
+		if v == "" {
+			return
+		}
+		var out []string
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+		*dst = out
+	}
 	setStr(envListen, &c.Server.Listen)
 	setStr(envDataDir, &c.Storage.DataDir)
 	setStr(envLogLevel, &c.Logging.Level)
@@ -275,6 +327,17 @@ func applyEnv(c *Config) {
 	}
 	setInt(envDownloadWorkers, &c.Limits.DownloadWorkers)
 	setInt(envUploadWorkers, &c.Limits.UploadWorkers)
+
+	// OIDC / 本地登入開關（secret 僅能由此或 Web 設定提供）
+	setBool(envOIDCEnabled, &c.Auth.OIDC.Enabled)
+	setStr(envOIDCIssuer, &c.Auth.OIDC.Issuer)
+	setStr(envOIDCClientID, &c.Auth.OIDC.ClientID)
+	setStr(envOIDCClientSecret, &c.Auth.OIDC.ClientSecret)
+	setStr(envOIDCRedirectURL, &c.Auth.OIDC.RedirectURL)
+	setStr(envOIDCClaim, &c.Auth.OIDC.UsernameClaim)
+	setList(envOIDCScopes, &c.Auth.OIDC.Scopes)
+	setList(envOIDCAllowed, &c.Auth.OIDC.AllowedEmails)
+	setBool(envLocalLogin, &c.Auth.LocalLoginEnabled)
 }
 
 // Normalize 派生路徑並驗證關鍵欄位；Load 內部已自動呼叫。
@@ -321,6 +384,10 @@ func (c *Config) Normalize() error {
 	default:
 		return fmt.Errorf("無效的 upload.config_mode %q（僅支援 %s / %s）",
 			c.Upload.ConfigMode, ModeUserConfig, ModeIsolated)
+	}
+
+	if err := normalizeOIDC(&c.Auth.OIDC); err != nil {
+		return err
 	}
 
 	if c.Limits.DownloadWorkers <= 0 {
@@ -405,7 +472,19 @@ server:
   tls: false
 
 auth:
+  # 本地管理員帳號（OOBE 或 tg-archive admin init 設定）；OIDC 啟用時作為救援入口
   username: admin
+  # 是否允許本地密碼登入；未配置 OIDC 時一律視為啟用（否則無法登入）
+  local_login_enabled: false
+  # SSO（OpenID Connect）；client_secret 僅經 TG_ARCHIVE_OIDC_CLIENT_SECRET 或 Web 設定提供
+  oidc:
+    enabled: false
+    issuer: https://auth.example.com/application/o/tg-archive/
+    client_id: tg-archive
+    redirect_url: https://tg.example.com/api/auth/oidc/callback
+    scopes: [openid, profile, email]
+    username_claim: preferred_username
+    allowed_emails: []
   session_max_hours: 24
   idle_max_minutes: 60
   max_login_failures: 5
@@ -454,4 +533,30 @@ logging:
   # 日誌目錄；留空使用 <data_dir>/logs
   # dir: /var/log/tg-archive
 `
+}
+
+// normalizeOIDC 以 internal/oidc 的共用規則補齊預設值並驗證必填欄位，
+// 確保 config 檔與 Web 保存的行為一致。
+func normalizeOIDC(o *OIDCConfig) error {
+	c := oidc.Config{
+		Enabled:       o.Enabled,
+		Issuer:        o.Issuer,
+		ClientID:      o.ClientID,
+		ClientSecret:  o.ClientSecret,
+		RedirectURL:   o.RedirectURL,
+		Scopes:        o.Scopes,
+		UsernameClaim: o.UsernameClaim,
+		AllowedEmails: o.AllowedEmails,
+	}
+	if err := oidc.Normalize(&c); err != nil {
+		return err
+	}
+	o.Issuer = c.Issuer
+	o.ClientID = c.ClientID
+	o.ClientSecret = c.ClientSecret
+	o.RedirectURL = c.RedirectURL
+	o.Scopes = c.Scopes
+	o.UsernameClaim = c.UsernameClaim
+	o.AllowedEmails = c.AllowedEmails
+	return nil
 }

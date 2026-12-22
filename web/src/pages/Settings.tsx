@@ -58,6 +58,20 @@ interface SettingsView {
   auth?: {
     username?: string;
     initialized?: boolean;
+    local_login_enabled?: boolean;
+    /** OIDC SSO 設定狀態；client_secret 僅回報是否已設定。 */
+    oidc?: {
+      enabled: boolean;
+      issuer: string;
+      client_id: string;
+      client_secret_set: boolean;
+      redirect_url: string;
+      scopes: string[];
+      username_claim: string;
+      allowed_emails: string[];
+      local_login_enabled: boolean;
+      local_login_locked: boolean;
+    };
   };
 }
 
@@ -104,6 +118,16 @@ interface ProxyTestResult {
   city?: string;
   error?: string;
   error_code?: string;
+}
+
+// OIDC 連線測試結果：discovery、JWKS 與 client 認證各自驗證到哪一步。
+interface OIDCTestResult {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_keys: number;
+  client_credentials_ok: boolean;
+  note?: string;
 }
 
 // 「測試 Chrome」的結果：啟動得到的版本，以及瀏覽器實際的網路出口。
@@ -334,6 +358,27 @@ export default function SettingsPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [changingPassword, setChangingPassword] = useState(false);
 
+  // OIDC SSO：獨立表單與端點（保存前由後端強制連線測試），不進通用 draft。
+  const [oidcForm, setOidcForm] = useState({
+    enabled: false,
+    issuer: "",
+    client_id: "",
+    client_secret: "",
+    redirect_url: "",
+    scopes: "openid, profile, email",
+    username_claim: "preferred_username",
+    allowed_emails: "",
+    local_login_enabled: false,
+  });
+  const [oidcTesting, setOidcTesting] = useState(false);
+  const [oidcSaving, setOidcSaving] = useState(false);
+  const [oidcTestResult, setOidcTestResult] = useState<OIDCTestResult | null>(null);
+  // 目前登入方式（auth_method/email）供「帳戶安全」頁顯示
+  const [sessionInfo, setSessionInfo] = useState<{
+    auth_method?: string;
+    email?: string;
+  } | null>(null);
+
   useEffect(() => {
     return subscribeRoute(() => setSection(sectionFromURL()));
   }, []);
@@ -374,6 +419,20 @@ export default function SettingsPage() {
       mediafire_chrome_headless: s.external?.mediafire_chrome_headless ?? false,
     });
     setExternalProxies(parseProxiesFromSettings(s));
+    // OIDC 表單：secret 不回顯，留空代表沿用既有值
+    const oidc = s.auth?.oidc;
+    setOidcForm({
+      enabled: Boolean(oidc?.enabled),
+      issuer: oidc?.issuer ?? "",
+      client_id: oidc?.client_id ?? "",
+      client_secret: "",
+      redirect_url: oidc?.redirect_url ?? "",
+      scopes: (oidc?.scopes?.length ? oidc.scopes : ["openid", "profile", "email"]).join(", "),
+      username_claim: oidc?.username_claim || "preferred_username",
+      allowed_emails: (oidc?.allowed_emails ?? []).join(", "),
+      local_login_enabled: Boolean(s.auth?.local_login_enabled),
+    });
+    setOidcTestResult(null);
   };
 
   const loadSettings = useCallback(async () => {
@@ -572,6 +631,65 @@ export default function SettingsPage() {
       setSaving(false);
     }
   };
+
+  // 解析逗號（或換行）分隔的清單，去除空白與空項。
+  const splitList = (raw: string): string[] =>
+    raw
+      .split(/[,\n]/)
+      .map((v) => v.trim())
+      .filter(Boolean);
+
+  // OIDC 設定請求：secret 留空代表沿用目前生效值。
+  const oidcPayload = () => ({
+    enabled: oidcForm.enabled,
+    issuer: oidcForm.issuer.trim(),
+    client_id: oidcForm.client_id.trim(),
+    client_secret: oidcForm.client_secret,
+    redirect_url: oidcForm.redirect_url.trim(),
+    scopes: splitList(oidcForm.scopes),
+    username_claim: oidcForm.username_claim.trim(),
+    allowed_emails: splitList(oidcForm.allowed_emails),
+    local_login_enabled: oidcForm.local_login_enabled,
+  });
+
+  const testOIDC = async () => {
+    setOidcTesting(true);
+    setOidcTestResult(null);
+    try {
+      const res = await api.post<{ ok: boolean; result: OIDCTestResult }>(
+        "/api/settings/oidc/test",
+        oidcPayload(),
+      );
+      setOidcTestResult(res.result);
+      notify.success("OIDC 連線測試通過");
+    } catch (e: any) {
+      notify.error(e.message);
+    } finally {
+      setOidcTesting(false);
+    }
+  };
+
+  const saveOIDC = async () => {
+    setOidcSaving(true);
+    setOidcTestResult(null);
+    try {
+      await api.put("/api/settings/oidc", oidcPayload());
+      notify.success("OIDC 設定已保存");
+      await loadSettings();
+    } catch (e: any) {
+      notify.error(e.message);
+    } finally {
+      setOidcSaving(false);
+    }
+  };
+
+  // 讀取目前會話的登入方式（本地密碼或 SSO email）
+  useEffect(() => {
+    api
+      .get<{ auth_method?: string; email?: string }>("/api/auth/session")
+      .then(setSessionInfo)
+      .catch(() => setSessionInfo(null));
+  }, []);
 
   const persistExternalProxies = async (
     nextList: ExternalProxyEntry[],
@@ -1645,6 +1763,15 @@ export default function SettingsPage() {
                       status={settings.auth?.initialized ? "enabled" : "disabled"}
                       label={settings.auth?.initialized ? "已初始化" : "未初始化"}
                     />
+                    <span className="ml-auto text-xs text-dim">目前登入方式</span>
+                    <StatusChip
+                      status={sessionInfo?.auth_method === "oidc" ? "enabled" : "disabled"}
+                      label={
+                        sessionInfo?.auth_method === "oidc"
+                          ? `SSO（${sessionInfo.email || "已驗證"}）`
+                          : "本地密碼"
+                      }
+                    />
                   </div>
 
                   <div className="grid max-w-xl gap-4">
@@ -1690,6 +1817,153 @@ export default function SettingsPage() {
                     >
                       {changingPassword ? "更新中…" : "更新密碼"}
                     </Button>
+                  </div>
+
+                  {/* OIDC SSO：保存前由後端強制做連線測試（discovery + JWKS + client 認證） */}
+                  <div className="space-y-4 rounded-xl border border-line bg-panel2/40 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <p className="text-sm font-medium text-main">單一登入（OIDC SSO）</p>
+                        <p className="mt-1 max-w-xl text-[11px] leading-relaxed text-dim">
+                          {"支援 Authentik、Keycloak、Authelia、Google 等標準 OIDC Provider。保存時會先驗證 discovery、JWKS 與 client 憑證；完整登入流程需實際以瀏覽器登入一次。Redirect URL 必須已在 IdP 端註冊。"}
+                        </p>
+                      </div>
+                      <StatusChip
+                        status={oidcForm.enabled ? "enabled" : "disabled"}
+                        label={oidcForm.enabled ? "已啟用" : "未啟用"}
+                      />
+                    </div>
+
+                    <label className="flex cursor-pointer items-center gap-2 text-sm text-soft">
+                      <Checkbox
+                        checked={oidcForm.enabled}
+                        onCheckedChange={(c) =>
+                          setOidcForm({
+                            ...oidcForm,
+                            enabled: c,
+                            // 從「未啟用」（本地登入被強制開啟）切到啟用時，
+                            // 預設關閉本地登入；使用者可再手動勾回作為救援入口。
+                            local_login_enabled:
+                              c && settings.auth?.oidc?.local_login_locked
+                                ? false
+                                : oidcForm.local_login_enabled,
+                          })
+                        }
+                      />
+                      <span>啟用 OIDC SSO 登入</span>
+                    </label>
+
+                    <div className="grid max-w-3xl gap-4 md:grid-cols-2">
+                      <SettingField label="Issuer" hint="IdP 的 issuer URL，必須與 discovery 文件完全一致。">
+                        <Input
+                          value={oidcForm.issuer}
+                          onChange={(e) => setOidcForm({ ...oidcForm, issuer: e.target.value })}
+                          placeholder="https://auth.example.com/application/o/tg-archive/"
+                        />
+                      </SettingField>
+                      <SettingField label="Client ID">
+                        <Input
+                          value={oidcForm.client_id}
+                          onChange={(e) => setOidcForm({ ...oidcForm, client_id: e.target.value })}
+                          placeholder="tg-archive"
+                        />
+                      </SettingField>
+                      <SettingField
+                        label="Client Secret"
+                        hint={
+                          settings.auth?.oidc?.client_secret_set
+                            ? "目前已有保存的 secret；留空代表沿用。"
+                            : "public client 可留空。"
+                        }
+                      >
+                        <Input
+                          type="password"
+                          value={oidcForm.client_secret}
+                          onChange={(e) => setOidcForm({ ...oidcForm, client_secret: e.target.value })}
+                          placeholder={settings.auth?.oidc?.client_secret_set ? "••••••（留空沿用）" : "輸入 client secret"}
+                          autoComplete="new-password"
+                        />
+                      </SettingField>
+                      <SettingField label="Redirect URL" hint="必須是 IdP 端已註冊的回呼位址。">
+                        <Input
+                          value={oidcForm.redirect_url}
+                          onChange={(e) => setOidcForm({ ...oidcForm, redirect_url: e.target.value })}
+                          placeholder="https://tg.example.com/api/auth/oidc/callback"
+                        />
+                      </SettingField>
+                      <SettingField label="Scopes" hint="逗號分隔；openid 會自動補在最前。">
+                        <Input
+                          value={oidcForm.scopes}
+                          onChange={(e) => setOidcForm({ ...oidcForm, scopes: e.target.value })}
+                          placeholder="openid, profile, email"
+                        />
+                      </SettingField>
+                      <SettingField label="Username claim" hint="取顯示名稱的 claim，預設 preferred_username。">
+                        <Input
+                          value={oidcForm.username_claim}
+                          onChange={(e) => setOidcForm({ ...oidcForm, username_claim: e.target.value })}
+                          placeholder="preferred_username"
+                        />
+                      </SettingField>
+                      <SettingField
+                        label="Email 白名單"
+                        spanFull
+                        hint="逗號分隔；留空代表不限制（單人使用時建議留空或填入自己的信箱）。"
+                      >
+                        <Input
+                          value={oidcForm.allowed_emails}
+                          onChange={(e) => setOidcForm({ ...oidcForm, allowed_emails: e.target.value })}
+                          placeholder="owner@example.com"
+                        />
+                      </SettingField>
+                    </div>
+
+                    <label className="flex cursor-pointer items-start gap-2 text-xs leading-relaxed text-soft">
+                      <Checkbox
+                        className="mt-0.5"
+                        checked={oidcForm.local_login_enabled}
+                        disabled={!oidcForm.enabled}
+                        onCheckedChange={(c) =>
+                          setOidcForm({ ...oidcForm, local_login_enabled: c })
+                        }
+                      />
+                      <span>
+                        保留本地管理員密碼登入（救援用）。未啟用 SSO 時本地登入一律可用；
+                        啟用 SSO 後預設關閉，忘記 IdP 設定時可改回開啟並重啟服務救援。
+                      </span>
+                    </label>
+
+                    {oidcTestResult && (
+                      <div className="rounded-lg border border-line bg-panel px-3 py-2 text-[11px] leading-relaxed text-soft">
+                        <p>Issuer：{oidcTestResult.issuer}</p>
+                        <p>授權端點：{oidcTestResult.authorization_endpoint}</p>
+                        <p>Token 端點：{oidcTestResult.token_endpoint}</p>
+                        <p>
+                          JWKS 金鑰：{oidcTestResult.jwks_keys} 把 · Client 認證：
+                          {oidcTestResult.client_credentials_ok ? "通過" : "失敗"}
+                        </p>
+                        {oidcTestResult.note && <p className="text-dim">{oidcTestResult.note}</p>}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap justify-end gap-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        isDisabled={oidcTesting || !oidcForm.enabled}
+                        onPress={testOIDC}
+                      >
+                        {oidcTesting ? "測試中…" : "測試連線"}
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        isDisabled={oidcSaving}
+                        onPress={saveOIDC}
+                      >
+                        {oidcSaving ? "驗證並保存中…" : "保存 SSO 設定"}
+                      </Button>
+                    </div>
                   </div>
                 </div>
               )}

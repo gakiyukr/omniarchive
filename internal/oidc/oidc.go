@@ -1,0 +1,436 @@
+// Package oidc 封裝 SSO（OpenID Connect）授權碼流程：discovery、授權碼交換、
+// ID Token 驗證與連線測試。設計給單人自託管使用：登入成功即為管理員，
+// email 白名單為可選限制（空清單代表不限制）。
+package oidc
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	gooidc "github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
+)
+
+var (
+	// ErrDisabled 表示 OIDC 未啟用。
+	ErrDisabled = errors.New("oidc: SSO 未啟用")
+	// ErrInvalidState 表示 state 不存在、已使用或已過期。
+	ErrInvalidState = errors.New("oidc: 授權狀態無效或已過期，請重新登入")
+	// ErrNonceMismatch 表示 ID Token 的 nonce 與發起時不一致（可能為重放）。
+	ErrNonceMismatch = errors.New("oidc: ID Token nonce 不符，已拒絕登入")
+	// ErrEmailNotAllowed 表示登入者的 email 不在允許清單內。
+	ErrEmailNotAllowed = errors.New("oidc: 此帳號未被允許登入")
+)
+
+// Config 為執行期的 OIDC 設定（已由呼叫端合併 settings/config/env 並正規化）。
+type Config struct {
+	Enabled       bool
+	Issuer        string
+	ClientID      string
+	ClientSecret  string
+	RedirectURL   string
+	Scopes        []string
+	UsernameClaim string
+	AllowedEmails []string
+}
+
+// Normalize 補齊預設值並在啟用時驗證必填欄位。
+// 未啟用時不驗證，讓既有部署不受影響；client_secret 允許為空（public client）。
+// config 檔載入與 Web 保存共用同一套規則，避免兩邊行為漂移。
+func Normalize(c *Config) error {
+	c.Issuer = strings.TrimSpace(c.Issuer)
+	c.ClientID = strings.TrimSpace(c.ClientID)
+	c.ClientSecret = strings.TrimSpace(c.ClientSecret)
+	c.RedirectURL = strings.TrimSpace(c.RedirectURL)
+	c.UsernameClaim = strings.TrimSpace(c.UsernameClaim)
+	if len(c.Scopes) == 0 {
+		c.Scopes = []string{"openid", "profile", "email"}
+	} else {
+		// openid 為 OIDC 的必要 scope，缺失時補在最前
+		hasOpenID := false
+		for _, sc := range c.Scopes {
+			if strings.EqualFold(strings.TrimSpace(sc), "openid") {
+				hasOpenID = true
+				break
+			}
+		}
+		if !hasOpenID {
+			c.Scopes = append([]string{"openid"}, c.Scopes...)
+		}
+	}
+	if c.UsernameClaim == "" {
+		c.UsernameClaim = "preferred_username"
+	}
+	// email 白名單正規化為小寫去空白；空清單代表不限制。
+	if len(c.AllowedEmails) > 0 {
+		cleaned := make([]string, 0, len(c.AllowedEmails))
+		for _, e := range c.AllowedEmails {
+			if v := strings.ToLower(strings.TrimSpace(e)); v != "" {
+				cleaned = append(cleaned, v)
+			}
+		}
+		c.AllowedEmails = cleaned
+	}
+	if !c.Enabled {
+		return nil
+	}
+	if c.Issuer == "" {
+		return errors.New("oidc: issuer 為必填（啟用 OIDC 時）")
+	}
+	if !strings.HasPrefix(c.Issuer, "https://") && !strings.HasPrefix(c.Issuer, "http://") {
+		return errors.New("oidc: issuer 必須是 http(s) URL")
+	}
+	if c.ClientID == "" {
+		return errors.New("oidc: client_id 為必填（啟用 OIDC 時）")
+	}
+	if c.RedirectURL == "" {
+		return errors.New("oidc: redirect_url 為必填（啟用 OIDC 時）")
+	}
+	if !strings.HasPrefix(c.RedirectURL, "https://") && !strings.HasPrefix(c.RedirectURL, "http://") {
+		return errors.New("oidc: redirect_url 必須是 http(s) URL")
+	}
+	return nil
+}
+
+// Provider 為已 discovery 的 IdP 連線與驗證器。
+type Provider struct {
+	cfg      Config
+	provider *gooidc.Provider
+	verifier *gooidc.IDTokenVerifier
+	oauth2   *oauth2.Config
+	// jwksURI / tokenEndpoint 供連線測試回報與 client 認證探測使用。
+	jwksURI       string
+	tokenEndpoint string
+}
+
+// State 為一次授權請求的伺服器端狀態（單次使用、帶過期）。
+type State struct {
+	Nonce    string
+	Verifier string
+	Expires  time.Time
+}
+
+// StateStore 保存進行中的授權請求。單實例部署下記憶體即可；重啟會丟失
+// 進行中的登入（使用者重新點一次即可），但不會影響任何已建立的會話。
+type StateStore struct {
+	mu     sync.Mutex
+	states map[string]State
+}
+
+// NewStateStore 建立授權狀態儲存。
+func NewStateStore() *StateStore {
+	return &StateStore{states: make(map[string]State)}
+}
+
+// Issue 產生新的 state、nonce 與 PKCE verifier。
+func (s *StateStore) Issue() (string, State, error) {
+	state, err := randomURLToken(32)
+	if err != nil {
+		return "", State{}, err
+	}
+	nonce, err := randomURLToken(32)
+	if err != nil {
+		return "", State{}, err
+	}
+	verifier, err := randomURLToken(32)
+	if err != nil {
+		return "", State{}, err
+	}
+	st := State{Nonce: nonce, Verifier: verifier, Expires: time.Now().Add(10 * time.Minute)}
+	s.mu.Lock()
+	s.cleanupLocked(time.Now())
+	s.states[state] = st
+	s.mu.Unlock()
+	return state, st, nil
+}
+
+// Take 取出並移除 state（單次使用）；不存在或過期回 false。
+func (s *StateStore) Take(state string) (State, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.cleanupLocked(now)
+	st, ok := s.states[state]
+	if !ok {
+		return State{}, false
+	}
+	delete(s.states, state)
+	if now.After(st.Expires) {
+		return State{}, false
+	}
+	return st, true
+}
+
+func (s *StateStore) cleanupLocked(now time.Time) {
+	for k, st := range s.states {
+		if now.After(st.Expires) {
+			delete(s.states, k)
+		}
+	}
+}
+
+// NewProvider 對 IdP 做 discovery 並建立驗證器。issuer 必須與 discovery 文件一致
+// （go-oidc 會驗證），缺少必要端點時回錯。
+func NewProvider(ctx context.Context, cfg Config, httpClient *http.Client) (*Provider, error) {
+	if !cfg.Enabled {
+		return nil, ErrDisabled
+	}
+	if strings.TrimSpace(cfg.Issuer) == "" || strings.TrimSpace(cfg.ClientID) == "" {
+		return nil, errors.New("oidc: issuer 與 client_id 為必填")
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	ctx = gooidc.ClientContext(ctx, httpClient)
+	provider, err := gooidc.NewProvider(ctx, cfg.Issuer)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: 無法取得 IdP 設定（%s）: %w", cfg.Issuer, err)
+	}
+	var discovery struct {
+		AuthEndpoint  string `json:"authorization_endpoint"`
+		TokenEndpoint string `json:"token_endpoint"`
+		JWKSURI       string `json:"jwks_uri"`
+	}
+	if err := provider.Claims(&discovery); err != nil {
+		return nil, fmt.Errorf("oidc: 解析 IdP 設定失敗: %w", err)
+	}
+	if discovery.AuthEndpoint == "" || discovery.TokenEndpoint == "" || discovery.JWKSURI == "" {
+		return nil, errors.New("oidc: IdP 設定缺少 authorization_endpoint / token_endpoint / jwks_uri")
+	}
+
+	scopes := cfg.Scopes
+	if len(scopes) == 0 {
+		scopes = []string{"openid", "profile", "email"}
+	}
+	return &Provider{
+		cfg:      cfg,
+		provider: provider,
+		verifier: provider.Verifier(&gooidc.Config{ClientID: cfg.ClientID}),
+		oauth2: &oauth2.Config{
+			ClientID:     cfg.ClientID,
+			ClientSecret: cfg.ClientSecret,
+			Endpoint:     provider.Endpoint(),
+			RedirectURL:  cfg.RedirectURL,
+			Scopes:       scopes,
+		},
+		jwksURI:       discovery.JWKSURI,
+		tokenEndpoint: discovery.TokenEndpoint,
+	}, nil
+}
+
+// AuthorizeURL 組出帶 nonce 與 PKCE(S256) 的授權網址。
+func (p *Provider) AuthorizeURL(state string, st State) string {
+	challenge := pkceChallenge(st.Verifier)
+	return p.oauth2.AuthCodeURL(state,
+		oauth2.AccessTypeOnline,
+		oauth2.SetAuthURLParam("nonce", st.Nonce),
+		oauth2.SetAuthURLParam("code_challenge", challenge),
+		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
+	)
+}
+
+// Exchange 以授權碼交換 token，並帶上 PKCE verifier。
+func (p *Provider) Exchange(ctx context.Context, code, verifier string) (*oauth2.Token, error) {
+	token, err := p.oauth2.Exchange(ctx, code,
+		oauth2.SetAuthURLParam("code_verifier", verifier))
+	if err != nil {
+		return nil, fmt.Errorf("oidc: 授權碼交換失敗: %w", err)
+	}
+	return token, nil
+}
+
+// Claims 為登入者從 ID Token 取出的身分別資訊。
+type Claims struct {
+	Subject       string
+	Email         string
+	EmailVerified bool
+	Username      string
+}
+
+// VerifyIDToken 驗證簽章、iss、aud、exp 與 nonce，並取出身份資訊。
+func (p *Provider) VerifyIDToken(ctx context.Context, rawIDToken, nonce string) (*Claims, error) {
+	if strings.TrimSpace(rawIDToken) == "" {
+		return nil, errors.New("oidc: 回應缺少 id_token")
+	}
+	idToken, err := p.verifier.Verify(ctx, rawIDToken)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: ID Token 驗證失敗: %w", err)
+	}
+	// OIDC 規範要求：請求帶了 nonce，ID Token 必須帶回完全相同的值。
+	// 缺少 nonce 或值不符都代表此 token 不是本次授權請求的回應。
+	if idToken.Nonce != nonce {
+		return nil, ErrNonceMismatch
+	}
+	var raw map[string]any
+	if err := idToken.Claims(&raw); err != nil {
+		return nil, fmt.Errorf("oidc: 解析 ID Token 失敗: %w", err)
+	}
+	claims := &Claims{Subject: idToken.Subject}
+	if v, ok := raw["email"].(string); ok {
+		claims.Email = strings.TrimSpace(v)
+	}
+	if v, ok := raw["email_verified"].(bool); ok {
+		claims.EmailVerified = v
+	}
+	claimName := strings.TrimSpace(p.cfg.UsernameClaim)
+	if claimName == "" {
+		claimName = "preferred_username"
+	}
+	if v, ok := raw[claimName].(string); ok {
+		claims.Username = strings.TrimSpace(v)
+	}
+	if claims.Username == "" {
+		if v, ok := raw["preferred_username"].(string); ok {
+			claims.Username = strings.TrimSpace(v)
+		}
+	}
+	if claims.Username == "" && claims.Email != "" {
+		claims.Username = claims.Email
+	}
+	if claims.Username == "" {
+		claims.Username = claims.Subject
+	}
+	return claims, nil
+}
+
+// EmailAllowed 依白名單判斷是否允許登入；空清單代表不限制。
+func (c Config) EmailAllowed(email string) bool {
+	if len(c.AllowedEmails) == 0 {
+		return true
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	for _, allowed := range c.AllowedEmails {
+		if strings.ToLower(strings.TrimSpace(allowed)) == email {
+			return true
+		}
+	}
+	return false
+}
+
+// TestResult 為連線測試的結果，供設定頁顯示驗證到哪一步。
+type TestResult struct {
+	Issuer            string `json:"issuer"`
+	AuthEndpoint      string `json:"authorization_endpoint"`
+	TokenEndpoint     string `json:"token_endpoint"`
+	JWKSKeys          int    `json:"jwks_keys"`
+	ClientCredentials bool   `json:"client_credentials_ok"`
+	Note              string `json:"note,omitempty"`
+}
+
+// TestConnection 驗證 OIDC 設定的可用性：
+//  1. discovery 可達、issuer 相符、必要端點齊全
+//  2. JWKS 可取得至少一把金鑰
+//  3. client 憑證可用：對 token endpoint 送假授權碼，回應不得為 invalid_client /
+//     unauthorized_client（收到 invalid_grant / invalid_request 代表 client 認證通過）
+//
+// 完整授權碼流程（瀏覽器重定向）無法在此驗證，需實際登入一次。
+func TestConnection(ctx context.Context, cfg Config, httpClient *http.Client) (*TestResult, error) {
+	p, err := NewProvider(ctx, cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	res := &TestResult{
+		Issuer:        cfg.Issuer,
+		AuthEndpoint:  p.oauth2.Endpoint.AuthURL,
+		TokenEndpoint: p.tokenEndpoint,
+	}
+
+	// 2. JWKS 可取得金鑰
+	jwksCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(jwksCtx, http.MethodGet, p.jwksURI, nil)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: 建立 JWKS 請求失敗: %w", err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: 取得 JWKS 失敗: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("oidc: JWKS 端點回應 HTTP %d", resp.StatusCode)
+	}
+	var jwks struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &jwks); err != nil {
+		return nil, fmt.Errorf("oidc: JWKS 格式錯誤: %w", err)
+	}
+	if len(jwks.Keys) == 0 {
+		return nil, errors.New("oidc: JWKS 沒有任何金鑰")
+	}
+	res.JWKSKeys = len(jwks.Keys)
+
+	// 3. client 憑證：假授權碼探測
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {"tg-archive-connection-test"},
+		"redirect_uri":  {cfg.RedirectURL},
+		"client_id":     {cfg.ClientID},
+		"code_verifier": {"tg-archive-connection-test-verifier-0123456789abcdef"},
+	}
+	if cfg.ClientSecret != "" {
+		form.Set("client_secret", cfg.ClientSecret)
+	}
+	tokenCtx, cancelToken := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelToken()
+	reqToken, err := http.NewRequestWithContext(tokenCtx, http.MethodPost, p.tokenEndpoint,
+		strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("oidc: 建立 token 請求失敗: %w", err)
+	}
+	reqToken.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqToken.Header.Set("Accept", "application/json")
+	respToken, err := httpClient.Do(reqToken)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: 呼叫 token 端點失敗: %w", err)
+	}
+	defer respToken.Body.Close()
+	tokenBody, _ := io.ReadAll(io.LimitReader(respToken.Body, 1<<20))
+	var errResp struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(tokenBody, &errResp)
+	switch errResp.Error {
+	case "invalid_client", "unauthorized_client":
+		return nil, fmt.Errorf("oidc: client 認證失敗（%s）：請確認 client_id 與 client_secret", errResp.Error)
+	}
+	// 部分 IdP 以 401 表示 client 認證失敗且不帶 error 欄位
+	if respToken.StatusCode == http.StatusUnauthorized && errResp.Error == "" {
+		return nil, errors.New("oidc: client 認證失敗（HTTP 401）：請確認 client_id 與 client_secret")
+	}
+	// 其他錯誤（invalid_grant / invalid_request）代表 client 已被 IdP 接受
+	res.ClientCredentials = true
+	res.Note = "已完成 discovery、JWKS 與 client 認證檢查；完整登入流程需實際以瀏覽器登入一次。"
+	return res, nil
+}
+
+// pkceChallenge 計算 PKCE S256 challenge。
+func pkceChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// randomURLToken 產生 n 位元組的隨機值並以 base64url（無填充）編碼。
+func randomURLToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("oidc: 生成隨機值失敗: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
