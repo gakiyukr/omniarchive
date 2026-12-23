@@ -54,12 +54,12 @@ interface SettingsView {
     mediafire_browser_timeout_sec?: number;
     mediafire_chrome_headless?: boolean;
   };
-  /** 管理員帳號狀態：使用者名稱與是否已初始化，不含密碼或雜湊。 */
+  /** 認證狀態：所有者信箱、owner_sub 鎖定與 OIDC 設定（secret 僅回報是否已設定）。 */
   auth?: {
-    username?: string;
-    initialized?: boolean;
-    local_login_enabled?: boolean;
-    /** OIDC SSO 設定狀態；client_secret 僅回報是否已設定。 */
+    owner_email?: string;
+    require_email_verified?: boolean;
+    owner_sub_locked?: boolean;
+    owner_sub_prefix?: string;
     oidc?: {
       enabled: boolean;
       issuer: string;
@@ -69,8 +69,6 @@ interface SettingsView {
       scopes: string[];
       username_claim: string;
       allowed_emails: string[];
-      local_login_enabled: boolean;
-      local_login_locked: boolean;
     };
   };
 }
@@ -351,14 +349,10 @@ export default function SettingsPage() {
   const [testingProxyKey, setTestingProxyKey] = useState<string | null>(null);
   const [proxyTestResults, setProxyTestResults] = useState<Record<string, ProxyTestResult>>({});
 
-  // 帳戶安全：修改管理員密碼。密碼欄位刻意不進 draft（不參與通用保存流程），
-  // 提交後立即清空，避免留在表單狀態裡。
-  const [currentPassword, setCurrentPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [changingPassword, setChangingPassword] = useState(false);
+  // owner_sub 鎖定清除狀態。
+  const [resettingOwnerSub, setResettingOwnerSub] = useState(false);
 
-  // OIDC SSO：獨立表單與端點（保存前由後端強制連線測試），不進通用 draft。
+  // OIDC SSO 與所有者身分：獨立表單與端點（保存前由後端強制連線測試），不進通用 draft。
   const [oidcForm, setOidcForm] = useState({
     enabled: false,
     issuer: "",
@@ -368,7 +362,8 @@ export default function SettingsPage() {
     scopes: "openid, profile, email",
     username_claim: "preferred_username",
     allowed_emails: "",
-    local_login_enabled: false,
+    owner_email: "",
+    require_email_verified: true,
   });
   const [oidcTesting, setOidcTesting] = useState(false);
   const [oidcSaving, setOidcSaving] = useState(false);
@@ -430,7 +425,8 @@ export default function SettingsPage() {
       scopes: (oidc?.scopes?.length ? oidc.scopes : ["openid", "profile", "email"]).join(", "),
       username_claim: oidc?.username_claim || "preferred_username",
       allowed_emails: (oidc?.allowed_emails ?? []).join(", "),
-      local_login_enabled: Boolean(s.auth?.local_login_enabled),
+      owner_email: s.auth?.owner_email ?? "",
+      require_email_verified: s.auth?.require_email_verified !== false,
     });
     setOidcTestResult(null);
   };
@@ -649,7 +645,8 @@ export default function SettingsPage() {
     scopes: splitList(oidcForm.scopes),
     username_claim: oidcForm.username_claim.trim(),
     allowed_emails: splitList(oidcForm.allowed_emails),
-    local_login_enabled: oidcForm.local_login_enabled,
+    owner_email: oidcForm.owner_email.trim().toLowerCase(),
+    require_email_verified: oidcForm.require_email_verified,
   });
 
   const testOIDC = async () => {
@@ -822,40 +819,19 @@ export default function SettingsPage() {
     }
   };
 
-  // changePassword 獨立於通用保存流程：需要驗證當前密碼，且成功後會撤銷其他會話。
-  const changePassword = async () => {
-    if (!currentPassword) {
-      notify.error("請輸入當前密碼");
+  const resetOwnerSub = async () => {
+    if (!window.confirm("確定清除 owner_sub 鎖定？下一次 SSO 登入成功時會重新鎖定為當時的 sub。")) {
       return;
     }
-    if (newPassword.length < 8) {
-      notify.error("新密碼長度至少 8 個字元");
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      notify.error("兩次輸入的新密碼不一致");
-      return;
-    }
-    setChangingPassword(true);
+    setResettingOwnerSub(true);
     try {
-      const res = await api.put<{ ok: boolean; revoked_sessions?: number }>("/api/auth/password", {
-        current_password: currentPassword,
-        new_password: newPassword,
-      });
-      const revoked = res?.revoked_sessions ?? 0;
-      notify.success(
-        revoked > 0
-          ? `密碼已更新；已登出其他 ${revoked} 個裝置`
-          : "密碼已更新",
-      );
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
+      await api.post("/api/settings/owner-sub/reset");
+      notify.success("已清除 owner_sub 鎖定");
       await loadSettings();
     } catch (e: any) {
-      notify.error(e.message || "修改密碼失敗");
+      notify.error(e.message || "清除 owner_sub 失敗");
     } finally {
-      setChangingPassword(false);
+      setResettingOwnerSub(false);
     }
   };
 
@@ -1757,66 +1733,42 @@ export default function SettingsPage() {
               {section === "security" && (
                 <div className="space-y-5">
                   <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-panel2/40 px-4 py-3">
-                    <span className="text-sm font-medium text-main">管理員帳號</span>
-                    <span className="font-mono text-xs text-soft">{settings.auth?.username || "—"}</span>
-                    <StatusChip
-                      status={settings.auth?.initialized ? "enabled" : "disabled"}
-                      label={settings.auth?.initialized ? "已初始化" : "未初始化"}
-                    />
+                    <span className="text-sm font-medium text-main">所有者信箱</span>
+                    <span className="font-mono text-xs text-soft">{settings.auth?.owner_email || "—"}</span>
                     <span className="ml-auto text-xs text-dim">目前登入方式</span>
                     <StatusChip
                       status={sessionInfo?.auth_method === "oidc" ? "enabled" : "disabled"}
                       label={
                         sessionInfo?.auth_method === "oidc"
                           ? `SSO（${sessionInfo.email || "已驗證"}）`
-                          : "本地密碼"
+                          : sessionInfo?.auth_method === "emergency"
+                            ? "CLI 應急登入"
+                            : "未知"
                       }
                     />
                   </div>
 
-                  <div className="grid max-w-xl gap-4">
-                    <SettingField label="當前密碼">
-                      <Input
-                        type="password"
-                        value={currentPassword}
-                        onChange={(e) => setCurrentPassword(e.target.value)}
-                        placeholder="輸入目前的管理員密碼"
-                        autoComplete="current-password"
-                      />
-                    </SettingField>
-                    <SettingField label="新密碼" hint="至少 8 個字元；不可與當前密碼相同。">
-                      <Input
-                        type="password"
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        placeholder="8–128 個字元"
-                        autoComplete="new-password"
-                      />
-                    </SettingField>
-                    <SettingField label="確認新密碼">
-                      <Input
-                        type="password"
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="再次輸入新密碼"
-                        autoComplete="new-password"
-                      />
-                    </SettingField>
-                  </div>
-
-                  <p className="max-w-xl text-[11px] leading-relaxed text-dim">
-                    {"密碼以 PBKDF2-SHA256 加鹽雜湊存於 settings 表，資料庫外洩也無法還原；修改成功後會立即撤銷其他裝置的登入，僅保留當前會話。若忘記密碼，可在伺服器執行 omniarchive admin reset-password。"}
-                  </p>
-
-                  <div className="flex justify-end">
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-panel2/40 px-4 py-3">
+                    <span className="text-sm font-medium text-main">owner_sub 鎖定</span>
+                    <StatusChip
+                      status={settings.auth?.owner_sub_locked ? "enabled" : "disabled"}
+                      label={
+                        settings.auth?.owner_sub_locked
+                          ? `已鎖定（前 8 碼：${settings.auth?.owner_sub_prefix || "—"}）`
+                          : "未鎖定"
+                      }
+                    />
                     <Button
-                      variant="primary"
                       size="sm"
-                      isDisabled={changingPassword}
-                      onPress={changePassword}
+                      variant="secondary"
+                      isDisabled={!settings.auth?.owner_sub_locked || resettingOwnerSub}
+                      onPress={resetOwnerSub}
                     >
-                      {changingPassword ? "更新中…" : "更新密碼"}
+                      {resettingOwnerSub ? "清除中…" : "清除鎖定"}
                     </Button>
+                    <p className="w-full text-[11px] leading-relaxed text-dim">
+                      首次 SSO 登入成功時會自動鎖定 IdP 的 sub；之後必須同時符合 owner_email 與 owner_sub。更換 IdP 帳號或 sub 變更時可清除鎖定；修改 owner_email 也會自動清除。
+                    </p>
                   </div>
 
                   {/* OIDC SSO：保存前由後端強制做連線測試（discovery + JWKS + client 認證） */}
@@ -1825,7 +1777,7 @@ export default function SettingsPage() {
                       <div>
                         <p className="text-sm font-medium text-main">單一登入（OIDC SSO）</p>
                         <p className="mt-1 max-w-xl text-[11px] leading-relaxed text-dim">
-                          {"支援 Authentik、Keycloak、Authelia、Google 等標準 OIDC Provider。保存時會先驗證 discovery、JWKS 與 client 憑證；完整登入流程需實際以瀏覽器登入一次。Redirect URL 必須已在 IdP 端註冊。"}
+                          {"網頁僅接受 SSO 登入；SSO 損壞時在伺服器執行 omniarchive admin emergency-login 取得一次性應急連結。保存時會先驗證 discovery、JWKS 與 client 憑證；完整登入流程需實際以瀏覽器登入一次。Redirect URL 必須已在 IdP 端註冊。"}
                         </p>
                       </div>
                       <StatusChip
@@ -1837,23 +1789,25 @@ export default function SettingsPage() {
                     <label className="flex cursor-pointer items-center gap-2 text-sm text-soft">
                       <Checkbox
                         checked={oidcForm.enabled}
-                        onCheckedChange={(c) =>
-                          setOidcForm({
-                            ...oidcForm,
-                            enabled: c,
-                            // 從「未啟用」（本地登入被強制開啟）切到啟用時，
-                            // 預設關閉本地登入；使用者可再手動勾回作為救援入口。
-                            local_login_enabled:
-                              c && settings.auth?.oidc?.local_login_locked
-                                ? false
-                                : oidcForm.local_login_enabled,
-                          })
-                        }
+                        onCheckedChange={(c) => setOidcForm({ ...oidcForm, enabled: c })}
                       />
                       <span>啟用 OIDC SSO 登入</span>
                     </label>
 
                     <div className="grid max-w-3xl gap-4 md:grid-cols-2">
+                      <SettingField
+                        label="所有者信箱（owner_email）"
+                        spanFull
+                        hint="僅此信箱的 SSO 登入會被接受；正規化（去空白轉小寫）後若變更會自動清除 owner_sub 鎖定。"
+                      >
+                        <Input
+                          type="email"
+                          value={oidcForm.owner_email}
+                          onChange={(e) => setOidcForm({ ...oidcForm, owner_email: e.target.value })}
+                          placeholder="owner@example.com"
+                          autoComplete="email"
+                        />
+                      </SettingField>
                       <SettingField label="Issuer" hint="可填 Issuer URL，或完整 discovery 網址（結尾 /.well-known/openid-configuration）；尾斜線差異會自動嘗試。">
                         <Input
                           value={oidcForm.issuer}
@@ -1888,7 +1842,7 @@ export default function SettingsPage() {
                         <Input
                           value={oidcForm.redirect_url}
                           onChange={(e) => setOidcForm({ ...oidcForm, redirect_url: e.target.value })}
-                          placeholder="https://tg.example.com/api/auth/oidc/callback"
+                          placeholder="https://archive.example.com/api/auth/oidc/callback"
                         />
                       </SettingField>
                       <SettingField label="Scopes" hint="逗號分隔；openid 會自動補在最前。">
@@ -1921,15 +1875,14 @@ export default function SettingsPage() {
                     <label className="flex cursor-pointer items-start gap-2 text-xs leading-relaxed text-soft">
                       <Checkbox
                         className="mt-0.5"
-                        checked={oidcForm.local_login_enabled}
-                        disabled={!oidcForm.enabled}
+                        checked={oidcForm.require_email_verified}
                         onCheckedChange={(c) =>
-                          setOidcForm({ ...oidcForm, local_login_enabled: c })
+                          setOidcForm({ ...oidcForm, require_email_verified: c })
                         }
                       />
                       <span>
-                        保留本地管理員密碼登入（救援用）。未啟用 SSO 時本地登入一律可用；
-                        啟用 SSO 後預設關閉，忘記 IdP 設定時可改回開啟並重啟服務救援。
+                        要求 IdP 明確宣告 email_verified=true（JSON 布林）。若 ID Token
+                        缺少此欄位或 email 會以 UserInfo 端點補抓；字串 "true" 不算已驗證。
                       </span>
                     </label>
 

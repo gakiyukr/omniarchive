@@ -84,6 +84,7 @@ export function AppShell({
   themePref,
   onChangeTheme,
   onLogout,
+  emergencySession = false,
   children,
 }: {
   page: Page;
@@ -91,6 +92,7 @@ export function AppShell({
   themePref: ThemePref;
   onChangeTheme: (next: ThemePref) => void;
   onLogout: () => void;
+  emergencySession?: boolean;
   children: ReactNode;
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -302,6 +304,11 @@ export function AppShell({
           </div>
         </header>
 
+        {emergencySession && (
+          <div className="border-b border-amber-500/40 bg-amber-500/10 px-5 py-2.5 text-center text-xs text-amber-800 dark:text-amber-200 lg:px-10">
+            目前為 CLI 應急登入工作階段，修復 SSO 後建議登出並改回 SSO 登入。
+          </div>
+        )}
         <main className="mx-auto w-full max-w-6xl flex-1 px-5 py-7 lg:px-10 lg:py-8">
           {children}
         </main>

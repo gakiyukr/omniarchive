@@ -6,15 +6,12 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/omniarchive/internal/adminauth"
 	"github.com/gakiyukr/omniarchive/internal/bot"
 	"github.com/gakiyukr/omniarchive/internal/config"
 	"github.com/gakiyukr/omniarchive/internal/crypt"
@@ -140,21 +137,8 @@ func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySi
 		cfg.Paths.Files, cfg.Paths.Downloads, cfg.Paths.Extract, cfg.Paths.Temp)
 	s.nodes = nodes.NewService(db, key, cfg, s.taskSvc, s.accounts,
 		service.NewPasswordService(db, key, log), log)
-	// 管理員憑證不再於啟動時生成：未初始化時由 OOBE 頁面或
-	// `omniarchive admin init` 設定（見 adminauth）。
 	if err := s.prepareSchema(); err != nil {
 		return nil, err
-	}
-	// 宣告式救援密碼（config / env）：每次啟動確保本地管理員密碼等於此值，
-	// 供 SSO 失效時以本地密碼登入。格式錯誤時啟動失敗（fail fast）。
-	if pw := strings.TrimSpace(cfg.Auth.RescuePassword); pw != "" {
-		username := strings.TrimSpace(cfg.Auth.Username)
-		if username == "" {
-			username = "admin"
-		}
-		if err := adminauth.EnsureRescuePassword(context.Background(), db, username, pw); err != nil {
-			return nil, fmt.Errorf("server: 套用救援密碼失敗: %w", err)
-		}
 	}
 	return s, nil
 }
@@ -270,11 +254,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/setup", s.handleSetup)
 	mux.HandleFunc("POST /api/setup/oidc/test", s.handleSetupOIDCTest)
 
-	// 認證
-	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	// 認證（網頁僅接受 SSO；舊本地密碼端點保留明確 404 以利診斷）
+	mux.HandleFunc("POST /api/auth/login", s.handleLocalLoginRemoved)
+	mux.HandleFunc("PUT /api/auth/password", s.handleLocalLoginRemoved)
+	mux.HandleFunc("POST /api/auth/emergency", s.handleEmergencyLogin)
 	mux.Handle("POST /api/auth/logout", s.requireAuthCSRF(s.handleLogout))
 	mux.Handle("POST /api/auth/logout_all", s.requireAuthCSRF(s.handleLogoutAll))
-	mux.Handle("PUT /api/auth/password", s.requireAuthCSRF(s.handleChangePassword))
 	mux.Handle("GET /api/auth/session", s.requireAuth(s.handleSessionInfo))
 	// OIDC SSO：status/start/callback 為公開端點（登入前流程），
 	// 測試與保存需管理員會話 + CSRF
@@ -283,6 +268,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth/oidc/callback", s.handleOIDCCallback)
 	mux.Handle("POST /api/settings/oidc/test", s.requireAuthCSRF(s.handleOIDCSettingsTest))
 	mux.Handle("PUT /api/settings/oidc", s.requireAuthCSRF(s.handleOIDCSettingsPut))
+	mux.Handle("POST /api/settings/owner-sub/reset", s.requireAuthCSRF(s.handleOwnerSubReset))
 
 	// API（需認證；狀態變更另經 CSRF）
 	mux.Handle("GET /api/chats", s.requireAuth(s.handleChatsList))

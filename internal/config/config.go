@@ -45,8 +45,8 @@ const (
 	envOIDCScopes       = envPrefix + "OIDC_SCOPES"
 	envOIDCClaim        = envPrefix + "OIDC_USERNAME_CLAIM"
 	envOIDCAllowed      = envPrefix + "OIDC_ALLOWED_EMAILS"
-	envLocalLogin       = envPrefix + "LOCAL_LOGIN_ENABLED"
-	envRescuePassword   = envPrefix + "RESCUE_PASSWORD"
+	envRequireVerified  = envPrefix + "OIDC_REQUIRE_EMAIL_VERIFIED"
+	envOwnerEmail       = envPrefix + "OWNER_EMAIL"
 )
 
 // legacyEnvPrefix 為改名前（tg-archive）的環境變數前綴。新前綴未設定時回退讀取，
@@ -96,20 +96,21 @@ type ServerConfig struct {
 	TLS    bool   `yaml:"tls"`    // 部署於 TLS 反向代理之後時設 true，啟用 Cookie Secure 標記
 }
 
-// AuthConfig 定義 Web 管理員認證參數。
+// AuthConfig 定義 Web 認證參數（網頁僅接受 OIDC SSO）。
+// 舊設定鍵 username / rescue_password / local_login_enabled 會被 YAML 解析
+// 安全忽略，不再有效；應急登入改由 CLI 一次性連結提供。
 type AuthConfig struct {
-	// Username 僅作為尚未初始化（OOBE）時的建議值；初始化後以 settings 表為準。
-	Username string `yaml:"username"`
-	// RescuePassword 為宣告式救援密碼：設定後每次啟動會確保本地管理員密碼為此值，
-	// 用於 SSO 失效時以本地密碼登入；建議以環境變數 OMNIARCHIVE_RESCUE_PASSWORD 注入。
-	RescuePassword string `yaml:"rescue_password"`
-	// LocalLoginEnabled 控制是否允許本地管理員密碼登入；未配置 OIDC 時一律視為啟用。
-	LocalLoginEnabled bool       `yaml:"local_login_enabled"`
-	OIDC              OIDCConfig `yaml:"oidc"`
-	SessionMaxHours   int        `yaml:"session_max_hours"`
-	IdleMaxMinutes    int        `yaml:"idle_max_minutes"`
-	MaxLoginFailures  int        `yaml:"max_login_failures"`
-	LockoutMinutes    int        `yaml:"lockout_minutes"`
+	// OwnerEmail 為唯一允許登入的所有者信箱；可於 OOBE / Web 設定頁保存（settings 優先），
+	// 此處與 OMNIARCHIVE_OWNER_EMAIL 僅作 fallback 預設。
+	OwnerEmail string `yaml:"owner_email"`
+	// RequireEmailVerified 要求 IdP 明確回報 email_verified=true（JSON 布林）；
+	// 預設 true，可於 Web 設定頁覆蓋。
+	RequireEmailVerified bool       `yaml:"require_email_verified"`
+	OIDC                 OIDCConfig `yaml:"oidc"`
+	SessionMaxHours      int        `yaml:"session_max_hours"`
+	IdleMaxMinutes       int        `yaml:"idle_max_minutes"`
+	MaxLoginFailures     int        `yaml:"max_login_failures"`
+	LockoutMinutes       int        `yaml:"lockout_minutes"`
 }
 
 // OIDCConfig 定義 SSO（OpenID Connect）認證參數。
@@ -199,11 +200,11 @@ func Default() *Config {
 			Listen: "127.0.0.1:8080",
 		},
 		Auth: AuthConfig{
-			Username:         "admin",
-			SessionMaxHours:  24,
-			IdleMaxMinutes:   60,
-			MaxLoginFailures: 5,
-			LockoutMinutes:   15,
+			RequireEmailVerified: true,
+			SessionMaxHours:      24,
+			IdleMaxMinutes:       60,
+			MaxLoginFailures:     5,
+			LockoutMinutes:       15,
 			OIDC: OIDCConfig{
 				Scopes:        []string{"openid", "profile", "email"},
 				UsernameClaim: "preferred_username",
@@ -350,7 +351,7 @@ func applyEnv(c *Config) {
 	setInt(envDownloadWorkers, &c.Limits.DownloadWorkers)
 	setInt(envUploadWorkers, &c.Limits.UploadWorkers)
 
-	// OIDC / 本地登入開關（secret 可由環境變數或 Web 設定覆蓋配置檔）
+	// OIDC 與所有者身分（secret 可由環境變數或 Web 設定覆蓋配置檔）
 	setBool(envOIDCEnabled, &c.Auth.OIDC.Enabled)
 	setStr(envOIDCIssuer, &c.Auth.OIDC.Issuer)
 	setStr(envOIDCClientID, &c.Auth.OIDC.ClientID)
@@ -359,8 +360,8 @@ func applyEnv(c *Config) {
 	setStr(envOIDCClaim, &c.Auth.OIDC.UsernameClaim)
 	setList(envOIDCScopes, &c.Auth.OIDC.Scopes)
 	setList(envOIDCAllowed, &c.Auth.OIDC.AllowedEmails)
-	setBool(envLocalLogin, &c.Auth.LocalLoginEnabled)
-	setStr(envRescuePassword, &c.Auth.RescuePassword)
+	setStr(envOwnerEmail, &c.Auth.OwnerEmail)
+	setBool(envRequireVerified, &c.Auth.RequireEmailVerified)
 }
 
 // Normalize 派生路徑並驗證關鍵欄位；Load 內部已自動呼叫。
@@ -418,7 +419,8 @@ func (c *Config) Normalize() error {
 			c.Upload.ConfigMode, ModeUserConfig, ModeIsolated)
 	}
 
-	if err := normalizeOIDC(&c.Auth.OIDC); err != nil {
+	c.Auth.OwnerEmail = oidc.NormalizeEmail(c.Auth.OwnerEmail)
+	if err := normalizeOIDC(&c.Auth.OIDC, c.Auth.OwnerEmail, c.Auth.RequireEmailVerified); err != nil {
 		return err
 	}
 
@@ -494,10 +496,9 @@ func ExampleYAML() string {
 # 敏感值建議以環境變數注入而不寫入本檔：
 #   OMNIARCHIVE_API_ID / OMNIARCHIVE_API_HASH  — Telegram API 憑證
 #
-# Web 管理員帳號在首次啟動後於 Web 介面（OOBE）設定，或於伺服器上以
-# omniarchive admin init 設定；不讀取任何環境變數或密碼檔。
-# 若需要在配置檔宣告救援密碼（例如 SSO 失效時），可設 auth.rescue_password
-# 或 OMNIARCHIVE_RESCUE_PASSWORD；設定後每次啟動都會確保本地密碼為此值。
+# 網頁僅接受 OIDC SSO 登入，沒有本地密碼入口。首次設定於 Web（OOBE）完成，
+# 之後可於 Web「設定 → 帳戶安全」修改（settings 優先於本檔與環境變數）。
+# SSO 損壞時在伺服器執行 omniarchive admin emergency-login 取得一次性應急連結。
 
 server:
   # 預設僅監聽本機回環；對外提供服務時請以 TLS 反向代理轉發
@@ -506,13 +507,12 @@ server:
   tls: false
 
 auth:
-  # 本地管理員帳號（OOBE 或 omniarchive admin init 設定）；OIDC 啟用時作為救援入口
-  username: admin
-  # 救援密碼（可選）：設定後每次啟動會確保本地管理員密碼等於此值，
-  # 用於 SSO 失效時以本地密碼登入；建議改用 OMNIARCHIVE_RESCUE_PASSWORD 注入。
-  # rescue_password: ""
-  # 是否允許本地密碼登入；未配置 OIDC 時一律視為啟用（否則無法登入）
-  local_login_enabled: false
+  # 唯一允許登入的所有者信箱（OOBE / Web 設定頁保存的值優先於此處；
+  # 亦可經 OMNIARCHIVE_OWNER_EMAIL 注入作為 fallback）。
+  owner_email: ""
+  # 要求 IdP 在 ID Token 或 UserInfo 明確宣告 email_verified=true（JSON 布林）；
+  # 預設 true，可經 OMNIARCHIVE_OIDC_REQUIRE_EMAIL_VERIFIED 或 Web 設定覆蓋。
+  require_email_verified: true
   # SSO（OpenID Connect）。client_secret 可設於此處（建議 0600 權限），
   # 或經 OMNIARCHIVE_OIDC_CLIENT_SECRET 環境變數，或在 Web「設定 → 帳戶安全」填寫
   #（Web 保存值以 AES-256-GCM 加密存於 settings，優先於本檔）。
@@ -577,16 +577,18 @@ logging:
 
 // normalizeOIDC 以 internal/oidc 的共用規則補齊預設值並驗證必填欄位，
 // 確保 config 檔與 Web 保存的行為一致。
-func normalizeOIDC(o *OIDCConfig) error {
+func normalizeOIDC(o *OIDCConfig, ownerEmail string, requireEmailVerified bool) error {
 	c := oidc.Config{
-		Enabled:       o.Enabled,
-		Issuer:        o.Issuer,
-		ClientID:      o.ClientID,
-		ClientSecret:  o.ClientSecret,
-		RedirectURL:   o.RedirectURL,
-		Scopes:        o.Scopes,
-		UsernameClaim: o.UsernameClaim,
-		AllowedEmails: o.AllowedEmails,
+		Enabled:              o.Enabled,
+		Issuer:               o.Issuer,
+		ClientID:             o.ClientID,
+		ClientSecret:         o.ClientSecret,
+		RedirectURL:          o.RedirectURL,
+		Scopes:               o.Scopes,
+		UsernameClaim:        o.UsernameClaim,
+		AllowedEmails:        o.AllowedEmails,
+		OwnerEmail:           ownerEmail,
+		RequireEmailVerified: requireEmailVerified,
 	}
 	if err := oidc.Normalize(&c); err != nil {
 		return err

@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/omniarchive/internal/adminauth"
 	"github.com/gakiyukr/omniarchive/internal/crypt"
 	"github.com/gakiyukr/omniarchive/internal/errcode"
 	"github.com/gakiyukr/omniarchive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/oidc"
 	"github.com/gakiyukr/omniarchive/internal/service"
 	"github.com/gakiyukr/omniarchive/internal/tasks"
 	"github.com/gakiyukr/omniarchive/internal/telegram"
@@ -905,12 +905,13 @@ type settingsData struct {
 		// 以 CredentialStore（settings 優先）為準，與 Telegram 頁顯示一致
 		CredentialsSet bool `json:"credentials_set"`
 	} `json:"telegram"`
-	// Auth 只暴露使用者名稱、初始化狀態與 OIDC 設定（secret 僅回報是否已設定）。
+	// Auth 只暴露所有者信箱、owner_sub 鎖定狀態與 OIDC 設定（secret 僅回報是否已設定）。
 	Auth struct {
-		Username          string         `json:"username"`
-		Initialized       bool           `json:"initialized"`
-		OIDC              oidcStatusView `json:"oidc"`
-		LocalLoginEnabled bool           `json:"local_login_enabled"`
+		OwnerEmail           string         `json:"owner_email"`
+		RequireEmailVerified bool           `json:"require_email_verified"`
+		OwnerSubLocked       bool           `json:"owner_sub_locked"`
+		OwnerSubPrefix       string         `json:"owner_sub_prefix"`
+		OIDC                 oidcStatusView `json:"oidc"`
 	} `json:"auth"`
 	Archive struct {
 		SaveMetadata     bool   `json:"save_metadata"`
@@ -989,10 +990,18 @@ func (s *Server) settingsView(r *http.Request) settingsData {
 	v.Limits.EventsRetentionDays = s.settingInt(ctx, "limits.events_retention_days", v.Limits.EventsRetentionDays)
 
 	v.Telegram.CredentialsSet = s.credStore.CredentialsSet(ctx)
-	v.Auth.Username = adminauth.Username(ctx, s.db)
-	v.Auth.Initialized = adminauth.Initialized(ctx, s.db)
-	v.Auth.OIDC = s.oidcView(ctx)
-	v.Auth.LocalLoginEnabled = v.Auth.OIDC.LocalLoginEnabled
+	oidcCfg := s.oidcConfig(ctx)
+	v.Auth.OwnerEmail = oidcCfg.OwnerEmail
+	v.Auth.RequireEmailVerified = oidcCfg.RequireEmailVerified
+	v.Auth.OIDC = s.oidcViewFor(ctx, oidcCfg)
+	if sub := strings.TrimSpace(s.settingString(ctx, oidc.SettingOwnerSub)); sub != "" {
+		v.Auth.OwnerSubLocked = true
+		if r := []rune(sub); len(r) > 8 {
+			v.Auth.OwnerSubPrefix = string(r[:8])
+		} else {
+			v.Auth.OwnerSubPrefix = sub
+		}
+	}
 	v.Archive.SaveMetadata = strings.EqualFold(s.settingString(ctx, "archive.save_metadata"), "true")
 	v.Archive.FilenameTemplate = s.settingString(ctx, "archive.filename_template")
 	v.Archive.ConflictPolicy = s.settingString(ctx, "archive.conflict_policy")

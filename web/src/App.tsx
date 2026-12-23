@@ -10,6 +10,7 @@ import {
   subscribeRoute,
 } from "./lib/router";
 import ErrorBoundary from "./pages/ErrorBoundary";
+import Emergency from "./pages/Emergency";
 import Login from "./pages/Login";
 import Setup from "./pages/Setup";
 
@@ -52,7 +53,7 @@ export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null); // null = 檢查中
   // null = 檢查中；false = 尚未初始化（顯示 OOBE）；true = 已完成初始化
   const [initialized, setInitialized] = useState<boolean | null>(null);
-  const [suggestedUsername, setSuggestedUsername] = useState("admin");
+  const [sessionAuthMethod, setSessionAuthMethod] = useState("");
   const [page, setPage] = useState<Page>(() => parseRoute(window.location.pathname).page);
   const [themePref, setThemePref] = useState<ThemePref>(initialThemePref);
 
@@ -93,12 +94,9 @@ export default function App() {
   // OIDC 已啟用時跳過 OOBE：SSO 登入成功即為管理員，本地憑證僅作救援用途。
   useEffect(() => {
     api
-      .get<{ initialized?: boolean; suggested_username?: string; oidc_enabled?: boolean }>(
-        "/api/setup/status",
-      )
+      .get<{ initialized?: boolean; oidc_enabled?: boolean }>("/api/setup/status")
       .then((st) => {
         setInitialized(st.initialized !== false || Boolean(st.oidc_enabled));
-        if (st.suggested_username) setSuggestedUsername(st.suggested_username);
       })
       // 舊版後端沒有此端點時視為已初始化，維持原本登入流程
       .catch(() => setInitialized(true));
@@ -109,9 +107,15 @@ export default function App() {
   useEffect(() => {
     if (initialized !== true) return;
     api
-      .get("/api/auth/session")
-      .then(() => setAuthed(true))
-      .catch(() => setAuthed(false));
+      .get<{ auth_method?: string }>("/api/auth/session")
+      .then((info) => {
+        setSessionAuthMethod(info?.auth_method ?? "");
+        setAuthed(true);
+      })
+      .catch(() => {
+        setSessionAuthMethod("");
+        setAuthed(false);
+      });
     const onUnauth = () => setAuthed(false);
     window.addEventListener("tgarch:unauthorized", onUnauth);
     return () => window.removeEventListener("tgarch:unauthorized", onUnauth);
@@ -124,22 +128,28 @@ export default function App() {
     } catch {
       // 會話已過期或離線時仍清除本地登入態
     } finally {
+      setSessionAuthMethod("");
       setAuthed(false);
     }
   }, []);
 
+  // 應急登入頁由 CLI 一次性連結開啟（/emergency#<token>）：
+  // 不依賴 OOBE / 會話狀態，直接渲染。
+  const isEmergencyPath = window.location.pathname.replace(/\/+$/, "") === "/emergency";
+
   return (
     <ToastProvider>
-      {initialized === null ? (
+      {isEmergencyPath ? (
+        <Emergency />
+      ) : initialized === null ? (
         <div className="flex min-h-screen items-center justify-center text-sm text-dim">
           檢查初始化狀態…
         </div>
       ) : !initialized ? (
         <Setup
-          suggestedUsername={suggestedUsername}
           onSuccess={() => {
             setInitialized(true);
-            setAuthed(true);
+            setAuthed(false);
           }}
         />
       ) : authed === null ? (
@@ -155,6 +165,7 @@ export default function App() {
           themePref={themePref}
           onChangeTheme={setThemePref}
           onLogout={logout}
+          emergencySession={sessionAuthMethod === "emergency"}
         >
           <ErrorBoundary key={page}>
             <Suspense

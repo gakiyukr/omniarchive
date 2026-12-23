@@ -6,9 +6,9 @@
 # 敏感值建議以環境變數注入而不寫入本檔（見 deploy/install.sh 的 env 骨架）：
 #   OMNIARCHIVE_API_ID / OMNIARCHIVE_API_HASH  — Telegram API 憑證
 #
-# Web 管理員帳號在首次訪問 Web 介面（OOBE）時設定，或於伺服器執行
-#   omniarchive admin init
-# 不讀取任何環境變數或密碼檔。
+# 網頁僅接受 OIDC SSO 登入，沒有本地密碼入口。首次設定於 Web（OOBE）完成
+# （填寫 owner_email 與 OIDC 設定），之後可於 Web「設定 → 帳戶安全」修改。
+# SSO 損壞時在伺服器執行 omniarchive admin emergency-login 取得一次性應急連結。
 
 server:
   # 預設僅監聽本機回環；對外提供服務時請以 TLS 反向代理轉發（nginx/caddy）
@@ -17,17 +17,16 @@ server:
   tls: false
 
 auth:
-  username: admin
+  # 唯一允許登入的所有者信箱（OOBE / Web 設定頁保存的值優先於此處；
+  # 亦可經 OMNIARCHIVE_OWNER_EMAIL 注入作為 fallback）。
+  owner_email: ""
+  # 要求 IdP 在 ID Token 或 UserInfo 明確宣告 email_verified=true（JSON 布林）；
+  # 預設 true，可經 OMNIARCHIVE_OIDC_REQUIRE_EMAIL_VERIFIED 或 Web 設定覆蓋。
+  require_email_verified: true
   session_max_hours: 24
   idle_max_minutes: 60
   max_login_failures: 5
   lockout_minutes: 15
-  # 救援密碼（可選）：設定後每次啟動會確保本地管理員密碼等於此值，
-  # 用於 SSO 失效時以本地密碼登入；建議改用 OMNIARCHIVE_RESCUE_PASSWORD 注入。
-  # rescue_password: ""
-  # 是否允許本地管理員密碼登入（救援入口）。未配置 OIDC 時一律視為啟用，
-  # 否則將完全無法登入；OIDC 啟用後預設關閉。
-  local_login_enabled: false
   # SSO（OpenID Connect）。client_secret 可設於此（建議 0600 權限）、
   # 經 OMNIARCHIVE_OIDC_CLIENT_SECRET 環境變數，或在 Web「設定 → 帳戶安全」填寫
   #（Web 保存值以 AES-256-GCM 加密存於 settings，優先於此處設定）。

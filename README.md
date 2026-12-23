@@ -36,7 +36,7 @@
 | 線上自我更新 | Web「系統」頁一鍵檢查 GitHub Releases 最新版本，強制校驗 GitHub 原生 SHA-256 Digest 後原子替換二進位並優雅重啟；亦提供一鍵重啟服務（套用 `limits.*`／`extract.*` 等啟動引導項） |
 | 任務系統 | SQLite 狀態機；階段獨立恢復（**上傳失敗絕不重新下載**）；任務指紋防重複；Pause/Cancel 即時中斷在途 Worker；跨磁碟原子搬移回退；磁碟空間不足暫停（非失敗）；Scheduler daemon |
 | 多賬號分流 | 賬號卡片化管理（每卡獨立加密 session、可單獨 API 憑證、獨立 `account_chats` access_hash 映射）；下載任務在啟用賬號間**逐任務輪詢**，攤平單賬號 API 調用量避免封號；手機號 / QR / tdata（支援多賬號 tdata 一次匯入）皆建新卡 |
-| Web UI | HttpOnly Cookie + CSRF + 登入限流；**OIDC SSO（Authorization Code + PKCE + nonce，可選 email 白名單）**與本地密碼雙軌登入；手機號 / QR 掃碼 / tdata 匯入三種登入；淺 / 深主題；模態彈窗式任務操作；運行總覽 / Telegram / 頻道監聽 / 任務 / 壓縮包與密碼 / 遠端儲存 / 自動化與插件 / 本地檔案 / 子節點集群 / 設定 / 系統 / 日誌 共 12 頁（按頁懶載入切分） |
+| Web UI | HttpOnly Cookie + CSRF + 登入限流；**純 OIDC SSO（Authorization Code + PKCE + nonce、owner_email 與 owner_sub 鎖定、email_verified 驗證）**，無本地密碼入口，SSO 損壞時以 CLI 一次性應急連結登入；手機號 / QR 掃碼 / tdata 匯入三種登入；淺 / 深主題；模態彈窗式任務操作；運行總覽 / Telegram / 頻道監聽 / 任務 / 壓縮包與密碼 / 遠端儲存 / 自動化與插件 / 本地檔案 / 子節點集群 / 設定 / 系統 / 日誌 共 12 頁（按頁懶載入切分） |
 
 ## 快速開始
 
@@ -176,23 +176,25 @@ omniarchive run --web                   # http://127.0.0.1:8080
 ```
 
 - 預設僅監聽 `127.0.0.1`；遠端訪問請以 SSH 隧道（`ssh -L 8080:127.0.0.1:8080 vps`）或 **TLS 反向代理**（nginx/caddy，並設配置 `server.tls: true` 啟用 Cookie Secure）。
-- **首次初始化（OOBE）**：尚未設定管理員帳號時，訪問 Web 會顯示初始化頁面，由使用者自行指定本地管理員使用者名稱與密碼（密碼以 PBKDF2-SHA256 加鹽雜湊存於 `settings`），並可**一併勾選設定 SSO（OIDC，含測試連線按鈕）**。若服務將對外開放，建議先在伺服器執行 `sudo -u omniarchive omniarchive admin init` 完成設定，再開放存取，避免初始化窗口被他人搶佔。**OOBE 完成後端點永久廢棄（404）**，即使日後憑證雜湊被移除也不重新開放。**OIDC 已在設定檔或環境變數啟用時 OOBE 自動跳過**，SSO 登入成功即為管理員。
-- **忘記密碼**：於伺服器執行 `sudo -u omniarchive omniarchive admin reset-password`（可加 `--username` 一併改名），不需要舊密碼；服務運行中執行亦立即生效。
-- 登入限流：同 (IP, 帳號) 15 分鐘 5 次失敗即鎖定 15 分鐘（SQLite 持久化，重啟仍生效）。
+- **網頁純 SSO**：Web 登入頁只有「使用 SSO 登入」與錯誤碼提示，**沒有本地密碼表單**（`POST /api/auth/login` 已移除，回 404）。
+- **首次初始化（OOBE）**：尚未完成設定且 OIDC 未啟用時，訪問 Web 顯示「首次設定」頁：填寫所有者信箱（`owner_email`）、`require_email_verified`（預設開）與 OIDC 設定（含測試連線按鈕）。後端驗證 owner_email、測試連線通過後，在**單一事務**內寫入所有設定並標記 `auth.setup_completed=true`（避免半套鎖死）；完成後不建立本地會話，導回登入頁以 SSO 登入。**OOBE 端點永久廢棄（404）**。**OIDC 已在設定檔或環境變數啟用時 OOBE 自動跳過**。
+- **SSO 損壞時的應急登入**：於伺服器執行 `sudo -u omniarchive omniarchive admin emergency-login [--ttl 10m] [--base-url https://archive.example.com]`，輸出 `https://<host>/emergency#<raw_token>` 一次性連結（預設 TTL 10 分鐘、由 redirect_uri 推導站點）。開啟連結後需按「確認應急登入」才會消費 token，建立 2 小時 `auth_method=emergency` 的短效會話且不修改 `owner_sub`；介面頂部會顯示應急工作階段提示橫幅。`admin emergency-revoke` 可撤銷未使用的連結與所有應急會話。
+- 登入失敗（IdP 回呼）只以固定錯誤碼導回登入頁：`owner_mismatch`、`email_unverified`、`sub_mismatch`、`oidc_failed`，不把內部錯誤原文放進 URL。
+- 登入限流：公開登入端點（start/callback/emergency）每 IP 每分鐘 20 次；OIDC 回呼失敗一律 302 回登入頁。
 - 所有狀態變更請求經 CSRF 雙重驗證；會話以 HttpOnly Cookie 承載，登出伺服器端撤銷。
 
 #### OIDC SSO（單一登入）
 
 支援任何標準 OIDC Provider（Authentik、Keycloak、Authelia、Google 等）。三種設定途徑，**優先級：Web 設定 > config.yaml > 環境變數**：
 
-1. **OOBE 頁面**：首次啟動時可在「首次設定」頁一併勾選設定 SSO（含「測試 SSO 連線」按鈕）；完成後 OOBE 端點**永久停用**（404），不再開放。
-2. **設定頁**：「設定 → 帳戶安全 → 單一登入（OIDC SSO）」填寫 Issuer / Client ID / Client Secret / Redirect URL，按「保存 SSO 設定」。**保存前後端會強制做連線測試**（discovery、issuer 相符、JWKS 可取得、client 憑證可用），失敗不寫入任何值。
+1. **OOBE 頁面**：首次啟動時在「首次設定」頁填寫所有者信箱與 OIDC 設定（含「測試 SSO 連線」按鈕）；完成後 OOBE 端點**永久停用**（404），不再開放。
+2. **設定頁**：「設定 → 帳戶安全」可修改所有者信箱、`require_email_verified`、OIDC 設定與清除 `owner_sub` 鎖定；按「保存 SSO 設定」時**保存前後端會強制做連線測試**（discovery、issuer 相符、JWKS 可取得、client 憑證可用），失敗不寫入任何值。
 3. **config.yaml / 環境變數**（適合自動化部署），可用 `omniarchive oidc test` 測試目前生效設定：
 
 ```yaml
 auth:
-  rescue_password: ""          # 可選救援密碼（見下方）；建議改用環境變數注入
-  local_login_enabled: false   # SSO 啟用後預設關閉本地密碼登入
+  owner_email: owner@example.com  # 唯一允許登入的所有者信箱（OOBE/Web 保存值優先）
+  require_email_verified: true    # 要求 IdP 明確宣告 email_verified=true（JSON 布林）
   oidc:
     enabled: true
     issuer: https://auth.example.com/application/o/omniarchive/
@@ -204,14 +206,16 @@ auth:
     allowed_emails: []         # 空 = 不限制；填入則僅白名單 email 可登入
 ```
 
-`client_secret` 可設於 config.yaml、環境變數 `OMNIARCHIVE_OIDC_CLIENT_SECRET`，或在 Web 設定（AES-256-GCM 加密存 `settings`）。其他環境變數：`OMNIARCHIVE_OIDC_ENABLED/ISSUER/CLIENT_ID/REDIRECT_URL/SCOPES/USERNAME_CLAIM/ALLOWED_EMAILS`、`OMNIARCHIVE_LOCAL_LOGIN_ENABLED`、`OMNIARCHIVE_RESCUE_PASSWORD`。
+`client_secret` 可設於 config.yaml、環境變數 `OMNIARCHIVE_OIDC_CLIENT_SECRET`，或在 Web 設定（AES-256-GCM 加密存 `settings`）。其他環境變數：`OMNIARCHIVE_OIDC_ENABLED/ISSUER/CLIENT_ID/REDIRECT_URL/SCOPES/USERNAME_CLAIM/ALLOWED_EMAILS`、`OMNIARCHIVE_OWNER_EMAIL`、`OMNIARCHIVE_OIDC_REQUIRE_EMAIL_VERIFIED`。舊的 `rescue_password` / `local_login_enabled` 設定鍵與環境變數會被安全忽略。
 
 - **Issuer 寫法**：可填 issuer URL（如 `https://auth.nekomusume.uk/application/o/omniarchive/`），也可直接貼完整 discovery 網址（結尾 `/.well-known/openid-configuration`，例如 Authentik 應用程式頁顯示的設定網址）；程式會自動還原成 issuer base，並自動嘗試尾斜線的有無（不同 IdP 慣例不同）。
 - **IdP 端必須先註冊 Redirect URL**（`https://<你的網域>/api/auth/oidc/callback`）。保存設定時無法驗證這一項，第一次登入才會發現。
 - 登入流程：Authorization Code + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽、iss/aud/exp/nonce 全部比對。
-- **救援路徑**：若 IdP 設定錯誤導致無法登入，把 `auth.local_login_enabled` 設回 `true`（config 或 `OMNIARCHIVE_LOCAL_LOGIN_ENABLED=true`）重啟服務，即可用本地密碼登入；`admin reset-password` 仍可重設密碼。OIDC 未啟用時本地登入一律可用（不會被鎖死）。
-- **救援密碼**：設定 `auth.rescue_password` 或 `OMNIARCHIVE_RESCUE_PASSWORD` 後，**每次啟動都會確保本地管理員密碼等於此值**（未初始化時直接初始化；與目前密碼不同則覆寫）。用途：SSO 失效時即使忘了本地密碼，只要設定檔或環境變數有救援密碼，重啟後即可登入。注意：啟用後 Web「修改密碼」的變更會在下次重啟被救援密碼覆蓋，且設定救援密碼會讓 OOBE 直接視為已初始化（OOBE 端點不開放）。
-- 「設定 → 帳戶安全」會顯示目前登入方式（本地密碼或 SSO email）。
+- **郵箱與身分比對**：所有 email 比對與 `sessions.email` 寫入前一律去空白轉小寫。ID Token 缺 email、或開啟 `require_email_verified` 但缺 `email_verified` 鍵時，呼叫 UserInfo 端點補抓（核對 sub 一致，且 `email_verified` 嚴格要求 JSON 布林 `true`）。`owner_email` 不符回 `owner_mismatch`、未驗證回 `email_unverified`。
+- **`owner_sub` TOFU 鎖定**：首次 SSO 成功登入時在單一事務內鎖定 IdP 的 `sub`；之後必須同時符合 `owner_email` 與 `owner_sub`（不符回 `sub_mismatch`）。於 Web 修改 `owner_email`（正規化後實質變更）會自動清空鎖定並記錄 warn 事件；也可在設定頁按「清除鎖定」或執行 `omniarchive admin reset-sub`（只輸出舊值前 8 碼）。設定頁僅顯示「已鎖定（前 8 碼）」或「未鎖定」。
+- **登出**只撤銷本地會話，不導向 IdP 登出端點。
+- **應急登入**：SSO 損壞時執行 `omniarchive admin emergency-login`；token 以 32 bytes 隨機產生（base64url 無填充），資料庫僅存 `SHA-256(token)` 的單一 JSON 鍵 `auth.emergency_token`（含 `expires_at`/`created_at`），舊未使用 token 會被覆蓋。`POST /api/auth/emergency` 在單一事務內恆定時間比對、檢查效期、通過即刪除，建立 2 小時 `auth_method=emergency`、`subject=cli-emergency` 會話（email 取 `owner_email`），不修改 `owner_sub`，並寫 warn 事件。前端 `/emergency#<token>` 會立即清除網址 hash，需手動按「確認應急登入」避免預覽誤消費。
+- 「設定 → 帳戶安全」會顯示所有者信箱、owner_sub 鎖定狀態與目前登入方式（SSO 或 CLI 應急登入）。
 
 **頁面職責**（避免功能散落）：
 
@@ -378,8 +382,8 @@ pending → downloading → downloaded → extracting → extracted → uploadin
 | master.key | session 與密碼庫的加密根金鑰（0600）；遺失 = session/密碼庫不可解密 |
 | API Hash / 密碼 | 環境變數注入，不入配置檔與日誌 |
 | Web 認證 | HttpOnly Cookie + SameSite=Strict + CSRF 雙重驗證 + 登入限流（反代採 XFF 最右 IP、鎖定不刷新視窗、定期清理過期嘗試）；`PUT /api/settings` 鍵白名單與型別校驗；預設僅 127.0.0.1 |
-| OIDC SSO | 授權碼 + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽與 iss/aud/exp/nonce 全比對；client secret 可設於 config.yaml（建議 0600）、環境變數或 Web 設定（AES-256-GCM 加密存 `settings`），不回傳前端；OOBE、設定頁與 `omniarchive oidc test` 皆提供連線測試（discovery/JWKS/client 認證），保存失敗不寫入；可選 email 白名單 |
-| 管理員帳號 | 首次訪問以 OOBE 設定（可一併設定 SSO），或於伺服器執行 `omniarchive admin init`；**OOBE 完成後端點永久廢棄（404，含 `auth.setup_completed` 旗標）**。密碼僅以 PBKDF2-SHA256（600k 迭代、隨機鹽）雜湊存於 `settings`，資料庫外洩無法還原。不讀取 `OMNIARCHIVE_ADMIN_PASSWORD` 或任何密碼檔；可選 `auth.rescue_password` / `OMNIARCHIVE_RESCUE_PASSWORD` 宣告救援密碼（每次啟動同步）。可於「設定 → 帳戶安全」修改（需驗證當前密碼，失敗計入登入限流）；修改或 `admin reset-password` 後撤銷其他裝置會話、保留當前，並寫入審計事件。OIDC 啟用後本地登入預設關閉，可經設定檔或環境變數重新開啟作為救援入口 |
+| OIDC SSO | 授權碼 + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽與 iss/aud/exp/nonce 全比對；email 一律正規化為小寫去空白；必要時以 UserInfo 補抓並核對 sub、嚴格要求 `email_verified` 為 JSON 布林 true；`owner_email` + `owner_sub`（TOFU 單一事務鎖定）雙重比對；失敗只回固定錯誤碼（`owner_mismatch`/`email_unverified`/`sub_mismatch`/`oidc_failed`）；client secret 可設於 config.yaml（建議 0600）、環境變數或 Web 設定（AES-256-GCM 加密存 `settings`），不回傳前端；OOBE、設定頁與 `omniarchive oidc test` 皆提供連線測試（discovery/JWKS/client 認證），保存失敗不寫入 |
+| 網頁認證 | **純 SSO**：無本地密碼表單與本地密碼端點（`POST /api/auth/login` 回 404）；OOBE（首次設定）完成後端點永久廢棄（404，含 `auth.setup_completed` 旗標），所有設定與旗標在單一事務寫入。SSO 損壞時以 `omniarchive admin emergency-login` 產生一次性連結（只存 SHA-256 雜湊、單一事務消費、2 小時短效會話、不修改 owner_sub、寫 warn 事件），`admin emergency-revoke` 可撤銷；`admin reset-sub` 清除 owner_sub 鎖定並只輸出舊值前 8 碼。登出僅撤銷本地會話，不導向 IdP |
 | 壓縮包 | Magic Bytes 驗證 + Zip Slip 預檢 + 解壓限額 + symlink 拒絕 + 獨立目錄 |
 | rclone | `user_config` 寫入採 0600 原子替換 + `.bak` 自動備份 + INI 注入與加密檔防護；敏感鍵列表脫敏且不入審計事件；密碼經 `rclone obscure -` stdin 混淆 |
 | 本地檔案清理 | 預設只刪 `upload_status=uploaded` 檔案（未上傳需顯式雙重確認）；路徑須落於允許目錄且驗證父目錄非符號連結逃逸；進行中任務引用中檔案禁止刪除；支援 dry-run 預覽 |
@@ -420,10 +424,11 @@ sudo systemctl enable --now omniarchive
 
 ## 備份與升級
 
-> **v0.8.6 起的管理員帳號變更**：`TG_ARCHIVE_ADMIN_PASSWORD` 與自動生成的
-> `admin_password.txt` 已**完全廢棄且不讀取**。升級後首次訪問 Web 會進入 OOBE
-> 初始化頁面；若服務對外開放，請先執行 `sudo -u omniarchive omniarchive admin init`
-> 完成設定再開放存取。舊密碼不會被遷移。
+> **純 SSO 認證變更**：Web 已移除本地密碼登入、`rescue_password` 與 `local_login_enabled`。
+> 升級後若尚未完成 SSO 設定（OIDC 未啟用且無 `auth.setup_completed`），首次訪問 Web
+> 會進入 OOBE 首次設定頁；若服務對外開放，請先完成設定再開放存取。
+> 舊的 `admin_password.txt`、`auth.admin_password_hash` 等鍵全部忽略；SSO 損壞時
+> 使用 `omniarchive admin emergency-login` 取得一次性應急登入連結。
 
 ```bash
 # 備份（含資料庫、master.key、session、密碼——全部敏感資產）

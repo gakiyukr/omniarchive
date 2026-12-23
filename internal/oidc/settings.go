@@ -9,18 +9,21 @@ import (
 	"github.com/gakiyukr/omniarchive/internal/crypt"
 )
 
-// settings 表鍵名：OIDC 與本地登入開關。Web 設定頁與 CLI 共用同一組鍵，
+// settings 表鍵名：OIDC 設定、所有者身分與應急登入。Web 設定頁與 CLI 共用同一組鍵，
 // 寫入只經專用端點（需先通過連線測試），不在通用 PUT /api/settings 白名單內。
 const (
-	SettingEnabled       = "auth.oidc.enabled"
-	SettingIssuer        = "auth.oidc.issuer"
-	SettingClientID      = "auth.oidc.client_id"
-	SettingClientSecret  = "auth.oidc.client_secret_enc"
-	SettingRedirectURL   = "auth.oidc.redirect_url"
-	SettingScopes        = "auth.oidc.scopes"
-	SettingUsernameClaim = "auth.oidc.username_claim"
-	SettingAllowedEmails = "auth.oidc.allowed_emails"
-	SettingLocalLogin    = "auth.local_login_enabled"
+	SettingEnabled              = "auth.oidc.enabled"
+	SettingIssuer               = "auth.oidc.issuer"
+	SettingClientID             = "auth.oidc.client_id"
+	SettingClientSecret         = "auth.oidc.client_secret_enc"
+	SettingRedirectURL          = "auth.oidc.redirect_url"
+	SettingScopes               = "auth.oidc.scopes"
+	SettingUsernameClaim        = "auth.oidc.username_claim"
+	SettingAllowedEmails        = "auth.oidc.allowed_emails"
+	SettingRequireEmailVerified = "auth.oidc.require_email_verified"
+	SettingOwnerEmail           = "auth.owner_email"
+	SettingOwnerSub             = "auth.owner_sub"
+	SettingEmergencyToken       = "auth.emergency_token"
 )
 
 // SettingReader 為讀取 settings 表的最小介面（*database.DB 滿足）。
@@ -62,6 +65,12 @@ func LoadSettingsConfig(ctx context.Context, db SettingReader, key [crypt.KeySiz
 	}
 	if v := read(SettingUsernameClaim); v != "" {
 		cfg.UsernameClaim = v
+	}
+	if v := read(SettingRequireEmailVerified); v != "" {
+		cfg.RequireEmailVerified = strings.EqualFold(v, "true")
+	}
+	if v := read(SettingOwnerEmail); v != "" {
+		cfg.OwnerEmail = NormalizeEmail(v)
 	}
 	if list := parseStringList(read(SettingScopes)); len(list) > 0 {
 		cfg.Scopes = list

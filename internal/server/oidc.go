@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -15,56 +14,55 @@ import (
 	"github.com/gakiyukr/omniarchive/internal/oidc"
 )
 
-// settings 表鍵名：OIDC 與本地登入開關。這些鍵只由專用端點寫入
+// settings 表鍵名：OIDC 設定、所有者身分與應急登入。這些鍵只由專用端點寫入
 // （需先通過連線測試），不在通用 PUT /api/settings 的白名單內。
 // 實際鍵值定義在 internal/oidc（Web 與 CLI 共用），此處以別名保留可讀性。
 const (
-	settingOIDCEnabled       = oidc.SettingEnabled
-	settingOIDCIssuer        = oidc.SettingIssuer
-	settingOIDCClientID      = oidc.SettingClientID
-	settingOIDCClientSecret  = oidc.SettingClientSecret
-	settingOIDCRedirectURL   = oidc.SettingRedirectURL
-	settingOIDCScopes        = oidc.SettingScopes
-	settingOIDCUsernameClaim = oidc.SettingUsernameClaim
-	settingOIDCAllowedEmails = oidc.SettingAllowedEmails
-	settingLocalLogin        = oidc.SettingLocalLogin
+	settingOIDCEnabled              = oidc.SettingEnabled
+	settingOIDCIssuer               = oidc.SettingIssuer
+	settingOIDCClientID             = oidc.SettingClientID
+	settingOIDCClientSecret         = oidc.SettingClientSecret
+	settingOIDCRedirectURL          = oidc.SettingRedirectURL
+	settingOIDCScopes               = oidc.SettingScopes
+	settingOIDCUsernameClaim        = oidc.SettingUsernameClaim
+	settingOIDCAllowedEmails        = oidc.SettingAllowedEmails
+	settingOIDCRequireEmailVerified = oidc.SettingRequireEmailVerified
+	settingOwnerEmail               = oidc.SettingOwnerEmail
+	settingOwnerSub                 = oidc.SettingOwnerSub
+	settingEmergencyToken           = oidc.SettingEmergencyToken
 )
 
 // oidcClient 為存取 IdP 的 HTTP 客戶端。discovery 與 token 端點皆為短請求，
 // 逾時過長只會讓登入卡住。
 var oidcClient = &http.Client{Timeout: 15 * time.Second}
 
+// 回呼失敗時固定錯誤碼：只把代碼放進 URL，不洩露任何內部錯誤原文。
+const (
+	oidcErrOwnerMismatch   = "owner_mismatch"
+	oidcErrEmailUnverified = "email_unverified"
+	oidcErrSubMismatch     = "sub_mismatch"
+	oidcErrFailed          = "oidc_failed"
+)
+
+// 授權碼交換後的身份解析與 owner_sub 比對錯誤（僅內部使用）。
+var errOwnerSubMismatch = errors.New("owner_sub 與登入者 sub 不符")
+
 // oidcConfig 合併 settings（Web，優先）與 config.yaml/env 得出執行期 OIDC 設定。
 // 優先順序與 Telegram 憑證一致：Web 保存的值覆蓋配置檔。
 func (s *Server) oidcConfig(ctx context.Context) oidc.Config {
 	base := s.cfg.Auth.OIDC
 	return oidc.LoadSettingsConfig(ctx, s.db, s.key, oidc.Config{
-		Enabled:       base.Enabled,
-		Issuer:        base.Issuer,
-		ClientID:      base.ClientID,
-		ClientSecret:  base.ClientSecret,
-		RedirectURL:   base.RedirectURL,
-		Scopes:        base.Scopes,
-		UsernameClaim: base.UsernameClaim,
-		AllowedEmails: base.AllowedEmails,
+		Enabled:              base.Enabled,
+		Issuer:               base.Issuer,
+		ClientID:             base.ClientID,
+		ClientSecret:         base.ClientSecret,
+		RedirectURL:          base.RedirectURL,
+		Scopes:               base.Scopes,
+		UsernameClaim:        base.UsernameClaim,
+		AllowedEmails:        base.AllowedEmails,
+		OwnerEmail:           s.cfg.Auth.OwnerEmail,
+		RequireEmailVerified: s.cfg.Auth.RequireEmailVerified,
 	})
-}
-
-// localLoginEnabled 回報本地管理員密碼登入是否可用。
-// OIDC 未啟用時一律為 true——否則使用者完全無法登入。
-func (s *Server) localLoginEnabled(ctx context.Context) bool {
-	return s.localLoginEnabledFor(ctx, s.oidcConfig(ctx))
-}
-
-// localLoginEnabledFor 以已讀取的 OIDC 設定判斷本地登入，避免重複查詢 settings。
-func (s *Server) localLoginEnabledFor(ctx context.Context, cfg oidc.Config) bool {
-	if !cfg.Enabled {
-		return true
-	}
-	if v := s.settingString(ctx, settingLocalLogin); v != "" {
-		return strings.EqualFold(v, "true")
-	}
-	return s.cfg.Auth.LocalLoginEnabled
 }
 
 // oidcProviderFingerprint 產生設定指紋；指紋變更（Web 改設定）時重建 Provider。
@@ -93,25 +91,23 @@ func (s *Server) oidcProvider(ctx context.Context, cfg oidc.Config) (*oidc.Provi
 	return provider, nil
 }
 
-// handleOIDCStatus 公開端點：登入頁據此決定顯示 SSO 按鈕或本地表單。
+// handleOIDCStatus 公開端點：登入頁據此顯示 SSO 按鈕或未啟用提示。
 // 只暴露顯示所需資訊，不洩露任何憑證。
 func (s *Server) handleOIDCStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := s.oidcConfig(r.Context())
 	writeJSON(w, map[string]any{
-		"enabled":             cfg.Enabled,
-		"issuer":              cfg.Issuer,
-		"local_login_enabled": s.localLoginEnabledFor(r.Context(), cfg),
+		"enabled": cfg.Enabled,
+		"issuer":  cfg.Issuer,
 	})
 }
 
-// oidcLoginErrorRedirect 把 OIDC 失敗原因帶回登入頁。
-// 訊息經 URL 編碼；前端以純文字顯示，不解析 HTML。
-func oidcLoginErrorRedirect(w http.ResponseWriter, r *http.Request, msg string) {
-	http.Redirect(w, r, "/?login_error="+url.QueryEscape(msg), http.StatusFound)
+// oidcLoginErrorRedirect 把固定錯誤碼帶回登入頁（不洩露內部錯誤原文）。
+func oidcLoginErrorRedirect(w http.ResponseWriter, r *http.Request, code string) {
+	http.Redirect(w, r, "/?login_error="+code, http.StatusFound)
 }
 
-// oidcPublicLimiter 限制公開登入端點（start/callback）的單 IP 請求頻率：
-// 兩者都是無需認證的瀏覽器入口，需防止被用來灌爆 state store 或反覆觸發 discovery。
+// oidcPublicLimiter 限制公開登入端點（start/callback/emergency）的單 IP 請求頻率：
+// 皆為無需認證的瀏覽器入口，需防止被用來灌爆 state store 或暴力嘗試 token。
 var oidcPublicLimiter = &ipWindowLimiter{counts: make(map[string][]int64)}
 
 // handleOIDCStart 發起授權：產生 state/nonce/PKCE 後重定向至 IdP。
@@ -129,7 +125,7 @@ func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 	provider, err := s.oidcProvider(ctx, cfg)
 	if err != nil {
 		s.log.Warn("OIDC 發起失敗（IdP 不可達或設定錯誤）", "error", err)
-		oidcLoginErrorRedirect(w, r, "SSO 暫時無法使用："+err.Error())
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 	state, st, err := s.stateStore().Issue()
@@ -141,66 +137,115 @@ func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleOIDCCallback 處理 IdP 回呼：驗證 state → 交換授權碼 → 驗證 ID Token
-// → email 白名單 → 建立會話（auth_method='oidc'）→ 回到首頁。
-// 任何失敗都以 302 帶 login_error 回登入頁（瀏覽器流程沒有 JSON 消費者）。
+// → 必要時以 UserInfo 補抓 email/email_verified → owner_email / email_verified
+// → owner_sub TOFU 鎖定 → 建立會話（auth_method='oidc'）→ 回到首頁。
+// 任何失敗都以 302 帶固定錯誤碼回登入頁（瀏覽器流程沒有 JSON 消費者），
+// 不將 err.Error() 原文放進 URL；詳細原因只寫伺服器日誌。
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
 	if e := strings.TrimSpace(q.Get("error")); e != "" {
 		desc := strings.TrimSpace(q.Get("error_description"))
-		msg := "SSO 登入失敗：" + e
-		if desc != "" {
-			msg += "（" + desc + "）"
-		}
 		s.log.Warn("OIDC 回呼帶回錯誤", "error", e, "description", desc)
-		oidcLoginErrorRedirect(w, r, msg)
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 	if !oidcPublicLimiter.allow(s.clientIP(r)) {
-		oidcLoginErrorRedirect(w, r, "請求過於頻繁，請稍後再試")
+		s.log.Warn("OIDC 回呼被限流")
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 	st, ok := s.stateStore().Take(q.Get("state"))
 	if !ok {
-		oidcLoginErrorRedirect(w, r, "登入狀態已失效或已使用，請重新登入")
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 	code := strings.TrimSpace(q.Get("code"))
 	if code == "" {
-		oidcLoginErrorRedirect(w, r, "IdP 未回傳授權碼")
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 	cfg := s.oidcConfig(ctx)
 	if !cfg.Enabled {
-		oidcLoginErrorRedirect(w, r, "SSO 未啟用")
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 	provider, err := s.oidcProvider(ctx, cfg)
 	if err != nil {
 		s.log.Warn("OIDC 回呼失敗（IdP 設定不可用）", "error", err)
-		oidcLoginErrorRedirect(w, r, "SSO 設定不可用："+err.Error())
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 	tok, err := provider.Exchange(ctx, code, st.Verifier)
 	if err != nil {
 		s.log.Warn("OIDC 授權碼交換失敗", "error", err)
-		oidcLoginErrorRedirect(w, r, "授權碼交換失敗："+err.Error())
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 	rawIDToken, _ := tok.Extra("id_token").(string)
 	claims, err := provider.VerifyIDToken(ctx, rawIDToken, st.Nonce)
 	if err != nil {
 		s.log.Warn("OIDC ID Token 驗證失敗", "error", err)
-		msg := "身份驗證失敗"
-		if errors.Is(err, oidc.ErrNonceMismatch) {
-			msg = "ID Token nonce 不符，登入已拒絕"
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
+		return
+	}
+	if claims.Subject == "" {
+		s.log.Warn("OIDC ID Token 缺少 sub")
+		oidcLoginErrorRedirect(w, r, oidcErrSubMismatch)
+		return
+	}
+
+	// 補抓 UserInfo：ID Token 沒有 email，或要求已驗證但 ID Token 缺乏 email_verified 鍵時。
+	if claims.Email == "" || (cfg.RequireEmailVerified && !claims.EmailVerifiedPresent) {
+		ui, uerr := provider.Userinfo(ctx, tok.AccessToken)
+		if uerr != nil {
+			s.log.Warn("OIDC UserInfo 補抓失敗", "error", uerr)
+			oidcLoginErrorRedirect(w, r, oidcErrFailed)
+			return
 		}
-		oidcLoginErrorRedirect(w, r, msg)
+		if ui.Subject != claims.Subject {
+			s.log.Warn("OIDC UserInfo sub 與 ID Token 不符",
+				"id_token_sub", claims.Subject, "userinfo_sub", ui.Subject)
+			oidcLoginErrorRedirect(w, r, oidcErrSubMismatch)
+			return
+		}
+		if ui.Email != "" {
+			claims.Email = oidc.NormalizeEmail(ui.Email)
+		}
+		// 嚴格採用 UserInfo 回傳的布林值；缺鍵或非布林皆為 false。
+		claims.EmailVerified = ui.EmailVerified
+		claims.EmailVerifiedPresent = true
+	}
+
+	// owner_email 比對（兩側皆已正規化為小寫去空白）。
+	ownerEmail := oidc.NormalizeEmail(cfg.OwnerEmail)
+	if claims.Email == "" || claims.Email != ownerEmail {
+		s.log.Warn("OIDC 登入被拒絕（owner_email 不符）",
+			"email", claims.Email, "subject", claims.Subject)
+		oidcLoginErrorRedirect(w, r, oidcErrOwnerMismatch)
 		return
 	}
 	if !cfg.EmailAllowed(claims.Email) {
 		s.log.Warn("OIDC 登入被 email 白名單拒絕", "email", claims.Email, "subject", claims.Subject)
-		oidcLoginErrorRedirect(w, r, "此帳號未被允許登入（email 不在白名單）")
+		oidcLoginErrorRedirect(w, r, oidcErrOwnerMismatch)
+		return
+	}
+	if cfg.RequireEmailVerified && !claims.EmailVerified {
+		s.log.Warn("OIDC 登入被拒絕（email 未驗證）", "email", claims.Email, "subject", claims.Subject)
+		oidcLoginErrorRedirect(w, r, oidcErrEmailUnverified)
+		return
+	}
+
+	// owner_sub TOFU：首次成功登入時在單一事務內鎖定 sub；之後必須完全一致。
+	if err := s.bindOwnerSub(ctx, claims.Subject); err != nil {
+		if errors.Is(err, errOwnerSubMismatch) {
+			s.log.Warn("OIDC 登入被拒絕（owner_sub 不符）",
+				"subject", claims.Subject, "email", claims.Email)
+			oidcLoginErrorRedirect(w, r, oidcErrSubMismatch)
+			return
+		}
+		s.log.Warn("OIDC owner_sub 寫入失敗", "error", err)
+		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
 
@@ -223,18 +268,56 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
+// bindOwnerSub 在單一交易內完成 owner_sub 的 TOFU 檢查與寫入：
+// 未鎖定時寫入此次 sub；已鎖定時要求完全相同，否則回 errOwnerSubMismatch。
+func (s *Server) bindOwnerSub(ctx context.Context, subject string) error {
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return errOwnerSubMismatch
+	}
+	return s.db.WithTx(func(tx *sql.Tx) error {
+		var raw string
+		err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", settingOwnerSub).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return putSettingTx(ctx, tx, settingOwnerSub, mustJSONString(subject), time.Now().UnixMilli())
+		}
+		if err != nil {
+			return err
+		}
+		stored := decodeSettingString(raw)
+		if stored == "" {
+			// 空值視同未鎖定（避免舊資料留下無效列造成永久拒絕）
+			return putSettingTx(ctx, tx, settingOwnerSub, mustJSONString(subject), time.Now().UnixMilli())
+		}
+		if stored != subject {
+			return errOwnerSubMismatch
+		}
+		return nil
+	})
+}
+
+// decodeSettingString 解析 settings 表中的字串值：支援 JSON 字串與舊裸值。
+func decodeSettingString(raw string) string {
+	var v string
+	if err := json.Unmarshal([]byte(raw), &v); err == nil {
+		return v
+	}
+	return strings.Trim(strings.TrimSpace(raw), `"`)
+}
+
 // oidcSettingsRequest 為測試與保存端點共用的請求格式。
 // ClientSecret 留空代表沿用目前生效的 secret（前端不回顯）。
 type oidcSettingsRequest struct {
-	Enabled           bool     `json:"enabled"`
-	Issuer            string   `json:"issuer"`
-	ClientID          string   `json:"client_id"`
-	ClientSecret      string   `json:"client_secret"`
-	RedirectURL       string   `json:"redirect_url"`
-	Scopes            []string `json:"scopes"`
-	UsernameClaim     string   `json:"username_claim"`
-	AllowedEmails     []string `json:"allowed_emails"`
-	LocalLoginEnabled bool     `json:"local_login_enabled"`
+	Enabled              bool     `json:"enabled"`
+	Issuer               string   `json:"issuer"`
+	ClientID             string   `json:"client_id"`
+	ClientSecret         string   `json:"client_secret"`
+	RedirectURL          string   `json:"redirect_url"`
+	Scopes               []string `json:"scopes"`
+	UsernameClaim        string   `json:"username_claim"`
+	AllowedEmails        []string `json:"allowed_emails"`
+	OwnerEmail           string   `json:"owner_email"`
+	RequireEmailVerified *bool    `json:"require_email_verified"`
 }
 
 // toConfig 把請求合併到目前生效的設定並正規化。
@@ -248,11 +331,23 @@ func (s *Server) oidcRequestConfig(ctx context.Context, req oidcSettingsRequest)
 	cfg.UsernameClaim = strings.TrimSpace(req.UsernameClaim)
 	cfg.Scopes = req.Scopes
 	cfg.AllowedEmails = req.AllowedEmails
+	if owner := oidc.NormalizeEmail(req.OwnerEmail); owner != "" {
+		cfg.OwnerEmail = owner
+	}
+	if req.RequireEmailVerified != nil {
+		cfg.RequireEmailVerified = *req.RequireEmailVerified
+	}
 	if secret := strings.TrimSpace(req.ClientSecret); secret != "" {
 		cfg.ClientSecret = secret
 	}
 	if err := oidc.Normalize(&cfg); err != nil {
 		return oidc.Config{}, errors.New(strings.TrimPrefix(err.Error(), "oidc: "))
+	}
+	// 即使尚未啟用 OIDC，也不允許保存明顯無效的 owner_email。
+	if cfg.OwnerEmail != "" {
+		if err := oidc.ValidateEmail(cfg.OwnerEmail); err != nil {
+			return oidc.Config{}, errors.New("owner_email 格式無效")
+		}
 	}
 	return cfg, nil
 }
@@ -281,51 +376,60 @@ func (s *Server) handleOIDCSettingsTest(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, map[string]any{"ok": true, "result": res})
 }
 
-// persistOIDCSettings 在單一事務中寫入 OIDC 設定（Web 設定頁與 OOBE 共用）。
+// putSettingTx 在既有事務內 upsert 一筆 settings（值為已編碼的 JSON 字串）。
+func putSettingTx(ctx context.Context, tx *sql.Tx, key, value string, now int64) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, value, now)
+	return err
+}
+
+// persistOIDCSettingsTx 在既有事務中寫入 OIDC、所有者信箱與驗證要求設定。
 // secret 為空代表沿用既有值；提供新值時以 AES-256-GCM 加密存於 client_secret_enc。
-func (s *Server) persistOIDCSettings(ctx context.Context, cfg oidc.Config, localLoginEnabled bool, secret string) error {
+func (s *Server) persistOIDCSettingsTx(ctx context.Context, tx *sql.Tx, cfg oidc.Config, secret string) error {
 	now := time.Now().UnixMilli()
-	return s.db.WithTx(func(tx *sql.Tx) error {
-		put := func(key, value string) error {
-			_, err := tx.ExecContext(ctx,
-				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-				key, value, now)
+	put := func(key, value string) error { return putSettingTx(ctx, tx, key, value, now) }
+	boolJSON := func(b bool) string {
+		if b {
+			return "true"
+		}
+		return "false"
+	}
+	values := map[string]string{
+		settingOIDCEnabled:              boolJSON(cfg.Enabled),
+		settingOIDCIssuer:               mustJSONString(cfg.Issuer),
+		settingOIDCClientID:             mustJSONString(cfg.ClientID),
+		settingOIDCRedirectURL:          mustJSONString(cfg.RedirectURL),
+		settingOIDCUsernameClaim:        mustJSONString(cfg.UsernameClaim),
+		settingOIDCRequireEmailVerified: boolJSON(cfg.RequireEmailVerified),
+		settingOwnerEmail:               mustJSONString(oidc.NormalizeEmail(cfg.OwnerEmail)),
+	}
+	scopesJSON, _ := json.Marshal(cfg.Scopes)
+	values[settingOIDCScopes] = mustJSONString(string(scopesJSON))
+	emailsJSON, _ := json.Marshal(cfg.AllowedEmails)
+	values[settingOIDCAllowedEmails] = mustJSONString(string(emailsJSON))
+	for k, v := range values {
+		if err := put(k, v); err != nil {
 			return err
 		}
-		boolJSON := func(b bool) string {
-			if b {
-				return "true"
-			}
-			return "false"
+	}
+	if secret = strings.TrimSpace(secret); secret != "" {
+		enc, err := crypt.EncryptBase64(s.key, []byte(secret))
+		if err != nil {
+			return err
 		}
-		values := map[string]string{
-			settingOIDCEnabled:       boolJSON(cfg.Enabled),
-			settingOIDCIssuer:        cfg.Issuer,
-			settingOIDCClientID:      cfg.ClientID,
-			settingOIDCRedirectURL:   cfg.RedirectURL,
-			settingOIDCUsernameClaim: cfg.UsernameClaim,
-			settingLocalLogin:        boolJSON(localLoginEnabled),
+		if err := put(settingOIDCClientSecret, mustJSONString(enc)); err != nil {
+			return err
 		}
-		scopesJSON, _ := json.Marshal(cfg.Scopes)
-		values[settingOIDCScopes] = string(scopesJSON)
-		emailsJSON, _ := json.Marshal(cfg.AllowedEmails)
-		values[settingOIDCAllowedEmails] = string(emailsJSON)
-		for k, v := range values {
-			if err := put(k, mustJSONString(v)); err != nil {
-				return err
-			}
-		}
-		if secret = strings.TrimSpace(secret); secret != "" {
-			enc, err := crypt.EncryptBase64(s.key, []byte(secret))
-			if err != nil {
-				return err
-			}
-			if err := put(settingOIDCClientSecret, mustJSONString(enc)); err != nil {
-				return err
-			}
-		}
-		return nil
+	}
+	return nil
+}
+
+// persistOIDCSettings 在單一事務中寫入 OIDC 設定（Web 設定頁使用）。
+func (s *Server) persistOIDCSettings(ctx context.Context, cfg oidc.Config, secret string) error {
+	return s.db.WithTx(func(tx *sql.Tx) error {
+		return s.persistOIDCSettingsTx(ctx, tx, cfg, secret)
 	})
 }
 
@@ -337,8 +441,36 @@ func (s *Server) invalidateOIDCProvider() {
 	s.oidcMu.Unlock()
 }
 
+// clearOwnerSub 清除 owner_sub 鎖定並記錄 warn 審計事件。
+func (s *Server) clearOwnerSub(ctx context.Context, tx *sql.Tx, reason, ip string) error {
+	if tx != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key = ?", settingOwnerSub); err != nil {
+			return err
+		}
+	} else if _, err := s.db.ExecContext(ctx, "DELETE FROM settings WHERE key = ?", settingOwnerSub); err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(map[string]any{"reason": reason, "ip": ip})
+	_, _ = s.db.ExecContext(ctx,
+		`INSERT INTO events (ts, level, task_id, type, payload) VALUES (?, 'warn', NULL, 'auth_owner_sub_cleared', ?)`,
+		time.Now().UnixMilli(), string(payload))
+	return nil
+}
+
+// handleOwnerSubReset 允許已登入管理員手動清除 owner_sub 鎖定（需 CSRF）。
+func (s *Server) handleOwnerSubReset(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := s.clearOwnerSub(ctx, nil, "manual_reset", s.clientIP(r)); err != nil {
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "清除 owner_sub 失敗")
+		return
+	}
+	s.log.Warn("owner_sub 已由管理員手動清除", "ip", s.clientIP(r))
+	writeJSON(w, map[string]any{"ok": true})
+}
+
 // handleOIDCSettingsPut 保存 OIDC 設定：啟用時必須先通過連線測試，
 // 測試失敗不寫入任何值，避免把可用環境鎖死。
+// 若正規化後的 owner_email 發生變更，自動清空 owner_sub 鎖定並記錄 warn 事件。
 func (s *Server) handleOIDCSettingsPut(w http.ResponseWriter, r *http.Request) {
 	var req oidcSettingsRequest
 	if err := readJSON(r, &req); err != nil {
@@ -346,6 +478,7 @@ func (s *Server) handleOIDCSettingsPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	prev := s.oidcConfig(ctx)
 	cfg, err := s.oidcRequestConfig(ctx, req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID", err.Error())
@@ -362,21 +495,43 @@ func (s *Server) handleOIDCSettingsPut(w http.ResponseWriter, r *http.Request) {
 		testResult = res
 	}
 
-	if err := s.persistOIDCSettings(ctx, cfg, req.LocalLoginEnabled, req.ClientSecret); err != nil {
+	ownerEmailChanged := oidc.NormalizeEmail(prev.OwnerEmail) != oidc.NormalizeEmail(cfg.OwnerEmail)
+	if err := s.db.WithTx(func(tx *sql.Tx) error {
+		if err := s.persistOIDCSettingsTx(ctx, tx, cfg, req.ClientSecret); err != nil {
+			return err
+		}
+		if ownerEmailChanged {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key = ?", settingOwnerSub); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "保存 OIDC 設定失敗")
 		return
 	}
 	s.invalidateOIDCProvider()
 
+	now := time.Now().UnixMilli()
+	if ownerEmailChanged {
+		payload, _ := json.Marshal(map[string]any{
+			"old_owner_email": prev.OwnerEmail, "new_owner_email": oidc.NormalizeEmail(cfg.OwnerEmail),
+			"ip": s.clientIP(r),
+		})
+		_, _ = s.db.ExecContext(ctx,
+			`INSERT INTO events (ts, level, task_id, type, payload) VALUES (?, 'warn', NULL, 'auth_owner_email_changed', ?)`,
+			now, string(payload))
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"enabled": cfg.Enabled, "issuer": cfg.Issuer, "client_id": cfg.ClientID,
-		"local_login_enabled": req.LocalLoginEnabled, "ip": s.clientIP(r),
+		"owner_email": cfg.OwnerEmail, "require_email_verified": cfg.RequireEmailVerified,
+		"owner_sub_cleared": ownerEmailChanged, "ip": s.clientIP(r),
 	})
 	_, _ = s.db.ExecContext(ctx,
 		`INSERT INTO events (ts, level, task_id, type, payload) VALUES (?, 'warn', NULL, 'auth_oidc_config_changed', ?)`,
-		time.Now().UnixMilli(), string(payload))
+		now, string(payload))
 	s.log.Warn("OIDC 設定已更新", "enabled", cfg.Enabled, "issuer", cfg.Issuer,
-		"local_login_enabled", req.LocalLoginEnabled)
+		"owner_email", cfg.OwnerEmail, "owner_sub_cleared", ownerEmailChanged)
 	writeJSON(w, map[string]any{"ok": true, "test": testResult})
 }
 
@@ -388,33 +543,32 @@ func mustJSONString(v string) string {
 
 // oidcStatusView 為設定頁顯示的 OIDC 狀態（不含 secret）。
 type oidcStatusView struct {
-	Enabled           bool     `json:"enabled"`
-	Issuer            string   `json:"issuer"`
-	ClientID          string   `json:"client_id"`
-	ClientSecretSet   bool     `json:"client_secret_set"`
-	RedirectURL       string   `json:"redirect_url"`
-	Scopes            []string `json:"scopes"`
-	UsernameClaim     string   `json:"username_claim"`
-	AllowedEmails     []string `json:"allowed_emails"`
-	LocalLoginEnabled bool     `json:"local_login_enabled"`
-	LocalLoginLocked  bool     `json:"local_login_locked"`
+	Enabled         bool     `json:"enabled"`
+	Issuer          string   `json:"issuer"`
+	ClientID        string   `json:"client_id"`
+	ClientSecretSet bool     `json:"client_secret_set"`
+	RedirectURL     string   `json:"redirect_url"`
+	Scopes          []string `json:"scopes"`
+	UsernameClaim   string   `json:"username_claim"`
+	AllowedEmails   []string `json:"allowed_emails"`
 }
 
-// oidcView 產生設定頁視圖。LocalLoginLocked 表示 OIDC 未啟用，
-// 本地登入被強制開啟（開關無效果），前端據此顯示提示。
+// oidcView 產生設定頁視圖。
 func (s *Server) oidcView(ctx context.Context) oidcStatusView {
-	cfg := s.oidcConfig(ctx)
+	return s.oidcViewFor(ctx, s.oidcConfig(ctx))
+}
+
+// oidcViewFor 以已讀取的設定產生設定頁視圖，避免重複查詢 settings。
+func (s *Server) oidcViewFor(_ context.Context, cfg oidc.Config) oidcStatusView {
 	return oidcStatusView{
-		Enabled:           cfg.Enabled,
-		Issuer:            cfg.Issuer,
-		ClientID:          cfg.ClientID,
-		ClientSecretSet:   strings.TrimSpace(cfg.ClientSecret) != "",
-		RedirectURL:       cfg.RedirectURL,
-		Scopes:            cfg.Scopes,
-		UsernameClaim:     cfg.UsernameClaim,
-		AllowedEmails:     cfg.AllowedEmails,
-		LocalLoginEnabled: s.localLoginEnabledFor(ctx, cfg),
-		LocalLoginLocked:  !cfg.Enabled,
+		Enabled:         cfg.Enabled,
+		Issuer:          cfg.Issuer,
+		ClientID:        cfg.ClientID,
+		ClientSecretSet: strings.TrimSpace(cfg.ClientSecret) != "",
+		RedirectURL:     cfg.RedirectURL,
+		Scopes:          cfg.Scopes,
+		UsernameClaim:   cfg.UsernameClaim,
+		AllowedEmails:   cfg.AllowedEmails,
 	}
 }
 

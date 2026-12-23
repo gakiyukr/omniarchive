@@ -41,14 +41,13 @@ if [[ ! -f "$CONF_DIR/env" ]]; then
 # 敏感憑證（0600）。於 https://my.telegram.org/apps 申請：
 OMNIARCHIVE_API_ID=
 OMNIARCHIVE_API_HASH=
-# OIDC SSO（可選）：client secret 可經此注入、config.yaml 或 Web「設定 → 帳戶安全」保存
+# OIDC SSO：client secret 可經此注入、config.yaml 或 Web「設定 → 帳戶安全」保存
 # OMNIARCHIVE_OIDC_CLIENT_SECRET=
-# 忘記 SSO 或 IdP 設定錯誤時的救援入口（重啟後可用本地密碼登入）
-# OMNIARCHIVE_LOCAL_LOGIN_ENABLED=true
-# 宣告式救援密碼：每次啟動確保本地管理員密碼等於此值
-# OMNIARCHIVE_RESCUE_PASSWORD=
-# Web 管理員帳號在首次訪問 Web 介面（OOBE）時設定，或於伺服器執行：
-#   sudo -u omniarchive omniarchive admin init
+# 所有者信箱 fallback 預設（Web 保存值優先）與是否要求 email_verified
+# OMNIARCHIVE_OWNER_EMAIL=
+# OMNIARCHIVE_OIDC_REQUIRE_EMAIL_VERIFIED=true
+# 網頁僅接受 OIDC SSO，首次設定於 Web（OOBE）完成；SSO 損壞時執行：
+#   sudo -u omniarchive omniarchive admin emergency-login
 EOF
   chown root:"$SERVICE_USER" "$CONF_DIR/env"
   chmod 600 "$CONF_DIR/env"
@@ -77,8 +76,8 @@ echo "  1. 編輯 /etc/omniarchive/env 填入 API 憑證"
 echo "  2. sudo systemctl start omniarchive"
 echo "  3. sudo -u $SERVICE_USER $INSTALL_BIN login   # 互動登入（SSH 終端）"
 echo "  4. Web UI: http://127.0.0.1:8080（經 SSH 隧道或 TLS 反代訪問）"
-echo "  5. 首次訪問會顯示初始化頁面（OOBE）；若服務將對外開放，建議先執行："
-echo "     sudo -u $SERVICE_USER $INSTALL_BIN admin init"
+echo "  5. 首次訪問會顯示首次設定頁（OOBE），填寫 owner_email 與 OIDC 設定"
+echo "     SSO 損壞時執行 sudo -u $SERVICE_USER $INSTALL_BIN admin emergency-login 取得一次性應急連結"
 echo ""
 echo "資料目錄 $DATA_DIR 含敏感檔案（master.key、session.enc、資料庫），請定期備份："
 echo "  sudo tar czf /root/omniarchive-backup.tgz -C /var/lib omniarchive"

@@ -24,11 +24,14 @@ type fakeIdP struct {
 	kid    string
 	issuer string
 
-	mu           sync.Mutex
-	clientID     string
-	clientSecret string
-	lastNonce    string
-	nextClaims   map[string]any
+	mu             sync.Mutex
+	clientID       string
+	clientSecret   string
+	lastNonce      string
+	nextClaims     map[string]any
+	deleteClaims   []string
+	userinfoClaims map[string]any
+	userinfoCalls  int
 }
 
 func newFakeIdP(t *testing.T) *fakeIdP {
@@ -49,14 +52,29 @@ func (f *fakeIdP) handle(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/.well-known/openid-configuration":
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"issuer":                 f.issuer,
-			"authorization_endpoint": base + "/authorize",
-			"token_endpoint":         base + "/token",
-			"jwks_uri":               base + "/jwks",
-			"response_types_supported":               []string{"code"},
-			"subject_types_supported":                []string{"public"},
+			"issuer":                                f.issuer,
+			"authorization_endpoint":                base + "/authorize",
+			"token_endpoint":                        base + "/token",
+			"jwks_uri":                              base + "/jwks",
+			"userinfo_endpoint":                     base + "/userinfo",
+			"response_types_supported":              []string{"code"},
+			"subject_types_supported":               []string{"public"},
 			"id_token_signing_alg_values_supported": []string{"RS256"},
 		})
+	case "/userinfo":
+		f.mu.Lock()
+		f.userinfoCalls++
+		ui := f.userinfoClaims
+		f.mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer access-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if ui == nil {
+			ui = map[string]any{"sub": "user-1", "email": "owner@example.com", "email_verified": true}
+		}
+		_ = json.NewEncoder(w).Encode(ui)
 	case "/jwks":
 		pub := jose.JSONWebKey{Key: &f.key.PublicKey, KeyID: f.kid, Algorithm: "RS256", Use: "sig"}
 		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []jose.JSONWebKey{pub}})
@@ -70,6 +88,7 @@ func (f *fakeIdP) handle(w http.ResponseWriter, r *http.Request) {
 		nonce := f.lastNonce
 		extra := f.nextClaims
 		f.nextClaims = nil
+		deletes := append([]string(nil), f.deleteClaims...)
 		f.mu.Unlock()
 		gotID, gotSecret := r.Form.Get("client_id"), r.Form.Get("client_secret")
 		if basicID, basicSecret, ok := r.BasicAuth(); ok {
@@ -97,6 +116,9 @@ func (f *fakeIdP) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		for k, v := range extra {
 			claims[k] = v
+		}
+		for _, k := range deletes {
+			delete(claims, k)
 		}
 		raw, err := f.sign(claims)
 		if err != nil {
@@ -134,13 +156,15 @@ func (f *fakeIdP) sign(claims map[string]any) (string, error) {
 
 func (f *fakeIdP) config() Config {
 	return Config{
-		Enabled:       true,
-		Issuer:        f.issuer,
-		ClientID:      f.clientID,
-		ClientSecret:  f.clientSecret,
-		RedirectURL:   "https://tg.example.com/api/auth/oidc/callback",
-		Scopes:        []string{"openid", "profile", "email"},
-		UsernameClaim: "preferred_username",
+		Enabled:              true,
+		Issuer:               f.issuer,
+		ClientID:             f.clientID,
+		ClientSecret:         f.clientSecret,
+		RedirectURL:          "https://tg.example.com/api/auth/oidc/callback",
+		Scopes:               []string{"openid", "profile", "email"},
+		UsernameClaim:        "preferred_username",
+		OwnerEmail:           "owner@example.com",
+		RequireEmailVerified: true,
 	}
 }
 
@@ -376,6 +400,7 @@ func TestNormalizeAcceptsDiscoveryURL(t *testing.T) {
 		Issuer:      "https://auth.nekomusume.uk/application/o/omniarchive/.well-known/openid-configuration",
 		ClientID:    "omniarchive",
 		RedirectURL: "https://tg.example.com/api/auth/oidc/callback",
+		OwnerEmail:  "owner@example.com",
 	}
 	if err := Normalize(&c); err != nil {
 		t.Fatalf("Normalize 失敗: %v", err)
@@ -384,7 +409,7 @@ func TestNormalizeAcceptsDiscoveryURL(t *testing.T) {
 		t.Fatalf("discovery 網址應還原成 issuer base %q，得 %q", want, c.Issuer)
 	}
 	// 已是 issuer 的寫法不變
-	c2 := Config{Enabled: true, Issuer: "https://idp.example.com/", ClientID: "c", RedirectURL: "https://x/cb"}
+	c2 := Config{Enabled: true, Issuer: "https://idp.example.com/", ClientID: "c", RedirectURL: "https://x/cb", OwnerEmail: "owner@example.com"}
 	if err := Normalize(&c2); err != nil {
 		t.Fatal(err)
 	}
@@ -425,5 +450,120 @@ func TestProviderAcceptsTrailingSlashIssuer(t *testing.T) {
 	}
 	if res.Issuer != idp.issuer {
 		t.Fatalf("應回報實際 issuer %q，得 %q", idp.issuer, res.Issuer)
+	}
+}
+
+// VerifyIDToken 將 email 正規化為小寫去空白，並記錄 email_verified 鍵是否存在。
+func TestVerifyIDTokenNormalizesEmailAndTracksPresence(t *testing.T) {
+	idp := newFakeIdP(t)
+	provider, err := NewProvider(context.Background(), idp.config(), idp.srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp.mu.Lock()
+	idp.lastNonce = "n1"
+	idp.nextClaims = map[string]any{"email": "  Owner@Example.COM  "}
+	idp.deleteClaims = []string{"email_verified"}
+	idp.mu.Unlock()
+	token, err := provider.Exchange(context.Background(), "valid-code", "verifier")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := token.Extra("id_token").(string)
+	claims, err := provider.VerifyIDToken(context.Background(), raw, "n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.Email != "owner@example.com" {
+		t.Fatalf("email 應正規化為小寫去空白，得 %q", claims.Email)
+	}
+	if claims.EmailVerified || claims.EmailVerifiedPresent {
+		t.Fatalf("缺少 email_verified 鍵時應為未驗證且 present=false，得 %+v", claims)
+	}
+
+	// 字串 "true" 不算已驗證，但鍵確實存在
+	idp.mu.Lock()
+	idp.lastNonce = "n2"
+	idp.nextClaims = map[string]any{"email_verified": "true"}
+	idp.deleteClaims = nil
+	idp.mu.Unlock()
+	token2, err := provider.Exchange(context.Background(), "valid-code", "verifier")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, _ := token2.Extra("id_token").(string)
+	claims2, err := provider.VerifyIDToken(context.Background(), raw2, "n2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims2.EmailVerified || !claims2.EmailVerifiedPresent {
+		t.Fatalf("字串 true 應被視為未驗證但鍵存在，得 %+v", claims2)
+	}
+}
+
+// Userinfo 嚴格要求 email_verified 為 JSON 布林 true，並正規化 email。
+func TestUserinfoStrictEmailVerifiedAndSubject(t *testing.T) {
+	idp := newFakeIdP(t)
+	provider, err := NewProvider(context.Background(), idp.config(), idp.srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	idp.mu.Lock()
+	idp.userinfoClaims = map[string]any{
+		"sub": "user-1", "email": " Owner@Example.COM ", "email_verified": "true",
+	}
+	idp.mu.Unlock()
+	ui, err := provider.Userinfo(context.Background(), "access-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ui.Subject != "user-1" || ui.Email != "owner@example.com" {
+		t.Fatalf("UserInfo 解析不符: %+v", ui)
+	}
+	if ui.EmailVerified {
+		t.Fatal("字串 true 不得視為已驗證")
+	}
+
+	idp.mu.Lock()
+	idp.userinfoClaims = map[string]any{
+		"sub": "user-1", "email": "owner@example.com", "email_verified": true,
+	}
+	idp.mu.Unlock()
+	ui2, err := provider.Userinfo(context.Background(), "access-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ui2.EmailVerified {
+		t.Fatal("布林 true 應視為已驗證")
+	}
+
+	if _, err := provider.Userinfo(context.Background(), ""); err == nil {
+		t.Fatal("缺少 access_token 應回錯")
+	}
+}
+
+// Normalize 在啟用時要求合法 owner_email，並將其正規化。
+func TestNormalizeRequiresOwnerEmail(t *testing.T) {
+	base := Config{
+		Enabled:     true,
+		Issuer:      "https://idp.example.com/",
+		ClientID:    "client",
+		RedirectURL: "https://tg.example.com/api/auth/oidc/callback",
+	}
+	if err := Normalize(&base); err == nil {
+		t.Fatal("缺少 owner_email 時應拒絕")
+	}
+	bad := base
+	bad.OwnerEmail = "not-an-email"
+	if err := Normalize(&bad); err == nil {
+		t.Fatal("無效 owner_email 應拒絕")
+	}
+	ok := base
+	ok.OwnerEmail = " Owner@Example.COM "
+	if err := Normalize(&ok); err != nil {
+		t.Fatalf("合法 owner_email 應通過: %v", err)
+	}
+	if ok.OwnerEmail != "owner@example.com" {
+		t.Fatalf("owner_email 應正規化，得 %q", ok.OwnerEmail)
 	}
 }

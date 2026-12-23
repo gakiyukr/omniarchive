@@ -34,19 +34,40 @@ var (
 )
 
 // Config 為執行期的 OIDC 設定（已由呼叫端合併 settings/env 並正規化）。
+// OwnerEmail 為唯一允許登入的所有者信箱（比對前一律轉小寫去空白）；
+// RequireEmailVerified 為 true 時要求 ID Token 或 UserInfo 明確回傳布林 true。
 type Config struct {
-	Enabled       bool
-	Issuer        string
-	ClientID      string
-	ClientSecret  string
-	RedirectURL   string
-	Scopes        []string
-	UsernameClaim string
-	AllowedEmails []string
+	Enabled              bool
+	Issuer               string
+	ClientID             string
+	ClientSecret         string
+	RedirectURL          string
+	Scopes               []string
+	UsernameClaim        string
+	AllowedEmails        []string
+	OwnerEmail           string
+	RequireEmailVerified bool
+}
+
+// NormalizeEmail 將信箱正規化為比對用的形式（去空白、轉小寫）。
+// 所有儲存與比對 owner_email / sessions.email 的路徑都必須使用此函式。
+func NormalizeEmail(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// ValidateEmail 檢查是否為最基本的信箱格式（單一 @、兩側非空且無空白）。
+// OIDC 的最終信任來源仍是 IdP 宣告，此處僅攔截明顯輸入錯誤。
+func ValidateEmail(raw string) error {
+	v := NormalizeEmail(raw)
+	at := strings.Index(v, "@")
+	if at <= 0 || at != strings.LastIndex(v, "@") || at == len(v)-1 || strings.ContainsAny(v, " \t\r\n") {
+		return errors.New("oidc: owner_email 格式無效")
+	}
+	return nil
 }
 
 // normalizeIssuer 接受兩種寫法：issuer URL 本身，或完整的 discovery 網址
-//（結尾為 /.well-known/openid-configuration，例如 Authentik 控制台顯示的設定網址）。
+// （結尾為 /.well-known/openid-configuration，例如 Authentik 控制台顯示的設定網址）。
 // 後者去掉後綴還原成 issuer base，讓使用者可直接貼上 discovery 網址。
 func normalizeIssuer(raw string) string {
 	v := strings.TrimSpace(raw)
@@ -80,6 +101,7 @@ func Normalize(c *Config) error {
 	c.ClientSecret = strings.TrimSpace(c.ClientSecret)
 	c.RedirectURL = strings.TrimSpace(c.RedirectURL)
 	c.UsernameClaim = strings.TrimSpace(c.UsernameClaim)
+	c.OwnerEmail = NormalizeEmail(c.OwnerEmail)
 	if len(c.Scopes) == 0 {
 		c.Scopes = []string{"openid", "profile", "email"}
 	} else {
@@ -126,6 +148,9 @@ func Normalize(c *Config) error {
 	if !strings.HasPrefix(c.RedirectURL, "https://") && !strings.HasPrefix(c.RedirectURL, "http://") {
 		return errors.New("oidc: redirect_url 必須是 http(s) URL")
 	}
+	if err := ValidateEmail(c.OwnerEmail); err != nil {
+		return errors.New("oidc: owner_email 為必填且須為合法信箱（啟用 OIDC 時）")
+	}
 	return nil
 }
 
@@ -137,9 +162,12 @@ type Provider struct {
 	oauth2   *oauth2.Config
 	// issuer 為實際與 discovery 文件相符的 issuer（可能補上或去除尾斜線）。
 	issuer string
-	// jwksURI / tokenEndpoint 供連線測試回報與 client 認證探測使用。
-	jwksURI       string
-	tokenEndpoint string
+	// jwksURI / tokenEndpoint / userinfoEndpoint 供連線測試回報、
+	// client 認證探測與 UserInfo 補抓使用。
+	jwksURI          string
+	tokenEndpoint    string
+	userinfoEndpoint string
+	httpClient       *http.Client
 }
 
 // State 為一次授權請求的伺服器端狀態（單次使用、帶過期）。
@@ -224,9 +252,9 @@ func NewProvider(ctx context.Context, cfg Config, httpClient *http.Client) (*Pro
 	// 依序嘗試 issuer 候選（含尾斜線變體）；discovery 文件的 issuer 必須與候選
 	// 完全一致，因此只會有一個候選成功。
 	var (
-		provider     *gooidc.Provider
-		matched      string
-		firstErr     error
+		provider *gooidc.Provider
+		matched  string
+		firstErr error
 	)
 	for _, cand := range issuerCandidates(cfg.Issuer) {
 		p, err := gooidc.NewProvider(ctx, cand)
@@ -243,9 +271,10 @@ func NewProvider(ctx context.Context, cfg Config, httpClient *http.Client) (*Pro
 		return nil, fmt.Errorf("oidc: 無法取得 IdP 設定（%s）: %w", cfg.Issuer, firstErr)
 	}
 	var discovery struct {
-		AuthEndpoint  string `json:"authorization_endpoint"`
-		TokenEndpoint string `json:"token_endpoint"`
-		JWKSURI       string `json:"jwks_uri"`
+		AuthEndpoint     string `json:"authorization_endpoint"`
+		TokenEndpoint    string `json:"token_endpoint"`
+		JWKSURI          string `json:"jwks_uri"`
+		UserinfoEndpoint string `json:"userinfo_endpoint"`
 	}
 	if err := provider.Claims(&discovery); err != nil {
 		return nil, fmt.Errorf("oidc: 解析 IdP 設定失敗: %w", err)
@@ -270,9 +299,19 @@ func NewProvider(ctx context.Context, cfg Config, httpClient *http.Client) (*Pro
 			RedirectURL:  cfg.RedirectURL,
 			Scopes:       scopes,
 		},
-		jwksURI:       discovery.JWKSURI,
-		tokenEndpoint: discovery.TokenEndpoint,
+		jwksURI:          discovery.JWKSURI,
+		tokenEndpoint:    discovery.TokenEndpoint,
+		userinfoEndpoint: discovery.UserinfoEndpoint,
+		httpClient:       httpClient,
 	}, nil
+}
+
+// httpClient 回傳建立 Provider 時使用的 HTTP 客戶端（UserInfo 共用）。
+func (p *Provider) httpClientOrDefault() *http.Client {
+	if p.httpClient != nil {
+		return p.httpClient
+	}
+	return &http.Client{Timeout: 15 * time.Second}
 }
 
 // AuthorizeURL 組出帶 nonce 與 PKCE(S256) 的授權網址。
@@ -297,11 +336,21 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier string) (*oauth2
 }
 
 // Claims 為登入者從 ID Token 取出的身分別資訊。
+// EmailVerifiedPresent 記錄 ID Token 是否實際帶有 email_verified 鍵，
+// 供呼叫端決定是否需要以 UserInfo 補抓（即使值為 false 或非布林也算存在）。
 type Claims struct {
+	Subject              string
+	Email                string
+	EmailVerified        bool
+	EmailVerifiedPresent bool
+	Username             string
+}
+
+// UserInfo 為 OIDC UserInfo 端點回傳的補充身分資訊。
+type UserInfo struct {
 	Subject       string
 	Email         string
 	EmailVerified bool
-	Username      string
 }
 
 // VerifyIDToken 驗證簽章、iss、aud、exp 與 nonce，並取出身份資訊。
@@ -324,10 +373,14 @@ func (p *Provider) VerifyIDToken(ctx context.Context, rawIDToken, nonce string) 
 	}
 	claims := &Claims{Subject: idToken.Subject}
 	if v, ok := raw["email"].(string); ok {
-		claims.Email = strings.TrimSpace(v)
+		claims.Email = NormalizeEmail(v)
 	}
-	if v, ok := raw["email_verified"].(bool); ok {
-		claims.EmailVerified = v
+	if v, present := raw["email_verified"]; present {
+		// 只有 JSON 布林 true 才算已驗證；字串 "true" 等形式一律視為未驗證。
+		claims.EmailVerifiedPresent = true
+		if b, ok := v.(bool); ok {
+			claims.EmailVerified = b
+		}
 	}
 	claimName := strings.TrimSpace(p.cfg.UsernameClaim)
 	if claimName == "" {
@@ -350,12 +403,55 @@ func (p *Provider) VerifyIDToken(ctx context.Context, rawIDToken, nonce string) 
 	return claims, nil
 }
 
+// Userinfo 以 access token 呼叫 IdP 的 UserInfo 端點補抓身份宣告。
+// email_verified 嚴格要求 JSON 布林型別：字串 "true" 或缺失均視為未驗證。
+func (p *Provider) Userinfo(ctx context.Context, accessToken string) (*UserInfo, error) {
+	if p.userinfoEndpoint == "" {
+		return nil, errors.New("oidc: IdP 未提供 userinfo_endpoint")
+	}
+	if strings.TrimSpace(accessToken) == "" {
+		return nil, errors.New("oidc: 缺少 access_token，無法取得 UserInfo")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.userinfoEndpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: 建立 UserInfo 請求失敗: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+	resp, err := p.httpClientOrDefault().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("oidc: 呼叫 UserInfo 端點失敗: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("oidc: UserInfo 端點回應 HTTP %d", resp.StatusCode)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("oidc: 解析 UserInfo 失敗: %w", err)
+	}
+	ui := &UserInfo{}
+	if v, ok := raw["sub"].(string); ok {
+		ui.Subject = strings.TrimSpace(v)
+	}
+	if v, ok := raw["email"].(string); ok {
+		ui.Email = NormalizeEmail(v)
+	}
+	if v, ok := raw["email_verified"].(bool); ok {
+		ui.EmailVerified = v
+	}
+	return ui, nil
+}
+
 // EmailAllowed 依白名單判斷是否允許登入；空清單代表不限制。
 func (c Config) EmailAllowed(email string) bool {
 	if len(c.AllowedEmails) == 0 {
 		return true
 	}
-	email = strings.ToLower(strings.TrimSpace(email))
+	email = NormalizeEmail(email)
 	for _, allowed := range c.AllowedEmails {
 		if strings.ToLower(strings.TrimSpace(allowed)) == email {
 			return true

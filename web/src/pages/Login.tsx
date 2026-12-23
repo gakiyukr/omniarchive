@@ -3,36 +3,41 @@ import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
 import { Lock, ShieldCheck } from "lucide-react";
 import { api } from "../api";
-import { Input } from "../components/ui/input";
-import { Label } from "../components/ui/label";
 
-// 登入方式狀態：由公開端點取得，決定顯示 SSO 按鈕與／或本地密碼表單。
+// 登入方式狀態：由公開端點取得（網頁僅接受 OIDC SSO）。
 interface OIDCStatus {
   enabled: boolean;
   issuer?: string;
-  local_login_enabled: boolean;
 }
 
-// 登入頁：錯誤回應與鎖定狀態統一 401（不透露帳號資訊，架構 §7.1）。
-// OIDC 啟用時以 SSO 為主入口；本地密碼表單僅在後端允許時顯示（救援路徑）。
-export default function Login({ onSuccess }: { onSuccess: () => void }) {
-  const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("");
+// 後端回呼失敗時僅帶回固定錯誤碼，前端對應為可讀訊息。
+const LOGIN_ERROR_MESSAGES: Record<string, string> = {
+  owner_mismatch: "登入的帳號信箱與本站設定的所有者信箱不符，已拒絕登入。",
+  email_unverified: "您的信箱尚未通過 IdP 驗證（email_verified 非 true），無法登入。",
+  sub_mismatch: "登入的使用者識別（sub）與已鎖定的所有者不符，已拒絕登入。",
+  oidc_failed: "SSO 登入失敗，請稍後再試；若持續發生請檢查伺服器日誌。",
+};
+
+function describeLoginError(code: string): string {
+  return LOGIN_ERROR_MESSAGES[code] ?? "SSO 登入失敗，請重新嘗試。";
+}
+
+// 登入頁：純 SSO。沒有本地密碼表單；SSO 損壞時使用 CLI 一次性應急登入連結。
+export default function Login({ onSuccess: _onSuccess }: { onSuccess: () => void }) {
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
   const [oidc, setOidc] = useState<OIDCStatus | null>(null);
 
-  // 讀取登入方式；OIDC 回呼失敗時後端以 ?login_error= 帶回原因。
+  // 讀取登入方式；OIDC 回呼失敗時後端以 ?login_error=<固定錯誤碼> 帶回原因。
   useEffect(() => {
     api
       .get<OIDCStatus>("/api/auth/oidc/status")
       .then(setOidc)
-      .catch(() => setOidc({ enabled: false, local_login_enabled: true }));
+      .catch(() => setOidc({ enabled: false }));
 
     const params = new URLSearchParams(window.location.search);
     const loginError = params.get("login_error");
     if (loginError) {
-      setError(loginError);
+      setError(describeLoginError(loginError));
       // 清除網址參數，避免重新整理時重複顯示同一錯誤
       params.delete("login_error");
       const qs = params.toString();
@@ -44,26 +49,11 @@ export default function Login({ onSuccess }: { onSuccess: () => void }) {
     }
   }, []);
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      await api.post("/api/auth/login", { username, password });
-      onSuccess();
-    } catch (err: any) {
-      setError(err.message ?? "登入失敗");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const ssologin = () => {
     // 由後端產生 state/nonce/PKCE 後重定向至 IdP
     window.location.href = "/api/auth/oidc/start";
   };
 
-  const localAllowed = oidc?.local_login_enabled !== false;
   const ssoEnabled = Boolean(oidc?.enabled);
   let issuerHost = "";
   if (oidc?.issuer) {
@@ -95,60 +85,25 @@ export default function Login({ onSuccess }: { onSuccess: () => void }) {
             <div className="space-y-4">
               {error && <p className="text-xs text-red-500">{error}</p>}
 
-              {ssoEnabled && (
+              {ssoEnabled ? (
                 <Button variant="primary" fullWidth onPress={ssologin}>
                   <ShieldCheck className="mr-2 h-4 w-4" />
                   使用 SSO 登入
                 </Button>
-              )}
-
-              {ssoEnabled && localAllowed && (
-                <div className="flex items-center gap-3">
-                  <div className="h-px flex-1 bg-line" />
-                  <span className="text-[11px] text-dim">或使用本地密碼</span>
-                  <div className="h-px flex-1 bg-line" />
-                </div>
-              )}
-
-              {localAllowed ? (
-                <form onSubmit={submit} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="login-user">使用者名稱</Label>
-                    <Input
-                      id="login-user"
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      placeholder="使用者名稱"
-                      autoComplete="username"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="login-pass">密碼</Label>
-                    <Input
-                      id="login-pass"
-                      type="password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="密碼"
-                      autoComplete="current-password"
-                    />
-                  </div>
-                  <Button
-                    type="submit"
-                    variant={ssoEnabled ? "secondary" : "primary"}
-                    fullWidth
-                    isDisabled={busy}
-                  >
-                    {busy ? "登入中…" : "登入"}
-                  </Button>
-                </form>
               ) : (
-                !ssoEnabled && (
-                  <p className="text-center text-xs text-red-500">
-                    未啟用任何登入方式，請於伺服器檢查 SSO 設定或
-                    local_login_enabled。
+                <div className="space-y-2 text-center">
+                  <p className="text-xs text-red-500">
+                    尚未啟用 SSO，無法登入。
                   </p>
-                )
+                  <p className="text-[11px] leading-relaxed text-dim">
+                    請於伺服器完成首次設定（OOBE）或檢查 SSO 設定；若 SSO
+                    已損壞，可執行{" "}
+                    <span className="font-mono">
+                      omniarchive admin emergency-login
+                    </span>{" "}
+                    取得一次性應急登入連結。
+                  </p>
+                </div>
               )}
             </div>
           )}

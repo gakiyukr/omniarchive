@@ -12,16 +12,15 @@ Type=simple
 User=omniarchive
 Group=omniarchive
 
-# 敏感值（API Hash、OIDC client secret、救援密碼）建議經 EnvironmentFile 注入（0600 權限）；
-# Web 管理員帳號改由首次訪問的 OOBE 頁面或 `omniarchive admin init` 設定：
+# 敏感值（API Hash、OIDC client secret）建議經 EnvironmentFile 注入（0600 權限）；
+# 網頁僅接受 OIDC SSO，首次設定於 Web（OOBE）完成（填寫 owner_email 與 OIDC 設定）：
 #   /etc/omniarchive/env 內容示例：
 #     OMNIARCHIVE_API_ID=123456
 #     OMNIARCHIVE_API_HASH=xxxx
 #     OMNIARCHIVE_OIDC_CLIENT_SECRET=xxxx
-#     # 忘記 SSO / IdP 設定錯誤時的救援入口（重啟後可用本地密碼登入）
-#     OMNIARCHIVE_LOCAL_LOGIN_ENABLED=true
-#     # 宣告式救援密碼：每次啟動確保本地管理員密碼等於此值
-#     OMNIARCHIVE_RESCUE_PASSWORD=xxxx
+#     # 可選：所有者信箱 fallback 預設（Web 保存值優先）
+#     OMNIARCHIVE_OWNER_EMAIL=owner@example.com
+# SSO 損壞時在伺服器執行 omniarchive admin emergency-login 取得一次性應急連結。
 EnvironmentFile=-/etc/omniarchive/env
 
 # 配置檔（啟動引導；運行時設置走 SQLite 熱更新）
