@@ -6,7 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/plugins"
+	"github.com/gakiyukr/omniarchive/internal/plugins"
 )
 
 // newPluginSandboxCmd 建立供父進程呼叫的隱藏子命令：以獨立進程執行 JS 插件。

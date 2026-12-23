@@ -161,7 +161,7 @@ const BACKEND_TEMPLATES: BackendTemplate[] = [
       { key: "port", label: "埠號 (port)", defaultValue: "22", placeholder: "22" },
       { key: "user", label: "帳號 (user)", required: true, placeholder: "root" },
       { key: "pass", label: "密碼 (pass，使用金鑰可留空)", sensitive: true, obscure: true },
-      { key: "key_file", label: "私鑰路徑 (key_file，選填)", placeholder: "/etc/tg-archive/id_ed25519" },
+      { key: "key_file", label: "私鑰路徑 (key_file，選填)", placeholder: "/etc/omniarchive/id_ed25519" },
     ],
   },
   {

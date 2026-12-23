@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/external"
 )
 
 // newMediaFireSettingWorker 建立僅含設定資料庫的 Worker，供設定讀取類的測試使用。

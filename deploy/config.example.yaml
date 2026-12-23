@@ -1,13 +1,13 @@
-# tg-archive 啟動引導配置（Linux 部署示例）。
+# omniarchive 啟動引導配置（Linux 部署示例）。
 # 本檔僅承擔進程啟動引導。上傳頁保存的預設目標與 rclone 傳輸參數
 # （config_mode / transfers / bwlimit / retries）存於 SQLite settings 表並即時生效；
 # 併發、解壓上限等仍為啟動引導項，修改本檔後需重啟服務。
 #
 # 敏感值建議以環境變數注入而不寫入本檔（見 deploy/install.sh 的 env 骨架）：
-#   TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH  — Telegram API 憑證
+#   OMNIARCHIVE_API_ID / OMNIARCHIVE_API_HASH  — Telegram API 憑證
 #
 # Web 管理員帳號在首次訪問 Web 介面（OOBE）時設定，或於伺服器執行
-#   tg-archive admin init
+#   omniarchive admin init
 # 不讀取任何環境變數或密碼檔。
 
 server:
@@ -23,18 +23,18 @@ auth:
   max_login_failures: 5
   lockout_minutes: 15
   # 救援密碼（可選）：設定後每次啟動會確保本地管理員密碼等於此值，
-  # 用於 SSO 失效時以本地密碼登入；建議改用 TG_ARCHIVE_RESCUE_PASSWORD 注入。
+  # 用於 SSO 失效時以本地密碼登入；建議改用 OMNIARCHIVE_RESCUE_PASSWORD 注入。
   # rescue_password: ""
   # 是否允許本地管理員密碼登入（救援入口）。未配置 OIDC 時一律視為啟用，
   # 否則將完全無法登入；OIDC 啟用後預設關閉。
   local_login_enabled: false
   # SSO（OpenID Connect）。client_secret 可設於此（建議 0600 權限）、
-  # 經 TG_ARCHIVE_OIDC_CLIENT_SECRET 環境變數，或在 Web「設定 → 帳戶安全」填寫
+  # 經 OMNIARCHIVE_OIDC_CLIENT_SECRET 環境變數，或在 Web「設定 → 帳戶安全」填寫
   #（Web 保存值以 AES-256-GCM 加密存於 settings，優先於此處設定）。
   oidc:
     enabled: false
-    issuer: https://auth.example.com/application/o/tg-archive/
-    client_id: tg-archive
+    issuer: https://auth.example.com/application/o/omniarchive/
+    client_id: omniarchive
     client_secret: ""
     # 必須在 IdP 端註冊此回呼位址
     redirect_url: https://tg.example.com/api/auth/oidc/callback
@@ -47,15 +47,15 @@ telegram:
   # 於 https://my.telegram.org/apps 申請；建議以環境變數注入 api_hash
   api_id: 0
   api_hash: ""
-  device_model: tg-archive
+  device_model: omniarchive
   lang_code: en
 
 storage:
   # 資料根目錄：資料庫、master key、加密 session、下載與解壓暫存皆置於此
   #（systemd 單元以 StateDirectory 保護此目錄權限）
-  data_dir: /var/lib/tg-archive
+  data_dir: /var/lib/omniarchive
   # 使用者檔案根目錄（dest_name 任務產物落 <files_dir>/<名稱>/）；留空 = <data_dir>/files
-  # files_dir: /var/lib/tg-archive/files
+  # files_dir: /var/lib/omniarchive/files
 
 limits:
   download_workers: 3     # 同時執行的任務數上限
@@ -71,7 +71,7 @@ upload:
   # isolated: --config "" 記憶體模式 + RCLONE_CONFIG_* 環境變數注入（用戶 Remote 不可見）
   config_mode: user_config
   # 服務帳號讀不到 ~/.config/rclone/rclone.conf 時指定明確路徑
-  # （如 /etc/tg-archive/rclone.conf）；亦可透過 TG_ARCHIVE_RCLONE_CONFIG_PATH 注入
+  # （如 /etc/omniarchive/rclone.conf）；亦可透過 OMNIARCHIVE_RCLONE_CONFIG_PATH 注入
   rclone_config_path: ""
   transfers: 4
   bwlimit: ""
@@ -86,4 +86,4 @@ extract:
 logging:
   level: info
   # 日誌目錄；留空使用 <data_dir>/logs（systemd 部署亦可僅用 journald）
-  # dir: /var/log/tg-archive
+  # dir: /var/log/omniarchive

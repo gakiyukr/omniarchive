@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/external"
 )
 
 // 回歸：MediaFire 瀏覽器下載的四個設定須能經 PUT 寫入並由 GET 回讀，未設定時顯示預設值。

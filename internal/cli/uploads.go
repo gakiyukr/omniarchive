@@ -9,8 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // newRemotesCmd 列出當前 rclone 配置模式下可用的 Remote。
@@ -37,7 +37,7 @@ func newRemotesCmd(f *globalFlags) *cobra.Command {
 				return err
 			}
 			if len(remotes) == 0 {
-				fmt.Printf("配置模式 %s 下沒有可用 Remote（可先以 rclone config 配置，\n或改用 isolated 模式 + TG_ARCHIVE_* 環境變數注入）。\n",
+				fmt.Printf("配置模式 %s 下沒有可用 Remote（可先以 rclone config 配置，\n或改用 isolated 模式 + OMNIARCHIVE_* 環境變數注入）。\n",
 					app.Cfg.Upload.ConfigMode)
 				return nil
 			}
@@ -161,7 +161,7 @@ func newUploadsRetryCmd(f *globalFlags) *cobra.Command {
 			if run {
 				return runTaskForeground(cmd.Context(), app, taskID)
 			}
-			fmt.Printf("執行 tg-archive tasks run %d 以執行。\n", taskID)
+			fmt.Printf("執行 omniarchive tasks run %d 以執行。\n", taskID)
 			return nil
 		},
 	}

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/database"
 )
 
 func openTestDB(t *testing.T) *database.DB {

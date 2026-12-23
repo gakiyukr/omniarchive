@@ -10,7 +10,7 @@ import (
 
 	"github.com/gotd/td/session"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
 )
 
 // sessionPathLocks 依 session 檔路徑序列化讀寫：多個 Manager（各工作任務

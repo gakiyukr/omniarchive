@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/service"
 )
 
 // ── 賬號卡片 API（多賬號管理與下載分流）──

@@ -6,7 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/config"
 )
 
 // newConfigCmd 提供配置檢視與示例生成子命令。

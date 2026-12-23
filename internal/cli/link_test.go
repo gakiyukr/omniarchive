@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 func TestLinkCommandRegisteredAndFlags(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // slowFetcher 每次 FetchMedia 都記數並短暫阻塞，方便在處理途中暫停任務。

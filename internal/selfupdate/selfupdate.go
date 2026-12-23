@@ -1,5 +1,5 @@
 // Package selfupdate 實作透過 GitHub Releases 檢查並一鍵自我更新純 Go 靜態裸二進位。
-// 遵循本倉庫發版規則：僅下載 tg-archive-linux-amd64 / tg-archive-linux-arm64，
+// 遵循本倉庫發版規則：僅下載 omniarchive-linux-amd64 / omniarchive-linux-arm64，
 // 並強制驗證 GitHub Releases 原生提供的 SHA-256 Digest。
 package selfupdate
 
@@ -78,7 +78,7 @@ func (u *Updater) targetAssetName() string {
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
-	return fmt.Sprintf("tg-archive-%s-%s", goos, goarch)
+	return fmt.Sprintf("omniarchive-%s-%s", goos, goarch)
 }
 
 func (u *Updater) exePath() (string, error) {
@@ -115,7 +115,7 @@ func (u *Updater) Check(ctx context.Context) (*CheckResult, error) {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "tg-archive-selfupdate")
+	req.Header.Set("User-Agent", "omniarchive-selfupdate")
 
 	resp, err := u.httpClient().Do(req)
 	if err != nil {
@@ -203,7 +203,7 @@ func (u *Updater) Apply(ctx context.Context) (*CheckResult, error) {
 	if err != nil {
 		return info, err
 	}
-	req.Header.Set("User-Agent", "tg-archive-selfupdate")
+	req.Header.Set("User-Agent", "omniarchive-selfupdate")
 	resp, err := u.httpClient().Do(req)
 	if err != nil {
 		return info, fmt.Errorf("selfupdate: 下載新版二進位失敗: %w", err)
@@ -214,7 +214,7 @@ func (u *Updater) Apply(ctx context.Context) (*CheckResult, error) {
 	}
 
 	dir := filepath.Dir(exe)
-	tmpFile, err := os.CreateTemp(dir, ".tg-archive-update-*")
+	tmpFile, err := os.CreateTemp(dir, ".omniarchive-update-*")
 	if err != nil {
 		return info, fmt.Errorf("selfupdate: 建立暫存檔失敗: %w", err)
 	}
@@ -321,7 +321,7 @@ func parseSemver(v string) ([3]int, string, error) {
 }
 
 func dirWritable(dir string) bool {
-	f, err := os.CreateTemp(dir, ".tg-archive-perm-*")
+	f, err := os.CreateTemp(dir, ".omniarchive-perm-*")
 	if err != nil {
 		return false
 	}

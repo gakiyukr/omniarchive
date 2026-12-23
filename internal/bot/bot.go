@@ -22,16 +22,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/external"
-	"github.com/gakiyukr/tg-archive/internal/notify"
-	"github.com/gakiyukr/tg-archive/internal/plugins"
-	"github.com/gakiyukr/tg-archive/internal/rules"
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
-	"github.com/gakiyukr/tg-archive/internal/telegraph"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/notify"
+	"github.com/gakiyukr/omniarchive/internal/plugins"
+	"github.com/gakiyukr/omniarchive/internal/rules"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegraph"
 )
 
 const (
@@ -343,7 +343,7 @@ func (c *Controller) handleUpdate(ctx context.Context, token string, allowed []i
 		switch cmd {
 		case "/start", "/help":
 			_ = c.sendMessage(ctx, token, chatID,
-				"tg-archive 遙控 Bot 已就緒：\n"+
+				"omniarchive 遙控 Bot 已就緒：\n"+
 					"• 直接傳送 t.me / telegra.ph / YouTube / X / 直鏈 URL 即可歸檔\n"+
 					"• 直接轉發頻道貼文給我，將透過 UserBot 歸檔原帖\n"+
 					"• /status — 檢視系統與任務概況\n"+
@@ -745,7 +745,7 @@ func (c *Controller) cmdStatus(ctx context.Context, token string, chatID int64) 
 	_ = c.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE status='completed'").Scan(&completed)
 	_ = c.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE status='failed'").Scan(&failed)
 	_ = c.sendMessage(ctx, token, chatID,
-		fmt.Sprintf("📊 tg-archive 狀態\n總任務：%d\n進行中：%d\n已完成：%d\n失敗：%d", total, active, completed, failed), nil)
+		fmt.Sprintf("📊 omniarchive 狀態\n總任務：%d\n進行中：%d\n已完成：%d\n失敗：%d", total, active, completed, failed), nil)
 }
 
 func (c *Controller) cmdTasks(ctx context.Context, token string, chatID int64) {

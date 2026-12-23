@@ -9,9 +9,9 @@ import (
 
 	"github.com/gotd/td/tg"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // 取消登入時（flow.cancel() → mgr.Run 的 ctx 結束），等待驗證碼/2FA 的

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // ── BUG 回歸：.part 被 rename 後（DB 仍殘留 part_offset）的重試 ──

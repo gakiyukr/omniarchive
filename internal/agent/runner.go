@@ -12,10 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/external"
-	"github.com/gakiyukr/tg-archive/internal/nodes"
-	"github.com/gakiyukr/tg-archive/internal/selfupdate"
-	"github.com/gakiyukr/tg-archive/internal/version"
+	"github.com/gakiyukr/omniarchive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/nodes"
+	"github.com/gakiyukr/omniarchive/internal/selfupdate"
+	"github.com/gakiyukr/omniarchive/internal/version"
 )
 
 // Runner 為子節點主執行迴圈：管理心跳續租、中控指令（取消／升級／安裝 Chrome）與併發領單。

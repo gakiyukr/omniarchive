@@ -1,4 +1,4 @@
-module github.com/gakiyukr/tg-archive
+module github.com/gakiyukr/omniarchive
 
 go 1.27
 

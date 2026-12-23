@@ -14,12 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/version"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/version"
 )
 
 // 常用業務錯誤。

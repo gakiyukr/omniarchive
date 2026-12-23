@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/database"
 )
 
 // ErrCleanupConfirmRequired 表示刪除本地檔案前必須由使用者明確確認。

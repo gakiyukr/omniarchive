@@ -12,8 +12,8 @@ import (
 	"github.com/gotd/td/tg"
 	"golang.org/x/time/rate"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
 )
 
 // Manager 管理 MTProto 客戶端生命週期：Session 加密存儲、FloodWait 調度、
@@ -34,7 +34,7 @@ func NewManager(cfg config.TelegramConfig, sessionPath string, key [crypt.KeySiz
 		return nil, fmt.Errorf(
 			"telegram: 未配置 API ID / API Hash；請於 https://my.telegram.org/apps 申請後，\n" +
 				"  以配置檔 telegram.api_id / telegram.api_hash 或環境變數\n" +
-				"  TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH 提供")
+				"  OMNIARCHIVE_API_ID / OMNIARCHIVE_API_HASH 提供")
 	}
 	if log == nil {
 		log = slog.Default()

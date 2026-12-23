@@ -55,15 +55,15 @@ jobs:
         run: |
           set -euo pipefail
           COMMIT="$(git rev-parse --short HEAD)"
-          LDFLAGS="-s -w -X github.com/gakiyukr/tg-archive/internal/version.Version=ci-${COMMIT} -X github.com/gakiyukr/tg-archive/internal/version.Commit=${COMMIT}"
+          LDFLAGS="-s -w -X github.com/gakiyukr/omniarchive/internal/version.Version=ci-${COMMIT} -X github.com/gakiyukr/omniarchive/internal/version.Commit=${COMMIT}"
           mkdir -p bin
 
           for arch in amd64 arm64; do
             echo "=== 建置 linux/${arch} ==="
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
-              go build -trimpath -ldflags "${LDFLAGS}" -o "bin/tg-archive-linux-${arch}" ./cmd/tg-archive
+              go build -trimpath -ldflags "${LDFLAGS}" -o "bin/omniarchive-linux-${arch}" ./cmd/omniarchive
           done
 
           ls -lh bin/
-          file bin/tg-archive-linux-amd64 bin/tg-archive-linux-arm64
-          ./bin/tg-archive-linux-amd64 version
+          file bin/omniarchive-linux-amd64 bin/omniarchive-linux-arm64
+          ./bin/omniarchive-linux-amd64 version

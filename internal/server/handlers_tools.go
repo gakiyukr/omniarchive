@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/external"
 )
 
 func (s *Server) toolManager() *external.ToolInstallerManager {

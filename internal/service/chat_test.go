@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // newTestChatService 建立僅操作資料庫的 ChatService（mgr 為 nil，不觸發連線）。

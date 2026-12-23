@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // telegramScanManager 回傳「當前掃描賬號」的卡片 ID 與 MTProto 管理器：

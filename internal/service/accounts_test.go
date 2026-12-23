@@ -10,10 +10,10 @@ import (
 
 	"github.com/gotd/td/session"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // newTestAccounts 建立測試用的賬號服務與臨時資料庫。

@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 func TestMonitorServiceCRUDAndFilter(t *testing.T) {

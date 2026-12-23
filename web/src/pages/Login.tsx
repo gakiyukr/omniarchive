@@ -82,7 +82,7 @@ export default function Login({ onSuccess }: { onSuccess: () => void }) {
             <Lock className="h-5 w-5" />
           </div>
           <Card.Title className="text-lg font-semibold">
-            tg-archive 管理介面
+            OmniArchive 管理介面
           </Card.Title>
           {ssoEnabled && issuerHost && (
             <p className="mt-1 text-xs text-dim">單一登入：{issuerHost}</p>

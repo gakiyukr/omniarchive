@@ -1,10 +1,10 @@
-# tg-archive 構建與測試。
+# omniarchive 構建與測試。
 # 目標環境：Linux 伺服器（CGO_ENABLED=0 純 Go 交叉編譯）；本機亦可用 build 直接編譯。
-BINARY := tg-archive
+BINARY := omniarchive
 GO := go
 VERSION ?= 0.1.0-dev
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
-LDFLAGS := -s -w -X github.com/gakiyukr/tg-archive/internal/version.Version=$(VERSION) -X github.com/gakiyukr/tg-archive/internal/version.Commit=$(COMMIT)
+LDFLAGS := -s -w -X github.com/gakiyukr/omniarchive/internal/version.Version=$(VERSION) -X github.com/gakiyukr/omniarchive/internal/version.Commit=$(COMMIT)
 
 .PHONY: web ensure-web build build-linux build-linux-amd64 build-linux-arm64 build-linux-all test vet fmt clean
 
@@ -16,15 +16,15 @@ ensure-web:
 	@if [ ! -f web/dist/index.html ]; then echo "前端尚未構建，先執行 make web"; $(MAKE) web; fi
 
 build: ensure-web ## 本機編譯到 bin/
-	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/tg-archive
+	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/omniarchive
 
 build-linux: build-linux-amd64 ## Linux amd64 交叉編譯（相容別名）
 
 build-linux-amd64: ensure-web ## Linux amd64（x86_64）交叉編譯（純 Go，無 CGO）
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY)-linux-amd64 ./cmd/tg-archive
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY)-linux-amd64 ./cmd/omniarchive
 
 build-linux-arm64: ensure-web ## Linux arm64 交叉編譯（純 Go，無 CGO）
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY)-linux-arm64 ./cmd/tg-archive
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY)-linux-arm64 ./cmd/omniarchive
 
 build-linux-all: build-linux-amd64 build-linux-arm64 ## 同時編譯 Linux amd64 與 arm64
 

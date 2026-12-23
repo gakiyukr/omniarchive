@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/service"
 )
 
 func (s *Server) handleMonitorsList(w http.ResponseWriter, r *http.Request) {

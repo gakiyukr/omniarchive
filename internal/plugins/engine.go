@@ -17,8 +17,8 @@ import (
 
 	"github.com/dop251/goja"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/external"
 )
 
 const SupportedAPIVersion = "1"
@@ -243,7 +243,7 @@ func (e *Engine) installGHTTP(ctx context.Context, vm *goja.Runtime) {
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}
-		req.Header.Set("User-Agent", "tg-archive-plugin/1.0")
+		req.Header.Set("User-Agent", "omniarchive-plugin/1.0")
 		if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 			if opts, ok := call.Arguments[1].Export().(map[string]any); ok {
 				if hdrs, ok := opts["headers"].(map[string]any); ok {
@@ -508,7 +508,7 @@ const ExampleFXTwitterScript = `registerParser({
     version: '1.0.0',
     apiVersion: '1',
     description: '透過 FxTwitter API 解析 X / Twitter 推文圖片與影片',
-    author: 'tg-archive',
+    author: 'omniarchive',
   },
   canHandle(url) {
     return /^https?:\/\/(www\.)?(x\.com|twitter\.com)\/[^/]+\/status\/\d+/i.test(url);

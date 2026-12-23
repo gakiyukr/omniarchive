@@ -11,7 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
-	"github.com/gakiyukr/tg-archive/internal/version"
+	"github.com/gakiyukr/omniarchive/internal/version"
 )
 
 // yamlMarshal 以縮排 2 序列化為 YAML。
@@ -52,7 +52,7 @@ func newStatusCmd(f *globalFlags) *cobra.Command {
 				fmt.Fprintf(w, format+"\n", a...)
 			}
 
-			line("tg-archive 狀態")
+			line("omniarchive 狀態")
 			line("  版本:\t%s", version.Version)
 			line("")
 			line("資料庫 (%s):", app.Cfg.Paths.DB)

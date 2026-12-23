@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     name              TEXT    NOT NULL,                    -- 節點顯示名稱
     token_hash        TEXT    NOT NULL,                    -- SHA-256(node_secret)
     status            TEXT    NOT NULL DEFAULT 'offline',  -- online | offline | draining | disabled
-    version           TEXT    NOT NULL DEFAULT '',         -- tg-archive 版本號
+    version           TEXT    NOT NULL DEFAULT '',         -- omniarchive 版本號
     os_arch           TEXT    NOT NULL DEFAULT '',         -- 例如 linux/amd64
     ip_addr           TEXT    NOT NULL DEFAULT '',         -- 最近心跳來源 IP
     tags_json         TEXT    NOT NULL DEFAULT '[]',       -- JSON 字串陣列（路由標籤）

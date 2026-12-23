@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // newTestService 建立測試資料庫任務服務，並預置一個聊天與若干消息。

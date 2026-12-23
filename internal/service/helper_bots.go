@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // HelperBotRow 為回傳給前端的 Helper Bot 視圖（絕不回傳明文 Token）。

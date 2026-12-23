@@ -1,4 +1,4 @@
-// Package errcode 定義 tg-archive 統一錯誤碼體系（格式：TGA-<CATEGORY>-<NNNN>）。
+// Package errcode 定義 omniarchive 統一錯誤碼體系（格式：TGA-<CATEGORY>-<NNNN>）。
 //
 // 設計目標：
 //  1. 系統中每一個回傳給 API、寫入資料庫（tasks / task_items / uploads / events）、

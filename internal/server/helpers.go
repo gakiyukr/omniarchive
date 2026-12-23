@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/gakiyukr/tg-archive/internal/errcode"
+	"github.com/gakiyukr/omniarchive/internal/errcode"
 )
 
 // writeJSON 序列化回應（統一 Content-Type）。

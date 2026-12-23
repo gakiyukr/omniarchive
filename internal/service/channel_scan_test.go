@@ -12,8 +12,8 @@ import (
 
 	"github.com/gotd/td/tg"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // fakeRangeScanner 記錄收到的參數並回傳預設結果。

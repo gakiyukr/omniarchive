@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // tdata 上傳限制。

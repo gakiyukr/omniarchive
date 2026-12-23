@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // handleLocalFilesList 列出本地檔案與「已確認上傳完成」的可清理統計。

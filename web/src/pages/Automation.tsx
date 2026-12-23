@@ -1037,7 +1037,7 @@ function WebhooksTab() {
           label={
             form.kind === "webhook"
               ? "Webhook URL（https://...）"
-              : "可執行檔路徑（透過 TG_ARCHIVE_* 環境變數傳參）"
+              : "可執行檔路徑（透過 OMNIARCHIVE_* 環境變數傳參）"
           }
         >
           <input

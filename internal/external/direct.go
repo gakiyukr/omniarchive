@@ -280,7 +280,7 @@ func DownloadDirect(ctx context.Context, req DirectRequest) (*DirectResult, erro
 		if err != nil {
 			return nil, err
 		}
-		httpReq.Header.Set("User-Agent", "tg-archive/1.0")
+		httpReq.Header.Set("User-Agent", "omniarchive/1.0")
 		for k, v := range req.Headers {
 			if strings.TrimSpace(k) != "" && !strings.ContainsAny(v, "\r\n") {
 				httpReq.Header.Set(k, v)

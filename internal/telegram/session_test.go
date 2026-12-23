@@ -13,7 +13,7 @@ import (
 
 	"github.com/gotd/td/session"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
 )
 
 func newTestStorage(t *testing.T) *EncryptedFileStorage {

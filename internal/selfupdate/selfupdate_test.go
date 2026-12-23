@@ -47,14 +47,14 @@ func TestUpdaterCheckAndApplyWithSHA256(t *testing.T) {
 				"published_at": "2026-12-18T00:00:00Z",
 				"assets": []map[string]any{
 					{
-						"name":                 "tg-archive-linux-amd64",
-						"browser_download_url": srv.URL + "/download/tg-archive-linux-amd64",
+						"name":                 "omniarchive-linux-amd64",
+						"browser_download_url": srv.URL + "/download/omniarchive-linux-amd64",
 						"digest":               serveDigest,
 						"size":                 len(newBin),
 					},
 				},
 			})
-		case "/download/tg-archive-linux-amd64":
+		case "/download/omniarchive-linux-amd64":
 			_, _ = w.Write(newBin)
 		default:
 			http.NotFound(w, r)
@@ -63,7 +63,7 @@ func TestUpdaterCheckAndApplyWithSHA256(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	binPath := filepath.Join(dir, "tg-archive")
+	binPath := filepath.Join(dir, "omniarchive")
 	if err := os.WriteFile(binPath, []byte("old-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}

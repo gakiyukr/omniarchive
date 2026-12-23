@@ -3,7 +3,7 @@ package server
 import (
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
 )
 
 func TestGroupExternalItemsForSplitKeepsMultipartVolumesTogether(t *testing.T) {

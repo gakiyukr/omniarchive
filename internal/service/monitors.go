@@ -14,11 +14,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/notify"
-	"github.com/gakiyukr/tg-archive/internal/rules"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/notify"
+	"github.com/gakiyukr/omniarchive/internal/rules"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // ErrMonitorNotFound 表示指定的頻道監聽記錄不存在。

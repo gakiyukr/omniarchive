@@ -1,8 +1,8 @@
-// Package config 負責載入、合併與驗證 tg-archive 的啟動配置。
+// Package config 負責載入、合併與驗證 omniarchive 的啟動配置。
 //
 // 配置優先順序（高 → 低）：
 //  1. 命令列旗標（由呼叫方傳入 Overrides）
-//  2. 環境變數 TG_ARCHIVE_*（敏感值如 API Hash 僅能由此注入，不落配置檔）
+//  2. 環境變數 OMNIARCHIVE_*（敏感值如 API Hash 僅能由此注入，不落配置檔）
 //  3. YAML 配置檔
 //  4. 內建預設值
 package config
@@ -17,12 +17,12 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/gakiyukr/tg-archive/internal/oidc"
+	"github.com/gakiyukr/omniarchive/internal/oidc"
 )
 
-// 環境變數名稱常數；統一以 TG_ARCHIVE_ 為前綴，避免與其他工具衝突。
+// 環境變數名稱常數；統一以 OMNIARCHIVE_ 為前綴，避免與其他工具衝突。
 const (
-	envPrefix          = "TG_ARCHIVE_"
+	envPrefix          = "OMNIARCHIVE_"
 	envListen          = envPrefix + "LISTEN"
 	envDataDir         = envPrefix + "DATA_DIR"
 	envLogLevel        = envPrefix + "LOG_LEVEL"
@@ -49,6 +49,21 @@ const (
 	envRescuePassword   = envPrefix + "RESCUE_PASSWORD"
 )
 
+// legacyEnvPrefix 為改名前（tg-archive）的環境變數前綴。新前綴未設定時回退讀取，
+// 讓既有部署的環境檔不必立即遷移；新舊同時存在時以新前綴為準。
+const legacyEnvPrefix = "TG_ARCHIVE_"
+
+// envGet 讀取環境變數：優先新前綴 OMNIARCHIVE_，未設定時回退舊前綴 TG_ARCHIVE_。
+func envGet(name string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	if strings.HasPrefix(name, envPrefix) {
+		return os.Getenv(legacyEnvPrefix + strings.TrimPrefix(name, envPrefix))
+	}
+	return ""
+}
+
 // 上傳配置模式；對應架構文件 §7.5 的 rclone 雙模式設計。
 const (
 	// ModeUserConfig（預設）：不傳 --config，rclone 讀取用戶既有配置；
@@ -59,7 +74,7 @@ const (
 	ModeIsolated = "isolated"
 )
 
-// Config 為 tg-archive 的完整啟動配置。
+// Config 為 omniarchive 的完整啟動配置。
 type Config struct {
 	Server   ServerConfig   `yaml:"server"`
 	Auth     AuthConfig     `yaml:"auth"`
@@ -86,7 +101,7 @@ type AuthConfig struct {
 	// Username 僅作為尚未初始化（OOBE）時的建議值；初始化後以 settings 表為準。
 	Username string `yaml:"username"`
 	// RescuePassword 為宣告式救援密碼：設定後每次啟動會確保本地管理員密碼為此值，
-	// 用於 SSO 失效時以本地密碼登入；建議以環境變數 TG_ARCHIVE_RESCUE_PASSWORD 注入。
+	// 用於 SSO 失效時以本地密碼登入；建議以環境變數 OMNIARCHIVE_RESCUE_PASSWORD 注入。
 	RescuePassword string `yaml:"rescue_password"`
 	// LocalLoginEnabled 控制是否允許本地管理員密碼登入；未配置 OIDC 時一律視為啟用。
 	LocalLoginEnabled bool       `yaml:"local_login_enabled"`
@@ -98,7 +113,7 @@ type AuthConfig struct {
 }
 
 // OIDCConfig 定義 SSO（OpenID Connect）認證參數。
-// ClientSecret 可設於配置檔（建議 0600 權限）、環境變數 TG_ARCHIVE_OIDC_CLIENT_SECRET，
+// ClientSecret 可設於配置檔（建議 0600 權限）、環境變數 OMNIARCHIVE_OIDC_CLIENT_SECRET，
 // 或在 Web 設定頁保存（AES-256-GCM 加密存於 settings，優先於此處）。
 type OIDCConfig struct {
 	Enabled       bool     `yaml:"enabled"`
@@ -141,7 +156,7 @@ type UploadConfig struct {
 	RclonePath string `yaml:"rclone_path"`
 	ConfigMode string `yaml:"config_mode"` // user_config（預設）| isolated
 	// RcloneConfigPath 為 rclone 配置檔明確路徑（服務帳號無法讀用戶預設
-	// 位置時使用，如 /etc/tg-archive/rclone.conf）；空 = rclone 預設搜尋。
+	// 位置時使用，如 /etc/omniarchive/rclone.conf）；空 = rclone 預設搜尋。
 	RcloneConfigPath string `yaml:"rclone_config_path"`
 	Transfers        int    `yaml:"transfers"`
 	BWLimit          string `yaml:"bwlimit"` // rclone --bwlimit 語法（bytes/s，如 10M）；空 = 不限速
@@ -195,7 +210,7 @@ func Default() *Config {
 			},
 		},
 		Telegram: TelegramConfig{
-			DeviceModel: "tg-archive",
+			DeviceModel: "omniarchive",
 			LangCode:    "en",
 		},
 		Storage: StorageConfig{
@@ -263,18 +278,20 @@ func Load(yamlPath string, ov Overrides) (*Config, error) {
 	return cfg, nil
 }
 
-// SearchPath 依序探測配置檔位置：旗標 > TG_ARCHIVE_CONFIG > 工作目錄 > 系統目錄。
+// SearchPath 依序探測配置檔位置：旗標 > OMNIARCHIVE_CONFIG > 工作目錄 > 系統目錄。
 // 找不到時回傳空字串（表示使用全預設值）。
 func SearchPath(explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	if v := os.Getenv(envPrefix + "CONFIG"); v != "" {
+	if v := envGet(envPrefix + "CONFIG"); v != "" {
 		return v
 	}
 	candidates := []string{"config.yaml", "config.yml"}
 	if runtime.GOOS != "windows" {
-		candidates = append(candidates, "/etc/tg-archive/config.yaml")
+		// 舊路徑 /etc/tg-archive 作為改名前的相容 fallback
+		candidates = append(candidates,
+			"/etc/omniarchive/config.yaml", "/etc/tg-archive/config.yaml")
 	}
 	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
@@ -284,27 +301,27 @@ func SearchPath(explicit string) string {
 	return ""
 }
 
-// applyEnv 以 TG_ARCHIVE_* 環境變數覆蓋配置。
+// applyEnv 以 OMNIARCHIVE_*（舊前綴 TG_ARCHIVE_* 相容）環境變數覆蓋配置。
 func applyEnv(c *Config) {
 	setStr := func(env string, dst *string) {
-		if v := os.Getenv(env); v != "" {
+		if v := envGet(env); v != "" {
 			*dst = v
 		}
 	}
 	setInt := func(env string, dst *int) {
-		if v := os.Getenv(env); v != "" {
+		if v := envGet(env); v != "" {
 			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
 				*dst = n
 			}
 		}
 	}
 	setBool := func(env string, dst *bool) {
-		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+		if v := strings.TrimSpace(envGet(env)); v != "" {
 			*dst = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
 		}
 	}
 	setList := func(env string, dst *[]string) {
-		v := strings.TrimSpace(os.Getenv(env))
+		v := strings.TrimSpace(envGet(env))
 		if v == "" {
 			return
 		}
@@ -325,7 +342,7 @@ func applyEnv(c *Config) {
 	setStr(envRcloneCfgPath, &c.Upload.RcloneConfigPath)
 	setStr(envUploadMode, &c.Upload.ConfigMode)
 	setStr(envSevenZip, &c.Extract.SevenZipPath)
-	if v := os.Getenv(envAPIID); v != "" {
+	if v := envGet(envAPIID); v != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
 			c.Telegram.APIID = n
 		}
@@ -359,8 +376,17 @@ func (c *Config) Normalize() error {
 		c.Storage.DataDir = abs
 	}
 	d := c.Storage.DataDir
+	// 資料庫檔名改為 omniarchive.db；若舊檔 tg-archive.db 已存在且新檔尚未建立，
+	// 沿用舊檔避免既有部署資料遺失（可手動改名搬遷）。
+	dbPath := filepath.Join(d, "omniarchive.db")
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		legacy := filepath.Join(d, "tg-archive.db")
+		if _, lerr := os.Stat(legacy); lerr == nil {
+			dbPath = legacy
+		}
+	}
 	c.Paths = Paths{
-		DB:              filepath.Join(d, "tg-archive.db"),
+		DB:              dbPath,
 		MasterKey:       filepath.Join(d, "master.key"),
 		Session:         filepath.Join(d, "session.enc"),
 		AccountSessions: filepath.Join(d, "sessions"),
@@ -370,7 +396,7 @@ func (c *Config) Normalize() error {
 		Logs:            filepath.Join(d, "logs"),
 		Files:           filepath.Join(d, "files"),
 	}
-	// files_dir 明確配置時覆蓋派生值（部署場景：/var/lib/tg-archive/files）
+	// files_dir 明確配置時覆蓋派生值（部署場景：/var/lib/omniarchive/files）
 	if c.Storage.FilesDir != "" {
 		fd, ferr := filepath.Abs(c.Storage.FilesDir)
 		if ferr != nil {
@@ -379,7 +405,7 @@ func (c *Config) Normalize() error {
 		c.Paths.Files = fd
 	}
 	if c.Logging.Dir != "" {
-		// 明確配置的日誌目錄優先於派生值（部署場景：/var/log/tg-archive）
+		// 明確配置的日誌目錄優先於派生值（部署場景：/var/log/omniarchive）
 		c.Paths.Logs = c.Logging.Dir
 	}
 
@@ -461,17 +487,17 @@ func (c *Config) Redacted() *Config {
 
 // ExampleYAML 回傳帶註解的示例配置（config --example 與 init --write-config 使用）。
 func ExampleYAML() string {
-	return `# tg-archive 啟動引導配置。
+	return `# omniarchive 啟動引導配置。
 # 注意：本檔僅承擔進程啟動引導；運行時設置（併發、限速等）存於 SQLite，
-# 以 tg-archive config show / Web UI（Phase 7）查詢與熱更新。
+# 以 omniarchive config show / Web UI（Phase 7）查詢與熱更新。
 #
 # 敏感值建議以環境變數注入而不寫入本檔：
-#   TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH  — Telegram API 憑證
+#   OMNIARCHIVE_API_ID / OMNIARCHIVE_API_HASH  — Telegram API 憑證
 #
 # Web 管理員帳號在首次啟動後於 Web 介面（OOBE）設定，或於伺服器上以
-# tg-archive admin init 設定；不讀取任何環境變數或密碼檔。
+# omniarchive admin init 設定；不讀取任何環境變數或密碼檔。
 # 若需要在配置檔宣告救援密碼（例如 SSO 失效時），可設 auth.rescue_password
-# 或 TG_ARCHIVE_RESCUE_PASSWORD；設定後每次啟動都會確保本地密碼為此值。
+# 或 OMNIARCHIVE_RESCUE_PASSWORD；設定後每次啟動都會確保本地密碼為此值。
 
 server:
   # 預設僅監聽本機回環；對外提供服務時請以 TLS 反向代理轉發
@@ -480,20 +506,20 @@ server:
   tls: false
 
 auth:
-  # 本地管理員帳號（OOBE 或 tg-archive admin init 設定）；OIDC 啟用時作為救援入口
+  # 本地管理員帳號（OOBE 或 omniarchive admin init 設定）；OIDC 啟用時作為救援入口
   username: admin
   # 救援密碼（可選）：設定後每次啟動會確保本地管理員密碼等於此值，
-  # 用於 SSO 失效時以本地密碼登入；建議改用 TG_ARCHIVE_RESCUE_PASSWORD 注入。
+  # 用於 SSO 失效時以本地密碼登入；建議改用 OMNIARCHIVE_RESCUE_PASSWORD 注入。
   # rescue_password: ""
   # 是否允許本地密碼登入；未配置 OIDC 時一律視為啟用（否則無法登入）
   local_login_enabled: false
   # SSO（OpenID Connect）。client_secret 可設於此處（建議 0600 權限），
-  # 或經 TG_ARCHIVE_OIDC_CLIENT_SECRET 環境變數，或在 Web「設定 → 帳戶安全」填寫
+  # 或經 OMNIARCHIVE_OIDC_CLIENT_SECRET 環境變數，或在 Web「設定 → 帳戶安全」填寫
   #（Web 保存值以 AES-256-GCM 加密存於 settings，優先於本檔）。
   oidc:
     enabled: false
-    issuer: https://auth.example.com/application/o/tg-archive/
-    client_id: tg-archive
+    issuer: https://auth.example.com/application/o/omniarchive/
+    client_id: omniarchive
     client_secret: ""
     redirect_url: https://tg.example.com/api/auth/oidc/callback
     scopes: [openid, profile, email]
@@ -508,14 +534,14 @@ telegram:
   # 於 https://my.telegram.org/apps 申請；建議以環境變數注入 api_hash
   api_id: 0
   api_hash: ""
-  device_model: tg-archive
+  device_model: omniarchive
   lang_code: en
 
 storage:
   # 資料根目錄：資料庫、master key、加密 session、下載與解壓暫存皆置於此
-  data_dir: /var/lib/tg-archive
+  data_dir: /var/lib/omniarchive
   # 使用者檔案根目錄（dest_name 任務產物落 <files_dir>/<名稱>/）；留空 = <data_dir>/files
-  # files_dir: /var/lib/tg-archive/files
+  # files_dir: /var/lib/omniarchive/files
 
 limits:
   download_workers: 3
@@ -528,8 +554,8 @@ upload:
   # user_config（預設）: 只讀使用 rclone 既有配置，永不修改
   # isolated: --config "" 記憶體模式 + RCLONE_CONFIG_* 環境變數注入（用戶 Remote 不可見）
   config_mode: user_config
-  # 服務帳號讀不到 ~/.config/rclone/rclone.conf 時指定明確路徑（如 /etc/tg-archive/rclone.conf）；
-  # 亦可透過 TG_ARCHIVE_RCLONE_CONFIG_PATH 注入；留空 = rclone 預設搜尋
+  # 服務帳號讀不到 ~/.config/rclone/rclone.conf 時指定明確路徑（如 /etc/omniarchive/rclone.conf）；
+  # 亦可透過 OMNIARCHIVE_RCLONE_CONFIG_PATH 注入；留空 = rclone 預設搜尋
   rclone_config_path: ""
   transfers: 4
   # 限速（rclone --bwlimit 語法，bytes/s，如 10M）；留空不限
@@ -545,7 +571,7 @@ extract:
 logging:
   level: info
   # 日誌目錄；留空使用 <data_dir>/logs
-  # dir: /var/log/tg-archive
+  # dir: /var/log/omniarchive
 `
 }
 

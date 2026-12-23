@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/gakiyukr/tg-archive/web"
+	"github.com/gakiyukr/omniarchive/web"
 )
 
 // frontendMissingPage 為前端尚未構建時的提示頁（dist 僅有 .gitkeep）。
 const frontendMissingPage = `<!doctype html>
-<html lang="zh-Hant"><head><meta charset="utf-8"><title>tg-archive</title></head>
+<html lang="zh-Hant"><head><meta charset="utf-8"><title>omniarchive</title></head>
 <body style="font-family:system-ui,sans-serif;max-width:40rem;margin:4rem auto;line-height:1.7">
 <h1>前端尚未構建</h1>
 <p>此二進位未包含 Web UI。請於專案根目錄執行 <code>make web</code>

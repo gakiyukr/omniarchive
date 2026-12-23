@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/oidc"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/oidc"
 )
 
 // settings 表鍵名：OIDC 與本地登入開關。這些鍵只由專用端點寫入

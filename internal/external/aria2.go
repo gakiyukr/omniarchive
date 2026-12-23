@@ -55,7 +55,7 @@ func (c *Aria2Client) call(ctx context.Context, method string, params ...any) (j
 
 	body, err := json.Marshal(aria2RPCReq{
 		JSONRPC: "2.0",
-		ID:      "tg-archive",
+		ID:      "omniarchive",
 		Method:  method,
 		Params:  fullParams,
 	})

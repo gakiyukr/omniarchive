@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/metadata"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/metadata"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 const (

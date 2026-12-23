@@ -123,7 +123,7 @@ export function AppShell({
 
   const currentLabel =
     NAV_GROUPS.flatMap((g) => g.items).find((item) => isActiveEntry(item))?.label ??
-    "tg-archive";
+    "omniarchive";
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between bg-panel text-main select-none">
@@ -143,10 +143,10 @@ export function AppShell({
             className="flex items-center gap-2.5"
           >
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-btn text-xs font-bold tracking-tight text-btn-text shadow-xs">
-              TG
+              OA
             </div>
             <span className="text-sm font-semibold tracking-wide text-main">
-              tg-archive
+              OmniArchive
             </span>
           </a>
           <button

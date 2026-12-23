@@ -1,4 +1,4 @@
--- 0001_init.sql：tg-archive 首版完整 Schema（架構文件 PHASE1-ARCHITECTURE.md v1.1 §5）。
+-- 0001_init.sql：omniarchive 首版完整 Schema（架構文件 PHASE1-ARCHITECTURE.md v1.1 §5）。
 --
 -- 約定：
 --   * 全部時間欄位為 UTC 毫秒整數（UnixMilli）。

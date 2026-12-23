@@ -15,7 +15,7 @@ import (
 	_ "modernc.org/sqlite" // 註冊 "sqlite" 驅動（純 Go，無 CGO）
 )
 
-// DB 為 tg-archive 的 SQLite 控制代碼。
+// DB 為 omniarchive 的 SQLite 控制代碼。
 type DB struct {
 	*sql.DB
 	path string

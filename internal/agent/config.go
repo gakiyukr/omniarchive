@@ -14,8 +14,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/gakiyukr/tg-archive/internal/external"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
 )
 
 // Config 為子節點持久化設定（預設存於 /opt/tg-agent/agent.yaml，權限 0600）。
@@ -87,7 +87,7 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	if strings.TrimSpace(cfg.NodeID) == "" || strings.TrimSpace(cfg.NodeSecret) == "" {
-		return nil, errors.New("agent: 設定檔缺少 node_id 或 node_secret，請先執行 tg-archive agent enroll")
+		return nil, errors.New("agent: 設定檔缺少 node_id 或 node_secret，請先執行 omniarchive agent enroll")
 	}
 	return &cfg, nil
 }

@@ -81,22 +81,22 @@ jobs:
           COMMIT: ${{ steps.meta.outputs.commit }}
         run: |
           set -euo pipefail
-          LDFLAGS="-s -w -X github.com/gakiyukr/tg-archive/internal/version.Version=${VERSION} -X github.com/gakiyukr/tg-archive/internal/version.Commit=${COMMIT}"
+          LDFLAGS="-s -w -X github.com/gakiyukr/omniarchive/internal/version.Version=${VERSION} -X github.com/gakiyukr/omniarchive/internal/version.Commit=${COMMIT}"
           rm -rf dist
           mkdir -p dist
 
           for arch in amd64 arm64; do
             echo "=== 建置 linux/${arch} ==="
-            BIN_PATH="dist/tg-archive-linux-${arch}"
+            BIN_PATH="dist/omniarchive-linux-${arch}"
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
-              go build -trimpath -ldflags "${LDFLAGS}" -o "${BIN_PATH}" ./cmd/tg-archive
+              go build -trimpath -ldflags "${LDFLAGS}" -o "${BIN_PATH}" ./cmd/omniarchive
             chmod 0755 "${BIN_PATH}"
           done
 
           # 驗證 amd64 二進位版本資訊注入正確
-          ./dist/tg-archive-linux-amd64 version
+          ./dist/omniarchive-linux-amd64 version
           ls -lh dist/
-          file dist/tg-archive-linux-amd64 dist/tg-archive-linux-arm64
+          file dist/omniarchive-linux-amd64 dist/omniarchive-linux-arm64
 
       - name: 建立或更新 GitHub Release 並上傳裸二進位
         shell: bash
@@ -107,8 +107,8 @@ jobs:
         run: |
           set -euo pipefail
           ASSETS=(
-            "dist/tg-archive-linux-amd64"
-            "dist/tg-archive-linux-arm64"
+            "dist/omniarchive-linux-amd64"
+            "dist/omniarchive-linux-arm64"
           )
 
           if gh release view "${TAG}" >/dev/null 2>&1; then

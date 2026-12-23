@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/errcode"
-	"github.com/gakiyukr/tg-archive/internal/external"
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/errcode"
+	"github.com/gakiyukr/omniarchive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // ClaimForNode 依節點狀態、能力、標籤、剩餘空間與該節點專屬綁定的 Telegram 帳號，

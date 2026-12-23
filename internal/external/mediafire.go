@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/archive"
+	"github.com/gakiyukr/omniarchive/internal/archive"
 )
 
 const (

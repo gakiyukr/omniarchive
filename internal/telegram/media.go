@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/gakiyukr/tg-archive/internal/archive"
+	"github.com/gakiyukr/omniarchive/internal/archive"
 	"github.com/gotd/td/tg"
 )
 

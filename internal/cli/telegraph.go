@@ -10,9 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegraph"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegraph"
 )
 
 // newTelegraphCmd Telegraph（telegra.ph）圖片下載。
@@ -118,7 +118,7 @@ func newTelegraphGetCmd(f *globalFlags) *cobra.Command {
 			fmt.Printf("任務 #%d 已建立：%d 張圖片 → %s/\n", task.ID, task.TotalItems, dest)
 
 			if noRun {
-				fmt.Println("未執行（--no-run）；執行 tg-archive tasks resume --run 以開始下載。")
+				fmt.Println("未執行（--no-run）；執行 omniarchive tasks resume --run 以開始下載。")
 				return nil
 			}
 			return runTelegraphForeground(cmd.Context(), app, task.ID)
@@ -182,7 +182,7 @@ func runTelegraphForeground(ctx context.Context, app *App, taskID int64) error {
 		if err := svc.Pause(context.Background(), taskID); err != nil {
 			return err
 		}
-		fmt.Println("任務已暫停；執行 tg-archive tasks resume --run 續跑。")
+		fmt.Println("任務已暫停；執行 omniarchive tasks resume --run 續跑。")
 	}
 	printTaskSummary(t.ID, svc)
 	return nil

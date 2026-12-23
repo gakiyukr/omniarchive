@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/errcode"
+	"github.com/gakiyukr/omniarchive/internal/errcode"
 )
 
 func TestMultipartPlanWaitsForAllDownloadsAndBlocksRawUpload(t *testing.T) {

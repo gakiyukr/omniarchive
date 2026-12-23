@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
 )
 
 // newSettingsTestDB 建立含 settings 表的臨時資料庫。
@@ -41,7 +41,7 @@ func TestLoadSettingsConfigFallsBackToBase(t *testing.T) {
 	base := Config{
 		Enabled:       true,
 		Issuer:        "https://idp.example.com/",
-		ClientID:      "tg-archive",
+		ClientID:      "omniarchive",
 		ClientSecret:  "base-secret",
 		RedirectURL:   "https://tg.example.com/api/auth/oidc/callback",
 		AllowedEmails: []string{"Owner@Example.com"},

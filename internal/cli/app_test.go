@@ -3,8 +3,8 @@ package cli
 import (
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // 回歸：rclone_config_path 過去只在 Web 的 /api/rclone/remotes 傳遞，

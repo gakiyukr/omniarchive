@@ -379,10 +379,10 @@ func TestConnection(ctx context.Context, cfg Config, httpClient *http.Client) (*
 	// 3. client 憑證：假授權碼探測
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
-		"code":          {"tg-archive-connection-test"},
+		"code":          {"omniarchive-connection-test"},
 		"redirect_uri":  {cfg.RedirectURL},
 		"client_id":     {cfg.ClientID},
-		"code_verifier": {"tg-archive-connection-test-verifier-0123456789abcdef"},
+		"code_verifier": {"omniarchive-connection-test-verifier-0123456789abcdef"},
 	}
 	if cfg.ClientSecret != "" {
 		form.Set("client_secret", cfg.ClientSecret)

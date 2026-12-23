@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/errcode"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/errcode"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // rcloneClientForCurrentMode 以最新 settings 表中的 upload.config_mode 建立 rclone 客戶端。
@@ -53,7 +53,7 @@ func checkPathWritable(path string, exists bool) (bool, string) {
 	}
 	dir := filepath.Dir(path)
 	if st, err := os.Stat(dir); err == nil && st.IsDir() {
-		f, err := os.CreateTemp(dir, ".tg-archive-rw-check-*")
+		f, err := os.CreateTemp(dir, ".omniarchive-rw-check-*")
 		if err != nil {
 			return false, fmt.Sprintf("目前服務帳號對目錄 %s 沒有寫入權限（%v）", dir, err)
 		}

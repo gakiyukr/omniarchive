@@ -10,10 +10,10 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/adminauth"
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/adminauth"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
 )
 
 // resetSetupLimiter 清空 OOBE 限流狀態，避免測試之間互相影響額度。

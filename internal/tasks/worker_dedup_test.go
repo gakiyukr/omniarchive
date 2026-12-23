@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // fetcherStub 返回預設 MediaInfo（或錯誤），不碰網路。

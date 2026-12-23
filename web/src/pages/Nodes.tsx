@@ -608,7 +608,7 @@ export default function NodesPage() {
                 <Input
                   value={newMasterURL}
                   onChange={(e) => setNewMasterURL(e.target.value)}
-                  placeholder="https://tg-archive.example.com"
+                  placeholder="https://omniarchive.example.com"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-2">
@@ -744,7 +744,7 @@ export default function NodesPage() {
             <li>該節點上仍在執行的任務會轉為已暫停，可於任務頁重新派發。</li>
             <li className="text-amber-500">
               中控不會代為卸載：請在子節點機器上手動執行
-              <span className="mx-1 font-mono">systemctl disable --now tg-archive-agent</span>
+              <span className="mx-1 font-mono">systemctl disable --now omniarchive-agent</span>
               並自行刪除 <span className="font-mono">/opt/tg-agent</span>。
             </li>
           </ul>

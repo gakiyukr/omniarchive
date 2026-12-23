@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // 回歸（BUG 5）：無法決定雲端資料夾名時（任務無 dest_name / remote_folder、

@@ -1,8 +1,10 @@
-# tg-archive
+# OmniArchive
 
-自託管 Telegram 文件及媒體歸檔系統。以 Go 實現（MTProto，非 Bot API），運行於 Linux VPS（Debian 12/13、Ubuntu Server），提供 SSH CLI 管理與 Web UI（`go:embed` 單二進位交付）。
+自託管多來源媒體歸檔系統（Telegram、Telegraph、MediaFire、yt-dlp、HTTP 直鏈、Aria2 等），以 Go 實現（Telegram 走 MTProto，非 Bot API），運行於 Linux VPS（Debian 12/13、Ubuntu Server），提供 SSH CLI 管理與 Web UI（`go:embed` 單二進位交付）。
 
 **定位**：具備任務管理、斷點恢復、壓縮包解密解壓及雲端上傳能力的歸檔系統——不是 Telegram 客戶端，也不是單純的下載腳本。
+
+> 本專案前身為 **telegram-archive / tg-archive**，自 v0.10.0 起更名為 **OmniArchive**。舊環境變數前綴 `TG_ARCHIVE_*`、舊設定路徑 `/etc/tg-archive`、舊資料庫檔名 `tg-archive.db` 均保留相容 fallback；完整對照與遷移步驟見文末「從 telegram-archive / tg-archive 改名」。
 
 ## 核心能力
 
@@ -45,14 +47,14 @@
 make build
 
 # 本機（開發；僅後端邏輯時可直接使用）
-go build -o bin/tg-archive ./cmd/tg-archive
+go build -o bin/omniarchive ./cmd/omniarchive
 
 # Linux VPS（CGO_ENABLED=0 交叉編譯，純 Go 無依賴）
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/tg-archive-linux-amd64 ./cmd/tg-archive
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o bin/tg-archive-linux-arm64 ./cmd/tg-archive
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/omniarchive-linux-amd64 ./cmd/omniarchive
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o bin/omniarchive-linux-arm64 ./cmd/omniarchive
 
 # 前端構建（Web UI；需 Node 18+；產物經 go:embed 打入二進位）
-cd web && npm ci && npm run build && cd .. && go build -o bin/tg-archive ./cmd/tg-archive
+cd web && npm ci && npm run build && cd .. && go build -o bin/omniarchive ./cmd/omniarchive
 ```
 
 > **構建前提**：`web/embed.go` 以 `//go:embed all:dist` 嵌入前端。倉庫保留
@@ -66,7 +68,7 @@ cd web && npm ci && npm run build && cd .. && go build -o bin/tg-archive ./cmd/t
 
 ```bash
 # 於 VPS 以 root 執行
-sudo bash deploy/install.sh bin/tg-archive-linux-amd64
+sudo bash deploy/install.sh bin/omniarchive-linux-amd64
 # 全部外部依賴（rclone / 7zz / Aria2 Next / yt-dlp / Chrome）皆為可選，
 # 啟動後在 Web「設定」頁各分區一鍵安裝；亦可自行 apt / 官方二進位安裝
 ```
@@ -74,26 +76,26 @@ sudo bash deploy/install.sh bin/tg-archive-linux-amd64
 或手動：
 
 ```bash
-sudo useradd --system --home /var/lib/tg-archive --shell /usr/sbin/nologin tg-archive
-sudo mkdir -p /etc/tg-archive /var/lib/tg-archive /var/log/tg-archive
-sudo install -m 0755 bin/tg-archive-linux-amd64 /usr/local/bin/tg-archive
-sudo ./tg-archive config example | sudo tee /etc/tg-archive/config.yaml
-# 編輯配置（data_dir: /var/lib/tg-archive）
-sudo cp deploy/tg-archive.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now tg-archive
+sudo useradd --system --home /var/lib/omniarchive --shell /usr/sbin/nologin omniarchive
+sudo mkdir -p /etc/omniarchive /var/lib/omniarchive /var/log/omniarchive
+sudo install -m 0755 bin/omniarchive-linux-amd64 /usr/local/bin/omniarchive
+sudo ./omniarchive config example | sudo tee /etc/omniarchive/config.yaml
+# 編輯配置（data_dir: /var/lib/omniarchive）
+sudo cp deploy/omniarchive.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now omniarchive
 ```
 
 ### 3. 憑證與登入
 
 ```bash
 # 於 https://my.telegram.org/apps 申請 API ID / API Hash
-sudoedit /etc/tg-archive/env          # TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH
-sudo systemctl restart tg-archive
+sudoedit /etc/omniarchive/env          # OMNIARCHIVE_API_ID / OMNIARCHIVE_API_HASH
+sudo systemctl restart omniarchive
 
 # 互動登入（手機號 → 驗證碼 → 2FA；session 加密落盤）
-sudo -u tg-archive tg-archive login
+sudo -u omniarchive omniarchive login
 
-# Session 加密存於 /var/lib/tg-archive/session.enc（0600），重啟無需重登
+# Session 加密存於 /var/lib/omniarchive/session.enc（0600），重啟無需重登
 ```
 
 **憑證來源有兩條**：`env` / YAML 啟動配置，或 Web「設定 → Telegram 憑證」直接填寫
@@ -104,7 +106,7 @@ sudo -u tg-archive tg-archive login
 
 | 路徑 | 入口 | 適用情境 |
 |---|---|---|
-| 手機號 | CLI `tg-archive login`，或 Web「Telegram」頁 | 驗證碼 → 2FA |
+| 手機號 | CLI `omniarchive login`，或 Web「Telegram」頁 | 驗證碼 → 2FA |
 | QR 掃碼 | Web「Telegram」頁 | 以手機 Telegram 掃碼授權 |
 | tdata 匯入 | Web「Telegram」頁上傳 tdata 目錄 zip（可選 passcode） | 已登入的 Telegram Desktop，無需簡訊 |
 
@@ -114,43 +116,43 @@ sudo -u tg-archive tg-archive login
 ### 4. 基本使用流程
 
 ```bash
-tg-archive init                        # 初始化（冪等）
-tg-archive login                       # 互動登入
-tg-archive chats sync                  # 同步聊天列表
-tg-archive chats list --search "關鍵字"
-tg-archive status                      # 系統狀態
+omniarchive init                        # 初始化（冪等）
+omniarchive login                       # 互動登入
+omniarchive chats sync                  # 同步聊天列表
+omniarchive chats list --search "關鍵字"
+omniarchive status                      # 系統狀態
 
 # 下載（--ids 為消息 ID 清單；Ctrl+C 暫停保留進度）
-tg-archive download --peer channel:123 --ids 5120,5121,5155
+omniarchive download --peer channel:123 --ids 5120,5121,5155
 
 # 下載 + 解壓（密碼取自密碼庫）+ 上傳
-tg-archive passwords add --label "某頻道密碼" --password-file ./pw.txt
-tg-archive download --peer channel:123 --ids 5200 --extract --password-ids 1 \
+omniarchive passwords add --label "某頻道密碼" --password-file ./pw.txt
+omniarchive download --peer channel:123 --ids 5200 --extract --password-ids 1 \
   --remote gdrive:archive/2026
 
 # 任務管理
-tg-archive tasks list
-tg-archive tasks show 1
-tg-archive tasks pause 1 / resume 1 --run / cancel 1 / retry 1 --run
+omniarchive tasks list
+omniarchive tasks show 1
+omniarchive tasks pause 1 / resume 1 --run / cancel 1 / retry 1 --run
 
 # 頻道歷史下載：從最新媒體掃到指定日期（三選一：--since / --until-id / --all）
-tg-archive channel download --peer @some_channel --since 2026-01-01   --dest-name "some-channel" --remote gdrive:archive --no-run
+omniarchive channel download --peer @some_channel --since 2026-01-01   --dest-name "some-channel" --remote gdrive:archive --no-run
 
 # Telegraph 頁面圖片（不需 Telegram 帳號；--folder 預設取頁面標題）
-tg-archive telegraph info https://telegra.ph/some-page-11-16     # 只列出圖片
-tg-archive telegraph get https://telegra.ph/some-page-11-16 \
+omniarchive telegraph info https://telegra.ph/some-page-11-16     # 只列出圖片
+omniarchive telegraph get https://telegra.ph/some-page-11-16 \
   --folder "some-page" --remote gdrive:archive/telegraph
 
 # 本地檔案管理（確認雲端上傳完成後才清理本地）
-tg-archive files list                  # 列出檔案、上傳狀態、可否清理
-tg-archive files cleanup               # 僅預覽，不刪除任何檔案
-tg-archive files cleanup --folder "資料夾名"
-tg-archive files cleanup --confirm     # 我確認上傳完成，真正刪除已上傳的檔案
-tg-archive run --web                   # daemon：自動分派 + Web UI
+omniarchive files list                  # 列出檔案、上傳狀態、可否清理
+omniarchive files cleanup               # 僅預覽，不刪除任何檔案
+omniarchive files cleanup --folder "資料夾名"
+omniarchive files cleanup --confirm     # 我確認上傳完成，真正刪除已上傳的檔案
+omniarchive run --web                   # daemon：自動分派 + Web UI
 
 # 分散式子節點（在其他 VPS 上；詳見「7. 分散式子節點」）
-tg-archive agent enroll --master https://... --token enroll_...
-tg-archive agent run                   # 常駐 Worker Agent
+omniarchive agent enroll --master https://... --token enroll_...
+omniarchive agent run                   # 常駐 Worker Agent
 ```
 
 > **Web 端專屬流程**：於「任務」頁點「+ 新增任務」開啟彈窗，三個頁籤：
@@ -170,12 +172,12 @@ tg-archive agent run                   # 常駐 Worker Agent
 ### 5. Web UI
 
 ```bash
-tg-archive run --web                   # http://127.0.0.1:8080
+omniarchive run --web                   # http://127.0.0.1:8080
 ```
 
 - 預設僅監聽 `127.0.0.1`；遠端訪問請以 SSH 隧道（`ssh -L 8080:127.0.0.1:8080 vps`）或 **TLS 反向代理**（nginx/caddy，並設配置 `server.tls: true` 啟用 Cookie Secure）。
-- **首次初始化（OOBE）**：尚未設定管理員帳號時，訪問 Web 會顯示初始化頁面，由使用者自行指定本地管理員使用者名稱與密碼（密碼以 PBKDF2-SHA256 加鹽雜湊存於 `settings`），並可**一併勾選設定 SSO（OIDC，含測試連線按鈕）**。若服務將對外開放，建議先在伺服器執行 `sudo -u tg-archive tg-archive admin init` 完成設定，再開放存取，避免初始化窗口被他人搶佔。**OOBE 完成後端點永久廢棄（404）**，即使日後憑證雜湊被移除也不重新開放。**OIDC 已在設定檔或環境變數啟用時 OOBE 自動跳過**，SSO 登入成功即為管理員。
-- **忘記密碼**：於伺服器執行 `sudo -u tg-archive tg-archive admin reset-password`（可加 `--username` 一併改名），不需要舊密碼；服務運行中執行亦立即生效。
+- **首次初始化（OOBE）**：尚未設定管理員帳號時，訪問 Web 會顯示初始化頁面，由使用者自行指定本地管理員使用者名稱與密碼（密碼以 PBKDF2-SHA256 加鹽雜湊存於 `settings`），並可**一併勾選設定 SSO（OIDC，含測試連線按鈕）**。若服務將對外開放，建議先在伺服器執行 `sudo -u omniarchive omniarchive admin init` 完成設定，再開放存取，避免初始化窗口被他人搶佔。**OOBE 完成後端點永久廢棄（404）**，即使日後憑證雜湊被移除也不重新開放。**OIDC 已在設定檔或環境變數啟用時 OOBE 自動跳過**，SSO 登入成功即為管理員。
+- **忘記密碼**：於伺服器執行 `sudo -u omniarchive omniarchive admin reset-password`（可加 `--username` 一併改名），不需要舊密碼；服務運行中執行亦立即生效。
 - 登入限流：同 (IP, 帳號) 15 分鐘 5 次失敗即鎖定 15 分鐘（SQLite 持久化，重啟仍生效）。
 - 所有狀態變更請求經 CSRF 雙重驗證；會話以 HttpOnly Cookie 承載，登出伺服器端撤銷。
 
@@ -185,7 +187,7 @@ tg-archive run --web                   # http://127.0.0.1:8080
 
 1. **OOBE 頁面**：首次啟動時可在「首次設定」頁一併勾選設定 SSO（含「測試 SSO 連線」按鈕）；完成後 OOBE 端點**永久停用**（404），不再開放。
 2. **設定頁**：「設定 → 帳戶安全 → 單一登入（OIDC SSO）」填寫 Issuer / Client ID / Client Secret / Redirect URL，按「保存 SSO 設定」。**保存前後端會強制做連線測試**（discovery、issuer 相符、JWKS 可取得、client 憑證可用），失敗不寫入任何值。
-3. **config.yaml / 環境變數**（適合自動化部署），可用 `tg-archive oidc test` 測試目前生效設定：
+3. **config.yaml / 環境變數**（適合自動化部署），可用 `omniarchive oidc test` 測試目前生效設定：
 
 ```yaml
 auth:
@@ -193,8 +195,8 @@ auth:
   local_login_enabled: false   # SSO 啟用後預設關閉本地密碼登入
   oidc:
     enabled: true
-    issuer: https://auth.example.com/application/o/tg-archive/
-    client_id: tg-archive
+    issuer: https://auth.example.com/application/o/omniarchive/
+    client_id: omniarchive
     client_secret: ""          # 也可設於此（建議 0600 權限）；環境變數優先
     redirect_url: https://tg.example.com/api/auth/oidc/callback
     scopes: [openid, profile, email]
@@ -202,12 +204,12 @@ auth:
     allowed_emails: []         # 空 = 不限制；填入則僅白名單 email 可登入
 ```
 
-`client_secret` 可設於 config.yaml、環境變數 `TG_ARCHIVE_OIDC_CLIENT_SECRET`，或在 Web 設定（AES-256-GCM 加密存 `settings`）。其他環境變數：`TG_ARCHIVE_OIDC_ENABLED/ISSUER/CLIENT_ID/REDIRECT_URL/SCOPES/USERNAME_CLAIM/ALLOWED_EMAILS`、`TG_ARCHIVE_LOCAL_LOGIN_ENABLED`、`TG_ARCHIVE_RESCUE_PASSWORD`。
+`client_secret` 可設於 config.yaml、環境變數 `OMNIARCHIVE_OIDC_CLIENT_SECRET`，或在 Web 設定（AES-256-GCM 加密存 `settings`）。其他環境變數：`OMNIARCHIVE_OIDC_ENABLED/ISSUER/CLIENT_ID/REDIRECT_URL/SCOPES/USERNAME_CLAIM/ALLOWED_EMAILS`、`OMNIARCHIVE_LOCAL_LOGIN_ENABLED`、`OMNIARCHIVE_RESCUE_PASSWORD`。
 
 - **IdP 端必須先註冊 Redirect URL**（`https://<你的網域>/api/auth/oidc/callback`）。保存設定時無法驗證這一項，第一次登入才會發現。
 - 登入流程：Authorization Code + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽、iss/aud/exp/nonce 全部比對。
-- **救援路徑**：若 IdP 設定錯誤導致無法登入，把 `auth.local_login_enabled` 設回 `true`（config 或 `TG_ARCHIVE_LOCAL_LOGIN_ENABLED=true`）重啟服務，即可用本地密碼登入；`admin reset-password` 仍可重設密碼。OIDC 未啟用時本地登入一律可用（不會被鎖死）。
-- **救援密碼**：設定 `auth.rescue_password` 或 `TG_ARCHIVE_RESCUE_PASSWORD` 後，**每次啟動都會確保本地管理員密碼等於此值**（未初始化時直接初始化；與目前密碼不同則覆寫）。用途：SSO 失效時即使忘了本地密碼，只要設定檔或環境變數有救援密碼，重啟後即可登入。注意：啟用後 Web「修改密碼」的變更會在下次重啟被救援密碼覆蓋，且設定救援密碼會讓 OOBE 直接視為已初始化（OOBE 端點不開放）。
+- **救援路徑**：若 IdP 設定錯誤導致無法登入，把 `auth.local_login_enabled` 設回 `true`（config 或 `OMNIARCHIVE_LOCAL_LOGIN_ENABLED=true`）重啟服務，即可用本地密碼登入；`admin reset-password` 仍可重設密碼。OIDC 未啟用時本地登入一律可用（不會被鎖死）。
+- **救援密碼**：設定 `auth.rescue_password` 或 `OMNIARCHIVE_RESCUE_PASSWORD` 後，**每次啟動都會確保本地管理員密碼等於此值**（未初始化時直接初始化；與目前密碼不同則覆寫）。用途：SSO 失效時即使忘了本地密碼，只要設定檔或環境變數有救援密碼，重啟後即可登入。注意：啟用後 Web「修改密碼」的變更會在下次重啟被救援密碼覆蓋，且設定救援密碼會讓 OOBE 直接視為已初始化（OOBE 端點不開放）。
 - 「設定 → 帳戶安全」會顯示目前登入方式（本地密碼或 SSO email）。
 
 **頁面職責**（避免功能散落）：
@@ -310,8 +312,8 @@ CDP 輸入管道派發帶隨機偏移與中繼軌跡的「真實」滑鼠事件�
 ```bash
 # 1. 中控端（Web「子節點集群」頁）建立一次性註冊權杖，取得安裝命令
 # 2. 子節點 VPS 上執行（同一個二進位，無需另行構建）：
-tg-archive agent enroll --master https://<中控位址> --token enroll_... --name node-2
-tg-archive agent run                    # 常駐；建議以 systemd 託管（/opt/tg-agent/agent.yaml）
+omniarchive agent enroll --master https://<中控位址> --token enroll_... --name node-2
+omniarchive agent run                    # 常駐；建議以 systemd 託管（/opt/tg-agent/agent.yaml）
 ```
 
 - **零入站埠**：子節點主動經 HTTPS 向中控註冊、心跳續租、領取工單；防火牆無需開任何洞。
@@ -334,13 +336,13 @@ API 憑證、預設上傳目標、rclone 傳輸參數（`config_mode` / `transfe
 `limits.*` 與 `extract.*` 仍屬啟動引導項：程式啟動時會把 settings 表的值套用回運行配置
 （`applySettingsOverrides`），因此修改後經 Web「系統 → 重啟」或 `systemctl restart`
 即可生效，無需手改 YAML。`rclone_config_path` 為啟動引導項，可由
-`TG_ARCHIVE_RCLONE_CONFIG_PATH` 環境變數注入，並由所有 rclone 呼叫一致套用。
+`OMNIARCHIVE_RCLONE_CONFIG_PATH` 環境變數注入，並由所有 rclone 呼叫一致套用。
 
 | 配置項 | 說明 |
 |---|---|
 | `storage.data_dir` | 資料庫 / master.key / session / 下載與解壓暫存的根目錄 |
 | `storage.files_dir` | 使用者檔案根目錄；空值 = `<data_dir>/files`（`dest_name` 任務產物落此） |
-| `upload.rclone_config_path` | rclone 配置檔明確路徑（服務帳號讀不到 `~/.config/rclone` 時，如 `/etc/tg-archive/rclone.conf`）；`user_config` 模式下所有 rclone 呼叫一致套用 |
+| `upload.rclone_config_path` | rclone 配置檔明確路徑（服務帳號讀不到 `~/.config/rclone` 時，如 `/etc/omniarchive/rclone.conf`）；`user_config` 模式下所有 rclone 呼叫一致套用 |
 | `upload.config_mode` | `user_config`（預設，只讀既有配置）/ `isolated`（`--config ""` + 環境變數注入） |
 | `server.tls` | 位於 TLS 反向代理之後設 `true`，啟用 Cookie Secure |
 
@@ -375,34 +377,67 @@ pending → downloading → downloaded → extracting → extracted → uploadin
 | master.key | session 與密碼庫的加密根金鑰（0600）；遺失 = session/密碼庫不可解密 |
 | API Hash / 密碼 | 環境變數注入，不入配置檔與日誌 |
 | Web 認證 | HttpOnly Cookie + SameSite=Strict + CSRF 雙重驗證 + 登入限流（反代採 XFF 最右 IP、鎖定不刷新視窗、定期清理過期嘗試）；`PUT /api/settings` 鍵白名單與型別校驗；預設僅 127.0.0.1 |
-| OIDC SSO | 授權碼 + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽與 iss/aud/exp/nonce 全比對；client secret 可設於 config.yaml（建議 0600）、環境變數或 Web 設定（AES-256-GCM 加密存 `settings`），不回傳前端；OOBE、設定頁與 `tg-archive oidc test` 皆提供連線測試（discovery/JWKS/client 認證），保存失敗不寫入；可選 email 白名單 |
-| 管理員帳號 | 首次訪問以 OOBE 設定（可一併設定 SSO），或於伺服器執行 `tg-archive admin init`；**OOBE 完成後端點永久廢棄（404，含 `auth.setup_completed` 旗標）**。密碼僅以 PBKDF2-SHA256（600k 迭代、隨機鹽）雜湊存於 `settings`，資料庫外洩無法還原。不讀取 `TG_ARCHIVE_ADMIN_PASSWORD` 或任何密碼檔；可選 `auth.rescue_password` / `TG_ARCHIVE_RESCUE_PASSWORD` 宣告救援密碼（每次啟動同步）。可於「設定 → 帳戶安全」修改（需驗證當前密碼，失敗計入登入限流）；修改或 `admin reset-password` 後撤銷其他裝置會話、保留當前，並寫入審計事件。OIDC 啟用後本地登入預設關閉，可經設定檔或環境變數重新開啟作為救援入口 |
+| OIDC SSO | 授權碼 + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽與 iss/aud/exp/nonce 全比對；client secret 可設於 config.yaml（建議 0600）、環境變數或 Web 設定（AES-256-GCM 加密存 `settings`），不回傳前端；OOBE、設定頁與 `omniarchive oidc test` 皆提供連線測試（discovery/JWKS/client 認證），保存失敗不寫入；可選 email 白名單 |
+| 管理員帳號 | 首次訪問以 OOBE 設定（可一併設定 SSO），或於伺服器執行 `omniarchive admin init`；**OOBE 完成後端點永久廢棄（404，含 `auth.setup_completed` 旗標）**。密碼僅以 PBKDF2-SHA256（600k 迭代、隨機鹽）雜湊存於 `settings`，資料庫外洩無法還原。不讀取 `OMNIARCHIVE_ADMIN_PASSWORD` 或任何密碼檔；可選 `auth.rescue_password` / `OMNIARCHIVE_RESCUE_PASSWORD` 宣告救援密碼（每次啟動同步）。可於「設定 → 帳戶安全」修改（需驗證當前密碼，失敗計入登入限流）；修改或 `admin reset-password` 後撤銷其他裝置會話、保留當前，並寫入審計事件。OIDC 啟用後本地登入預設關閉，可經設定檔或環境變數重新開啟作為救援入口 |
 | 壓縮包 | Magic Bytes 驗證 + Zip Slip 預檢 + 解壓限額 + symlink 拒絕 + 獨立目錄 |
 | rclone | `user_config` 寫入採 0600 原子替換 + `.bak` 自動備份 + INI 注入與加密檔防護；敏感鍵列表脫敏且不入審計事件；密碼經 `rclone obscure -` stdin 混淆 |
 | 本地檔案清理 | 預設只刪 `upload_status=uploaded` 檔案（未上傳需顯式雙重確認）；路徑須落於允許目錄且驗證父目錄非符號連結逃逸；進行中任務引用中檔案禁止刪除；支援 dry-run 預覽 |
 | 分散式節點 | 註冊採一次性權杖（明文僅回傳一次）；子節點 API（`/api/agent/*`）以節點專屬密鑰經 `Authorization` 標頭認證，可吊銷；工單僅含該任務所需的最小資料，master.key 與整庫不出中控；子節點零入站埠 |
 
+## 從 telegram-archive / tg-archive 改名（v0.10.0）
+
+專案更名為 **OmniArchive**：GitHub repo `gakiyukr/omniarchive`、Go module `github.com/gakiyukr/omniarchive`。
+
+| 舊 | 新 |
+|---|---|
+| `tg-archive` 二進位 | `omniarchive` |
+| `TG_ARCHIVE_*` 環境變數 | `OMNIARCHIVE_*`（舊前綴仍可讀，作為 fallback；新舊並存時以新為準） |
+| `/etc/tg-archive`、`/var/lib/tg-archive`、`/var/log/tg-archive` | `/etc/omniarchive`、`/var/lib/omniarchive`、`/var/log/omniarchive`（設定檔搜尋會 fallback 到舊 `/etc/tg-archive/config.yaml`） |
+| 資料庫 `tg-archive.db` | `omniarchive.db`（若資料目錄只有舊檔，會自動沿用舊檔避免資料遺失） |
+| systemd `tg-archive.service`、服務帳號 `tg-archive` | `omniarchive.service`、服務帳號 `omniarchive` |
+
+刻意保留不變（對外契約／避免破壞既有資料）：統一錯誤碼前綴 `TGA-`、Webhook 簽章標頭 `X-TG-Archive-*`、Hook 環境變數 `TG_ARCHIVE_EVENT` / `TG_ARCHIVE_TASK_ID`、Cookie 名 `tgarch_session` / `tgarch_csrf`、localStorage 鍵 `tgarch_*`。
+
+既有部署遷移（最小步驟，完整搬到新路徑）：
+
+```bash
+sudo systemctl stop tg-archive
+sudo install -m 0755 bin/omniarchive-linux-amd64 /usr/local/bin/omniarchive
+# 建立新服務帳號（已存在則略過）
+sudo id -u omniarchive &>/dev/null || sudo useradd --system --home /var/lib/omniarchive --shell /usr/sbin/nologin omniarchive
+sudo cp deploy/omniarchive.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl disable tg-archive
+# 搬遷設定與資料目錄（若想保留舊路徑可略過，fallback 會沿用）
+sudo mv /etc/tg-archive /etc/omniarchive
+sudo mv /var/lib/tg-archive /var/lib/omniarchive
+sudo mv /var/log/tg-archive /var/log/omniarchive
+sudo chown -R omniarchive:omniarchive /var/lib/omniarchive /var/log/omniarchive
+# 編輯 /etc/omniarchive/config.yaml：data_dir 改為 /var/lib/omniarchive（files_dir 同理）
+sudo systemctl enable --now omniarchive
+```
+
 ## 備份與升級
 
 > **v0.8.6 起的管理員帳號變更**：`TG_ARCHIVE_ADMIN_PASSWORD` 與自動生成的
 > `admin_password.txt` 已**完全廢棄且不讀取**。升級後首次訪問 Web 會進入 OOBE
-> 初始化頁面；若服務對外開放，請先執行 `sudo -u tg-archive tg-archive admin init`
+> 初始化頁面；若服務對外開放，請先執行 `sudo -u omniarchive omniarchive admin init`
 > 完成設定再開放存取。舊密碼不會被遷移。
 
 ```bash
 # 備份（含資料庫、master.key、session、密碼——全部敏感資產）
-sudo tar czf /root/tg-archive-backup.tgz -C /var/lib tg-archive
+sudo tar czf /root/omniarchive-backup.tgz -C /var/lib omniarchive
 
 # 升級二進位（資料相容；遷移自動執行）
-sudo systemctl stop tg-archive
-sudo install -m 0755 bin/tg-archive-linux-amd64 /usr/local/bin/tg-archive
-sudo systemctl start tg-archive
+sudo systemctl stop omniarchive
+sudo install -m 0755 bin/omniarchive-linux-amd64 /usr/local/bin/omniarchive
+sudo systemctl start omniarchive
 
 # 還原
-sudo systemctl stop tg-archive
-sudo rm -rf /var/lib/tg-archive && sudo tar xzf /root/tg-archive-backup.tgz -C /var/lib
-sudo chown -R tg-archive:tg-archive /var/lib/tg-archive
-sudo systemctl start tg-archive
+sudo systemctl stop omniarchive
+sudo rm -rf /var/lib/omniarchive && sudo tar xzf /root/omniarchive-backup.tgz -C /var/lib
+sudo chown -R omniarchive:omniarchive /var/lib/omniarchive
+sudo systemctl start omniarchive
 ```
 
 ## 開發
@@ -421,14 +456,14 @@ make build-linux-all   # 同時編譯 Linux amd64 與 arm64
 ### 自動化 CI 與版本發布
 
 - **CI（`.github/workflows/ci.yml`）**：每次推送至 `main` 或建立 Pull Request 時，自動建置前端並執行 `go vet`、`go test` 與 Linux `amd64` / `arm64` 交叉編譯驗證。
-- **Release（`.github/workflows/release.yml`）**：推送 `v*` 語意化版本標籤（例如 `git tag -s v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`）或於 GitHub Actions 手動觸發時，自動建置內嵌 Web UI 的純 Go 靜態裸二進位（`tg-archive-linux-amd64` 與 `tg-archive-linux-arm64`）並建立 GitHub Release。
+- **Release（`.github/workflows/release.yml`）**：推送 `v*` 語意化版本標籤（例如 `git tag -s v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`）或於 GitHub Actions 手動觸發時，自動建置內嵌 Web UI 的純 Go 靜態裸二進位（`omniarchive-linux-amd64` 與 `omniarchive-linux-arm64`）並建立 GitHub Release。
 
 依賴以 `go.mod` 為準：gotd/td v0.166.0、gotd/contrib v0.26.0、modernc.org/sqlite v1.62.0（純 Go 無 CGO）、chromedp v0.24.8（MediaFire Chrome 引擎）、goja（JS 插件沙盒）、cobra v1.10.2、yaml.v3 v3.0.1。
 
 ### 項目結構
 
 ```
-cmd/tg-archive/        進入點（含 agent enroll / agent run 子命令）
+cmd/omniarchive/        進入點（含 agent enroll / agent run 子命令）
 internal/config/       YAML + 環境變數覆蓋 + 預設值
 internal/database/     SQLite（modernc，WAL）+ 版本遷移
 internal/logging/      slog 結構化日誌

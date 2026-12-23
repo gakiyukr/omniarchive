@@ -80,10 +80,10 @@ func chromeIntegrationSite(t *testing.T, authMode string, neverReady, challenge 
 }
 
 // TestChromeIntegration 以本機真實的 Chrome 驗證瀏覽器流程：跨導航的就緒等待、下載事件的接收、
-// 檔案落地與 hybrid 的 Cookie／UA 傳遞。需設定 TG_ARCHIVE_CHROME_TEST=1 並安裝 Chrome／Chromium，CI 預設跳過。
+// 檔案落地與 hybrid 的 Cookie／UA 傳遞。需設定 OMNIARCHIVE_CHROME_TEST=1 並安裝 Chrome／Chromium，CI 預設跳過。
 func TestChromeIntegration(t *testing.T) {
-	if os.Getenv("TG_ARCHIVE_CHROME_TEST") == "" {
-		t.Skip("設定 TG_ARCHIVE_CHROME_TEST=1 以執行（需本機安裝 Chrome／Chromium）")
+	if os.Getenv("OMNIARCHIVE_CHROME_TEST") == "" {
+		t.Skip("設定 OMNIARCHIVE_CHROME_TEST=1 以執行（需本機安裝 Chrome／Chromium）")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()

@@ -14,19 +14,19 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/adminauth"
-	"github.com/gakiyukr/tg-archive/internal/bot"
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/external"
-	"github.com/gakiyukr/tg-archive/internal/nodes"
-	"github.com/gakiyukr/tg-archive/internal/notify"
-	"github.com/gakiyukr/tg-archive/internal/oidc"
-	"github.com/gakiyukr/tg-archive/internal/plugins"
-	"github.com/gakiyukr/tg-archive/internal/rules"
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/adminauth"
+	"github.com/gakiyukr/omniarchive/internal/bot"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/nodes"
+	"github.com/gakiyukr/omniarchive/internal/notify"
+	"github.com/gakiyukr/omniarchive/internal/oidc"
+	"github.com/gakiyukr/omniarchive/internal/plugins"
+	"github.com/gakiyukr/omniarchive/internal/rules"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
 )
 
 // Cookie / 表頭常數（架構 §7.1）。
@@ -141,7 +141,7 @@ func New(cfg *config.Config, log *slog.Logger, db *database.DB, key [crypt.KeySi
 	s.nodes = nodes.NewService(db, key, cfg, s.taskSvc, s.accounts,
 		service.NewPasswordService(db, key, log), log)
 	// 管理員憑證不再於啟動時生成：未初始化時由 OOBE 頁面或
-	// `tg-archive admin init` 設定（見 adminauth）。
+	// `omniarchive admin init` 設定（見 adminauth）。
 	if err := s.prepareSchema(); err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func (s *Server) prepareSchema() error {
 		return err
 	}
 	if n == 0 {
-		return errors.New("server: sessions 表不存在（請先執行 tg-archive init）")
+		return errors.New("server: sessions 表不存在（請先執行 omniarchive init）")
 	}
 	return nil
 }

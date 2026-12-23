@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/nodes"
+	"github.com/gakiyukr/omniarchive/internal/nodes"
 )
 
 // Client 封裝子節點與中控 HTTPS API 的通訊協定。

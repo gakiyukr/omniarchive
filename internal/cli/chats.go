@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/service"
 )
 
 // newChatsCmd 聊天列表管理命令組。
@@ -44,7 +44,7 @@ func newChatsListCmd(f *globalFlags) *cobra.Command {
 				return err
 			}
 			if len(chats) == 0 {
-				fmt.Println("本地無聊天記錄；請先執行 tg-archive chats sync")
+				fmt.Println("本地無聊天記錄；請先執行 omniarchive chats sync")
 				return nil
 			}
 
@@ -97,7 +97,7 @@ func newChatsSyncCmd(f *globalFlags) *cobra.Command {
 				return err
 			}
 			fmt.Printf("同步完成：共 %d 個聊天（頻道、超級群組、普通群組、私人聊天）。\n", n)
-			fmt.Println("執行 tg-archive chats list 查看。")
+			fmt.Println("執行 omniarchive chats list 查看。")
 			return nil
 		},
 	}

@@ -13,14 +13,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/errcode"
-	"github.com/gakiyukr/tg-archive/internal/nodes"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/errcode"
+	"github.com/gakiyukr/omniarchive/internal/nodes"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // staticPasswordProvider 僅存記憶體的工單密碼候選提供器（絕不落盤、不寫日誌）。
@@ -166,7 +166,7 @@ func (e *Executor) Execute(ctx context.Context, bundle *nodes.JobBundle, isShutt
 		tgCfg := config.TelegramConfig{
 			APIID:       bundle.TelegramAccount.APIID,
 			APIHash:     bundle.TelegramAccount.APIHash,
-			DeviceModel: "tg-archive-agent",
+			DeviceModel: "omniarchive-agent",
 			LangCode:    "zh-hans",
 		}
 		mgr, err := telegram.NewManager(tgCfg, sessPath, ephemeralKey, e.log)

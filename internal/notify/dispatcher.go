@@ -23,9 +23,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/external"
 )
 
 const (
@@ -315,9 +315,9 @@ func (s *Service) Test(ctx context.Context, id int64) error {
 	ev := Event{
 		Type:      EventTest,
 		Timestamp: time.Now().UnixMilli(),
-		Title:     "tg-archive 通知測試",
+		Title:     "omniarchive 通知測試",
 		Status:    "ok",
-		Message:   "這是一則來自 tg-archive 的測試通知。",
+		Message:   "這是一則來自 omniarchive 的測試通知。",
 	}
 	return s.deliverOne(ctx, kind, target, secret, ev)
 }
@@ -423,7 +423,7 @@ func (s *Service) deliverOne(ctx context.Context, kind, target, secret string, e
 			return err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "tg-archive-webhook/1.0")
+		req.Header.Set("User-Agent", "omniarchive-webhook/1.0")
 		req.Header.Set("X-TG-Archive-Event", ev.Type)
 		if secret != "" {
 			mac := hmac.New(sha256.New, []byte(secret))
@@ -458,13 +458,13 @@ func (s *Service) deliverOne(ctx context.Context, kind, target, secret string, e
 		cmd.Env = append(cmd.Environ(),
 			"TG_ARCHIVE_EVENT="+ev.Type,
 			"TG_ARCHIVE_TASK_ID="+fmt.Sprint(ev.TaskID),
-			"TG_ARCHIVE_TASK_TITLE="+ev.Title,
-			"TG_ARCHIVE_TASK_STATUS="+ev.Status,
-			"TG_ARCHIVE_TASK_ERROR="+ev.Error,
-			"TG_ARCHIVE_ERROR_CODE="+ev.ErrorCode,
-			"TG_ARCHIVE_RETRYABLE="+fmt.Sprint(ev.Retryable),
-			"TG_ARCHIVE_RESUME_ACTION="+ev.ResumeAction,
-			"TG_ARCHIVE_PAYLOAD="+string(payload),
+			"OMNIARCHIVE_TASK_TITLE="+ev.Title,
+			"OMNIARCHIVE_TASK_STATUS="+ev.Status,
+			"OMNIARCHIVE_TASK_ERROR="+ev.Error,
+			"OMNIARCHIVE_ERROR_CODE="+ev.ErrorCode,
+			"OMNIARCHIVE_RETRYABLE="+fmt.Sprint(ev.Retryable),
+			"OMNIARCHIVE_RESUME_ACTION="+ev.ResumeAction,
+			"OMNIARCHIVE_PAYLOAD="+string(payload),
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			s.log.Warn("exec hook 執行失敗", "target", cleanTarget, "error", err, "output", strings.TrimSpace(string(out)))

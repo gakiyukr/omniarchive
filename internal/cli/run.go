@@ -12,16 +12,16 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/bot"
-	"github.com/gakiyukr/tg-archive/internal/errcode"
-	"github.com/gakiyukr/tg-archive/internal/nodes"
-	"github.com/gakiyukr/tg-archive/internal/notify"
-	"github.com/gakiyukr/tg-archive/internal/plugins"
-	"github.com/gakiyukr/tg-archive/internal/rules"
-	"github.com/gakiyukr/tg-archive/internal/server"
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/bot"
+	"github.com/gakiyukr/omniarchive/internal/errcode"
+	"github.com/gakiyukr/omniarchive/internal/nodes"
+	"github.com/gakiyukr/omniarchive/internal/notify"
+	"github.com/gakiyukr/omniarchive/internal/plugins"
+	"github.com/gakiyukr/omniarchive/internal/rules"
+	"github.com/gakiyukr/omniarchive/internal/server"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // newRunCmd 以 daemon 模式運行任務調度器（--web 同時啟動 Web UI）。
@@ -266,7 +266,7 @@ func newRunCmd(f *globalFlags) *cobra.Command {
 				}()
 			}
 
-			fmt.Println("tg-archive 調度器運行中（Ctrl+C 優雅停止）。")
+			fmt.Println("omniarchive 調度器運行中（Ctrl+C 優雅停止）。")
 			fmt.Printf("  任務併發: %d\n  下載目錄: %s\n  最低空間: %d MB\n  Web: %s\n",
 				app.Cfg.Limits.DownloadWorkers, app.Cfg.Paths.Downloads,
 				app.Cfg.Limits.MinFreeSpaceMB, onOff(webEnabled, fmt.Sprintf("http://%s", app.Cfg.Server.Listen)))

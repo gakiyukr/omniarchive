@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // Scheduler 為任務調度器：啟動時恢復未完成任務（§6.4），定時掃描 PENDING

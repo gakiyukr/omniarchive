@@ -19,7 +19,7 @@ import (
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/tg"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/config"
 )
 
 // RelayBotSpec 描述一個用於單檔多路分塊加速的 Helper Bot。

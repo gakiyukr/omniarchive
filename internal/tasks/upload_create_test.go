@@ -201,12 +201,12 @@ func TestUploadFolderPrefersDestName(t *testing.T) {
 		name, localPath, want string
 		cfg                   Config
 	}{
-		{"explicit remote folder", "/var/lib/tg-archive/downloads/12/a.mp4", "使用者指定",
+		{"explicit remote folder", "/var/lib/omniarchive/downloads/12/a.mp4", "使用者指定",
 			Config{RemoteFolder: "使用者指定", DestName: "A"}},
-		{"dest_name", "/var/lib/tg-archive/downloads/12/a.mp4", "example_channel-8123-評論",
+		{"dest_name", "/var/lib/omniarchive/downloads/12/a.mp4", "example_channel-8123-評論",
 			Config{DestName: "example_channel-8123-評論"}},
-		{"local artifact folder", "/var/lib/tg-archive/files/資料夾A/a.mp4", "資料夾A", Config{}},
-		{"numeric task dir ignored", "/var/lib/tg-archive/downloads/12/a.mp4", "", Config{}},
+		{"local artifact folder", "/var/lib/omniarchive/files/資料夾A/a.mp4", "資料夾A", Config{}},
+		{"numeric task dir ignored", "/var/lib/omniarchive/downloads/12/a.mp4", "", Config{}},
 		{"no source", "", "", Config{}},
 	}
 	for _, tc := range cases {

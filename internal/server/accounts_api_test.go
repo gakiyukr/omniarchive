@@ -12,7 +12,7 @@ import (
 
 	"github.com/gotd/td/session"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/service"
 )
 
 // newAccountsTestServer 在輕量 Server 基礎上接入賬號服務（臨時 sessions 目錄）。

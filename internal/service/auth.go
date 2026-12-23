@@ -11,11 +11,11 @@ import (
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/tg"
 
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // ErrNotLoggedIn 表示本地無 session 或 session 已失效。
-var ErrNotLoggedIn = errors.New("telegram: 未登入（請先執行 tg-archive login）")
+var ErrNotLoggedIn = errors.New("telegram: 未登入（請先執行 omniarchive login）")
 
 // AuthService 處理 Telegram 帳號登入與登出。
 type AuthService struct {

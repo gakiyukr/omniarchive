@@ -5,8 +5,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/oidc"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/oidc"
 )
 
 // newOIDCCmd 建立 OIDC SSO 維運命令群組。
@@ -38,7 +38,7 @@ func newOIDCTestCmd(f *globalFlags) *cobra.Command {
 
 			cfg := oidc.LoadSettingsConfig(cmd.Context(), app.DB, app.Key, oidcConfigFromConfig(app.Cfg))
 			if !cfg.Enabled {
-				return fmt.Errorf("OIDC 未啟用；可在 config.yaml（auth.oidc）、TG_ARCHIVE_OIDC_* 環境變數或 Web「設定 → 帳戶安全」啟用")
+				return fmt.Errorf("OIDC 未啟用；可在 config.yaml（auth.oidc）、OMNIARCHIVE_OIDC_* 環境變數或 Web「設定 → 帳戶安全」啟用")
 			}
 			fmt.Printf("測試 OIDC 設定：%s\n", cfg.Issuer)
 			res, err := oidc.TestConnection(cmd.Context(), cfg, nil)

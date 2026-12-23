@@ -535,7 +535,7 @@ func openChromeSession(ctx context.Context, opt BrowserOptions, takeSlot bool) (
 	if base == "" {
 		base = os.TempDir()
 	}
-	dataDir, err := os.MkdirTemp(base, "tg-archive-chrome-")
+	dataDir, err := os.MkdirTemp(base, "omniarchive-chrome-")
 	if err != nil {
 		display.stop()
 		releaseOnErr()

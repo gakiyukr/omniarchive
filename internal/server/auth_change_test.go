@@ -13,10 +13,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/adminauth"
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/adminauth"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
 )
 
 // loginAs 以指定使用者名稱與密碼登入，回傳回應與 Cookie。

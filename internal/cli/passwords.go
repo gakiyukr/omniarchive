@@ -10,8 +10,8 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/gakiyukr/tg-archive/internal/archive"
-	"github.com/gakiyukr/tg-archive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/archive"
+	"github.com/gakiyukr/omniarchive/internal/service"
 )
 
 // newPasswordsCmd 壓縮包密碼庫管理命令組。

@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/config"
 )
 
 // newInitCmd 初始化資料目錄、資料庫與 master key；冪等，重複執行不破壞既有資料。
@@ -47,7 +47,7 @@ func newInitCmd(f *globalFlags) *cobra.Command {
 				fmt.Println()
 				fmt.Println("提示：尚未配置 Telegram API 憑證。")
 				fmt.Println("  於 https://my.telegram.org/apps 申請後設定")
-				fmt.Println("  TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH 或編輯配置檔 telegram 區段。")
+				fmt.Println("  OMNIARCHIVE_API_ID / OMNIARCHIVE_API_HASH 或編輯配置檔 telegram 區段。")
 			}
 			return nil
 		},

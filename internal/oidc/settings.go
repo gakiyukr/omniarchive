@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/gakiyukr/tg-archive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
 )
 
 // settings 表鍵名：OIDC 與本地登入開關。Web 設定頁與 CLI 共用同一組鍵，

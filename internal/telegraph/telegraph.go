@@ -28,7 +28,7 @@ const (
 	// defaultAPIBase 為官方 getPage 端點前綴。
 	defaultAPIBase = "https://api.telegra.ph/getPage/"
 	// userAgent 避免部分 CDN 對空 UA 的封鎖。
-	userAgent = "tg-archive/1.0 (telegraph image archiver)"
+	userAgent = "omniarchive/1.0 (telegraph image archiver)"
 	// maxPageBytes 為頁面 JSON 上限，防止異常回應吃滿記憶體。
 	maxPageBytes = 8 << 20
 )

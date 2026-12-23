@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/adminauth"
+	"github.com/gakiyukr/omniarchive/internal/adminauth"
 )
 
 // newAdminCmd 建立管理員帳號維運命令群組。
@@ -20,7 +20,7 @@ func newAdminCmd(f *globalFlags) *cobra.Command {
 		Use:   "admin",
 		Short: "管理員帳號維運（初始化與重設密碼）",
 		Long: "在伺服器本機設定或重設 Web 管理員帳號。\n" +
-			"忘記密碼時執行 tg-archive admin reset-password 即可直接覆寫。\n" +
+			"忘記密碼時執行 omniarchive admin reset-password 即可直接覆寫。\n" +
 			"Web 介面首次啟動的 OOBE 頁面與 admin init 等價，擇一使用即可。",
 	}
 	cmd.AddCommand(newAdminInitCmd(f), newAdminResetPasswordCmd(f))
@@ -41,7 +41,7 @@ func newAdminInitCmd(f *globalFlags) *cobra.Command {
 			defer app.Close()
 
 			if adminauth.Initialized(cmd.Context(), app.DB) {
-				return fmt.Errorf("管理員帳號已初始化（使用者名稱：%s）；如需重設密碼請執行 tg-archive admin reset-password",
+				return fmt.Errorf("管理員帳號已初始化（使用者名稱：%s）；如需重設密碼請執行 omniarchive admin reset-password",
 					adminauth.Username(cmd.Context(), app.DB))
 			}
 			pw, err := promptNewPassword("設定管理員密碼")
@@ -75,7 +75,7 @@ func newAdminResetPasswordCmd(f *globalFlags) *cobra.Command {
 
 			ctx := cmd.Context()
 			if !adminauth.Initialized(ctx, app.DB) {
-				return errors.New("管理員帳號尚未初始化；請先執行 tg-archive admin init 或在 Web 完成首次設定")
+				return errors.New("管理員帳號尚未初始化；請先執行 omniarchive admin init 或在 Web 完成首次設定")
 			}
 			pw, err := promptNewPassword("設定新的管理員密碼")
 			if err != nil {

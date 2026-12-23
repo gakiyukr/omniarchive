@@ -7,9 +7,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // newChannelCmd 建立頻道歷史下載命令群組。
@@ -182,7 +182,7 @@ func newChannelDownloadCmd(f *globalFlags) *cobra.Command {
 			}
 			fmt.Printf("任務 #%d 已建立：%d 個項目。\n", task.ID, task.TotalItems)
 			if noRun {
-				fmt.Printf("未執行（--no-run）；執行 tg-archive tasks run %d 以開始下載。\n", task.ID)
+				fmt.Printf("未執行（--no-run）；執行 omniarchive tasks run %d 以開始下載。\n", task.ID)
 				return nil
 			}
 			return runTaskForeground(cmd.Context(), app, task.ID)

@@ -5,7 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/version"
+	"github.com/gakiyukr/omniarchive/internal/version"
 )
 
 // versionShort 回傳根命令 --version 旗標使用的短版本字串。

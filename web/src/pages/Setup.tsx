@@ -183,7 +183,7 @@ export default function Setup({
                       id="setup-issuer"
                       value={issuer}
                       onChange={(e) => setIssuer(e.target.value)}
-                      placeholder="https://auth.example.com/application/o/tg-archive/"
+                      placeholder="https://auth.example.com/application/o/omniarchive/"
                     />
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -193,7 +193,7 @@ export default function Setup({
                         id="setup-client-id"
                         value={clientId}
                         onChange={(e) => setClientId(e.target.value)}
-                        placeholder="tg-archive"
+                        placeholder="omniarchive"
                       />
                     </div>
                     <div className="space-y-1.5">
@@ -288,7 +288,7 @@ export default function Setup({
 
             {error && <p className="text-xs text-red-500">{error}</p>}
             <p className="text-[11px] leading-relaxed text-dim">
-              {"此頁面僅在尚未設定管理員帳號時出現，完成後永久停用。若服務對外開放，建議先在伺服器執行 tg-archive admin init 完成設定，再開放存取。"}
+              {"此頁面僅在尚未設定管理員帳號時出現，完成後永久停用。若服務對外開放，建議先在伺服器執行 omniarchive admin init 完成設定，再開放存取。"}
             </p>
             <Button type="submit" variant="primary" fullWidth isDisabled={busy}>
               {busy ? "設定中…" : "完成設定"}

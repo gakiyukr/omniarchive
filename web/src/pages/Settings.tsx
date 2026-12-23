@@ -1805,7 +1805,7 @@ export default function SettingsPage() {
                   </div>
 
                   <p className="max-w-xl text-[11px] leading-relaxed text-dim">
-                    {"密碼以 PBKDF2-SHA256 加鹽雜湊存於 settings 表，資料庫外洩也無法還原；修改成功後會立即撤銷其他裝置的登入，僅保留當前會話。若忘記密碼，可在伺服器執行 tg-archive admin reset-password。"}
+                    {"密碼以 PBKDF2-SHA256 加鹽雜湊存於 settings 表，資料庫外洩也無法還原；修改成功後會立即撤銷其他裝置的登入，僅保留當前會話。若忘記密碼，可在伺服器執行 omniarchive admin reset-password。"}
                   </p>
 
                   <div className="flex justify-end">
@@ -1858,14 +1858,14 @@ export default function SettingsPage() {
                         <Input
                           value={oidcForm.issuer}
                           onChange={(e) => setOidcForm({ ...oidcForm, issuer: e.target.value })}
-                          placeholder="https://auth.example.com/application/o/tg-archive/"
+                          placeholder="https://auth.example.com/application/o/omniarchive/"
                         />
                       </SettingField>
                       <SettingField label="Client ID">
                         <Input
                           value={oidcForm.client_id}
                           onChange={(e) => setOidcForm({ ...oidcForm, client_id: e.target.value })}
-                          placeholder="tg-archive"
+                          placeholder="omniarchive"
                         />
                       </SettingField>
                       <SettingField

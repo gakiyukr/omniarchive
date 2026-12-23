@@ -16,12 +16,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/archive"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/errcode"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
-	"github.com/gakiyukr/tg-archive/internal/telegraph"
+	"github.com/gakiyukr/omniarchive/internal/archive"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/errcode"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegraph"
 )
 
 // 常見錯誤（CLI / API 層映射為適當的提示或狀態碼）。

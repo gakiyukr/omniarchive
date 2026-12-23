@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/database"
 )
 
 func newLocalFileTestEnv(t *testing.T) (*LocalFileService, *database.DB, string, string) {

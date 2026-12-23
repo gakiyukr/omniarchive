@@ -15,13 +15,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/archive"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/external"
-	"github.com/gakiyukr/tg-archive/internal/metadata"
-	"github.com/gakiyukr/tg-archive/internal/rules"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/archive"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/metadata"
+	"github.com/gakiyukr/omniarchive/internal/rules"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // ExternalItem 為單筆外部下載項目（yt-dlp / HTTP 直鏈 / Aria2 / JS 插件解析產出）。

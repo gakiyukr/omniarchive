@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# tg-archive Debian/Ubuntu 部署腳本。
+# omniarchive Debian/Ubuntu 部署腳本。
 # 用法：以 root 於目標機執行；二進位需先以 make build-linux 構建。
 set -euo pipefail
 
-SERVICE_USER="tg-archive"
-INSTALL_BIN="/usr/local/bin/tg-archive"
-CONF_DIR="/etc/tg-archive"
-DATA_DIR="/var/lib/tg-archive"
-LOG_DIR="/var/log/tg-archive"
-SRC_BIN="${1:-bin/tg-archive-linux-amd64}"
+SERVICE_USER="omniarchive"
+INSTALL_BIN="/usr/local/bin/omniarchive"
+CONF_DIR="/etc/omniarchive"
+DATA_DIR="/var/lib/omniarchive"
+LOG_DIR="/var/log/omniarchive"
+SRC_BIN="${1:-bin/omniarchive-linux-amd64}"
 
 if [[ ! -f "$SRC_BIN" ]]; then
   echo "錯誤：找不到二進位 $SRC_BIN（先執行 make build-linux）" >&2
@@ -30,7 +30,7 @@ echo "── 安裝二進位與配置 ──"
 install -m 0755 "$SRC_BIN" "$INSTALL_BIN"
 [[ -f "$CONF_DIR/config.yaml" ]] || {
   "$INSTALL_BIN" config example > "$CONF_DIR/config.yaml"
-  sed -i "s|data_dir: /var/lib/tg-archive|data_dir: $DATA_DIR|" "$CONF_DIR/config.yaml"
+  sed -i "s|data_dir: /var/lib/omniarchive|data_dir: $DATA_DIR|" "$CONF_DIR/config.yaml"
   chown root:"$SERVICE_USER" "$CONF_DIR/config.yaml"
   chmod 640 "$CONF_DIR/config.yaml"
 }
@@ -39,16 +39,16 @@ echo "── 憑證環境檔（若不存在則建立骨架）──"
 if [[ ! -f "$CONF_DIR/env" ]]; then
   cat > "$CONF_DIR/env" <<'EOF'
 # 敏感憑證（0600）。於 https://my.telegram.org/apps 申請：
-TG_ARCHIVE_API_ID=
-TG_ARCHIVE_API_HASH=
+OMNIARCHIVE_API_ID=
+OMNIARCHIVE_API_HASH=
 # OIDC SSO（可選）：client secret 可經此注入、config.yaml 或 Web「設定 → 帳戶安全」保存
-# TG_ARCHIVE_OIDC_CLIENT_SECRET=
+# OMNIARCHIVE_OIDC_CLIENT_SECRET=
 # 忘記 SSO 或 IdP 設定錯誤時的救援入口（重啟後可用本地密碼登入）
-# TG_ARCHIVE_LOCAL_LOGIN_ENABLED=true
+# OMNIARCHIVE_LOCAL_LOGIN_ENABLED=true
 # 宣告式救援密碼：每次啟動確保本地管理員密碼等於此值
-# TG_ARCHIVE_RESCUE_PASSWORD=
+# OMNIARCHIVE_RESCUE_PASSWORD=
 # Web 管理員帳號在首次訪問 Web 介面（OOBE）時設定，或於伺服器執行：
-#   sudo -u tg-archive tg-archive admin init
+#   sudo -u omniarchive omniarchive admin init
 EOF
   chown root:"$SERVICE_USER" "$CONF_DIR/env"
   chmod 600 "$CONF_DIR/env"
@@ -56,12 +56,12 @@ EOF
 fi
 
 echo "── systemd ──"
-cp deploy/tg-archive.service /etc/systemd/system/
+cp deploy/omniarchive.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable tg-archive
+systemctl enable omniarchive
 # 硬化設定只在程序啟動時套用：沿用的舊程序仍受 MemoryDenyWriteExecute 限制，Chrome 無法啟動
-if systemctl is-active --quiet tg-archive; then
-  echo "注意：tg-archive 正在運行，請執行 systemctl restart tg-archive 套用新的 systemd 設定（MediaFire 的 Chrome 下載需要）。"
+if systemctl is-active --quiet omniarchive; then
+  echo "注意：omniarchive 正在運行，請執行 systemctl restart omniarchive 套用新的 systemd 設定（MediaFire 的 Chrome 下載需要）。"
 fi
 
 echo "── 可選依賴模組檢查 ──"
@@ -73,12 +73,12 @@ command -v yt-dlp >/dev/null || echo "  · yt-dlp：未預裝（可於 Web「設
 
 echo ""
 echo "部署完成。後續步驟："
-echo "  1. 編輯 /etc/tg-archive/env 填入 API 憑證"
-echo "  2. sudo systemctl start tg-archive"
+echo "  1. 編輯 /etc/omniarchive/env 填入 API 憑證"
+echo "  2. sudo systemctl start omniarchive"
 echo "  3. sudo -u $SERVICE_USER $INSTALL_BIN login   # 互動登入（SSH 終端）"
 echo "  4. Web UI: http://127.0.0.1:8080（經 SSH 隧道或 TLS 反代訪問）"
 echo "  5. 首次訪問會顯示初始化頁面（OOBE）；若服務將對外開放，建議先執行："
 echo "     sudo -u $SERVICE_USER $INSTALL_BIN admin init"
 echo ""
 echo "資料目錄 $DATA_DIR 含敏感檔案（master.key、session.enc、資料庫），請定期備份："
-echo "  sudo tar czf /root/tg-archive-backup.tgz -C /var/lib tg-archive"
+echo "  sudo tar czf /root/omniarchive-backup.tgz -C /var/lib omniarchive"

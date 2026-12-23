@@ -11,11 +11,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/agent"
-	"github.com/gakiyukr/tg-archive/internal/nodes"
-	"github.com/gakiyukr/tg-archive/internal/selfupdate"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/version"
+	"github.com/gakiyukr/omniarchive/internal/agent"
+	"github.com/gakiyukr/omniarchive/internal/nodes"
+	"github.com/gakiyukr/omniarchive/internal/selfupdate"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/version"
 )
 
 // agentPublicLimiter 限制無 Cookie 公開端點（install.sh / agent enroll）的單 IP 請求頻率（每分鐘最多 20 次）。
@@ -306,7 +306,7 @@ func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request) {
 		"ok":                 true,
 		"shutdown_requested": true,
 		"interrupted_tasks":  node.RunningCount,
-		"local_cleanup_hint": "子節點已收到停止指令並取消在途任務；請在該機器上執行 systemctl disable --now tg-archive-agent 並自行刪除 /opt/tg-agent。",
+		"local_cleanup_hint": "子節點已收到停止指令並取消在途任務；請在該機器上執行 systemctl disable --now omniarchive-agent 並自行刪除 /opt/tg-agent。",
 	})
 }
 

@@ -16,7 +16,7 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
-	"github.com/gakiyukr/tg-archive/internal/oidc"
+	"github.com/gakiyukr/omniarchive/internal/oidc"
 )
 
 // testIdP 為 server 測試用的最小 OIDC Provider：
@@ -41,7 +41,7 @@ func newTestIdP(t *testing.T) *testIdP {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &testIdP{t: t, key: key, kid: "srv-test-key", clientID: "tg-archive", clientSecret: "test-secret"}
+	p := &testIdP{t: t, key: key, kid: "srv-test-key", clientID: "omniarchive", clientSecret: "test-secret"}
 	p.srv = httptest.NewServer(http.HandlerFunc(p.handle))
 	t.Cleanup(p.srv.Close)
 	p.issuer = p.srv.URL
@@ -79,7 +79,7 @@ func (p *testIdP) handle(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_client"})
 			return
 		}
-		if r.Form.Get("code") == "" || strings.HasPrefix(r.Form.Get("code"), "tg-archive-connection-test") {
+		if r.Form.Get("code") == "" || strings.HasPrefix(r.Form.Get("code"), "omniarchive-connection-test") {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
 			return
 		}

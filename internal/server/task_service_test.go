@@ -3,7 +3,7 @@ package server
 import (
 	"testing"
 
-	"github.com/gakiyukr/tg-archive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
 )
 
 // TestTaskServiceSharedInstance 驗證同一 Server 的所有請求共用同一個

@@ -70,7 +70,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.title = `${PAGE_TITLES[page]} - tg-archive`;
+    document.title = `${PAGE_TITLES[page]} - OmniArchive`;
   }, [page]);
 
   const navigate = useCallback((next: Page) => {

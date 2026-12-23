@@ -22,14 +22,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/archive"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/errcode"
-	"github.com/gakiyukr/tg-archive/internal/external"
-	"github.com/gakiyukr/tg-archive/internal/metadata"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
-	"github.com/gakiyukr/tg-archive/internal/telegraph"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/archive"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/errcode"
+	"github.com/gakiyukr/omniarchive/internal/external"
+	"github.com/gakiyukr/omniarchive/internal/metadata"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/telegraph"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // PasswordCandidate 為解壓密碼候選（明文僅存在於進程內存，不入庫不入日誌）。
@@ -644,7 +644,7 @@ func (w *Worker) fetchToPart(ctx context.Context, cfg Config, item Item, partPat
 	if err != nil {
 		return 0, "", err
 	}
-	req.Header.Set("User-Agent", "tg-archive/1.0 (telegraph image archiver)")
+	req.Header.Set("User-Agent", "omniarchive/1.0 (telegraph image archiver)")
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
@@ -670,7 +670,7 @@ func (w *Worker) fetchToPart(ctx context.Context, cfg Config, item Item, partPat
 		if rerr != nil {
 			return 0, "", rerr
 		}
-		req2.Header.Set("User-Agent", "tg-archive/1.0 (telegraph image archiver)")
+		req2.Header.Set("User-Agent", "omniarchive/1.0 (telegraph image archiver)")
 		resp, err = httpClient.Do(req2)
 		if err != nil {
 			return 0, "", err
@@ -689,7 +689,7 @@ func (w *Worker) fetchToPart(ctx context.Context, cfg Config, item Item, partPat
 			if rerr != nil {
 				return 0, "", rerr
 			}
-			req3.Header.Set("User-Agent", "tg-archive/1.0 (telegraph image archiver)")
+			req3.Header.Set("User-Agent", "omniarchive/1.0 (telegraph image archiver)")
 			resp, err = httpClient.Do(req3)
 			if err != nil {
 				return 0, "", err

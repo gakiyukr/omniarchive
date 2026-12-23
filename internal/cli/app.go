@@ -9,13 +9,13 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"github.com/gakiyukr/tg-archive/internal/config"
-	"github.com/gakiyukr/tg-archive/internal/crypt"
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/logging"
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/config"
+	"github.com/gakiyukr/omniarchive/internal/crypt"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/logging"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // App 為命令執行期的共用依賴集合；各子命令透過 Bootstrap 取得。
@@ -44,7 +44,7 @@ func Bootstrap(f *globalFlags, opt bootstrapOptions) (*App, error) {
 
 	logger, logCloser, err := logging.New(logging.Options{
 		Level:    cfg.Logging.Level,
-		FilePath: filepath.Join(cfg.Paths.Logs, "tg-archive.log"),
+		FilePath: filepath.Join(cfg.Paths.Logs, "omniarchive.log"),
 	})
 	if err != nil {
 		return nil, err
@@ -229,7 +229,7 @@ func (a *App) requireTelegramConfig() error {
 		return fmt.Errorf(
 			"尚未配置 Telegram API 憑證；請於 https://my.telegram.org/apps 申請後，\n" +
 				"  於 Web 介面設定，或以配置檔 telegram.api_id / telegram.api_hash 或環境變數\n" +
-				"  TG_ARCHIVE_API_ID / TG_ARCHIVE_API_HASH 提供")
+				"  OMNIARCHIVE_API_ID / OMNIARCHIVE_API_HASH 提供")
 	}
 	return nil
 }

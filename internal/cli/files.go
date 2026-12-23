@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/service"
 )
 
 // localFileService 由啟動配置組裝本地檔案服務（允許的刪除根目錄）。

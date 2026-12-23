@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/adminauth"
-	"github.com/gakiyukr/tg-archive/internal/oidc"
+	"github.com/gakiyukr/omniarchive/internal/adminauth"
+	"github.com/gakiyukr/omniarchive/internal/oidc"
 )
 
 // sessionRecord 為會話的資料庫表示（token 只存 SHA-256 雜湊）。
@@ -306,7 +306,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 帳號與密碼皆來自 adminauth（settings 表的雜湊）；未初始化時一律失敗，
-	// 使用者需先完成 OOBE 或於伺服器執行 `tg-archive admin init`。
+	// 使用者需先完成 OOBE 或於伺服器執行 `omniarchive admin init`。
 	if !adminauth.Initialized(r.Context(), s.db) ||
 		username != adminauth.Username(r.Context(), s.db) ||
 		!adminauth.Verify(r.Context(), s.db, req.Password) {
@@ -455,7 +455,7 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 // handleSetup 完成首次初始化：設定管理員使用者名稱與密碼（可選一併設定 SSO），
 // 並直接建立會話，讓使用者完成 OOBE 後無需再登入一次。
 // 僅在未初始化時可用；完成後 OOBE 端點永久廢棄（404），重設需在伺服器上執行
-// `tg-archive admin reset-password`。
+// `omniarchive admin reset-password`。
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	if !setupLimiter.allow(ip) {

@@ -11,5 +11,5 @@ var Commit = "unknown"
 
 // String 回傳完整版本描述字串（用於 version 命令與日誌首行）。
 func String() string {
-	return "tg-archive " + Version + " (" + Commit + ", " + runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH + ")"
+	return "omniarchive " + Version + " (" + Commit + ", " + runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH + ")"
 }

@@ -28,7 +28,7 @@ type ManagedAria2Status struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// ManagedAria2Daemon 管理由 tg-archive 託管啟動的本機 Aria2 Next（或相容 aria2c）JSON-RPC 子進程；
+// ManagedAria2Daemon 管理由 omniarchive 託管啟動的本機 Aria2 Next（或相容 aria2c）JSON-RPC 子進程；
 // 僅監聽 127.0.0.1 並強制使用隨機 rpc-secret，隨主服務優雅關閉一併終止。
 type ManagedAria2Daemon struct {
 	mu      sync.Mutex

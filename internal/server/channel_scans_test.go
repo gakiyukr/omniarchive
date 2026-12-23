@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // fakeChannelRunner 以可控延遲回傳結果，用於測試背景掃描狀態機。

@@ -8,8 +8,8 @@ import (
 
 	"github.com/gotd/td/tg"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // scanTelegram 抽象 ScanService 所需的 MTProto 操作（*telegram.Manager 實作，

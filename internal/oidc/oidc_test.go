@@ -37,7 +37,7 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeIdP{t: t, key: key, kid: "test-key-1", clientID: "tg-archive", clientSecret: "secret-1"}
+	f := &fakeIdP{t: t, key: key, kid: "test-key-1", clientID: "omniarchive", clientSecret: "secret-1"}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
 	f.issuer = f.srv.URL
@@ -79,7 +79,7 @@ func (f *fakeIdP) handle(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_client"})
 			return
 		}
-		if r.Form.Get("code") == "" || strings.HasPrefix(r.Form.Get("code"), "tg-archive-connection-test") {
+		if r.Form.Get("code") == "" || strings.HasPrefix(r.Form.Get("code"), "omniarchive-connection-test") {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
 			return
 		}

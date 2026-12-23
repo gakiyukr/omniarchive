@@ -20,7 +20,7 @@ auth:
   oidc:
     enabled: true
     issuer: https://idp.example.com/
-    client_id: tg-archive
+    client_id: omniarchive
     client_secret: yaml-secret
     redirect_url: https://tg.example.com/api/auth/oidc/callback
     scopes: [openid, email]
@@ -41,7 +41,7 @@ auth:
 		t.Error("local_login_enabled 應為 true")
 	}
 	o := cfg.Auth.OIDC
-	if !o.Enabled || o.Issuer != "https://idp.example.com/" || o.ClientID != "tg-archive" ||
+	if !o.Enabled || o.Issuer != "https://idp.example.com/" || o.ClientID != "omniarchive" ||
 		o.ClientSecret != "yaml-secret" || o.UsernameClaim != "email" {
 		t.Errorf("OIDC 設定不符: %+v", o)
 	}
@@ -63,16 +63,16 @@ auth:
   oidc:
     enabled: true
     issuer: https://idp.example.com/
-    client_id: tg-archive
+    client_id: omniarchive
     client_secret: yaml-secret
     redirect_url: https://tg.example.com/api/auth/oidc/callback
 `
 	if err := os.WriteFile(yamlPath, []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TG_ARCHIVE_OIDC_CLIENT_SECRET", "env-secret")
-	t.Setenv("TG_ARCHIVE_RESCUE_PASSWORD", "env-rescue-1")
-	t.Setenv("TG_ARCHIVE_LOCAL_LOGIN_ENABLED", "true")
+	t.Setenv("OMNIARCHIVE_OIDC_CLIENT_SECRET", "env-secret")
+	t.Setenv("OMNIARCHIVE_RESCUE_PASSWORD", "env-rescue-1")
+	t.Setenv("OMNIARCHIVE_LOCAL_LOGIN_ENABLED", "true")
 	cfg, err := Load(yamlPath, Overrides{})
 	if err != nil {
 		t.Fatalf("Load 失敗: %v", err)

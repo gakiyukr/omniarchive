@@ -13,19 +13,19 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/agent"
-	"github.com/gakiyukr/tg-archive/internal/nodes"
-	"github.com/gakiyukr/tg-archive/internal/version"
+	"github.com/gakiyukr/omniarchive/internal/agent"
+	"github.com/gakiyukr/omniarchive/internal/nodes"
+	"github.com/gakiyukr/omniarchive/internal/version"
 )
 
-// newAgentCmd 建立分散式子節點（Worker Agent）子命令群組：`tg-archive agent enroll|run`。
+// newAgentCmd 建立分散式子節點（Worker Agent）子命令群組：`omniarchive agent enroll|run`。
 func newAgentCmd() *cobra.Command {
 	agentCmd := &cobra.Command{
 		Use:   "agent",
 		Short: "分散式子節點（Worker Agent）註冊與執行",
 		Long: "在其他 VPS 上將本程式作為分散式子節點運行：\n" +
-			"  1. tg-archive agent enroll --master https://... --token enroll_...\n" +
-			"  2. tg-archive agent run --config /opt/tg-agent/agent.yaml\n" +
+			"  1. omniarchive agent enroll --master https://... --token enroll_...\n" +
+			"  2. omniarchive agent run --config /opt/tg-agent/agent.yaml\n" +
 			"子節點無需開放任何公網埠，主動透過 HTTPS 向中控領取最小權限工單並在本機完成下載、解壓與上傳。",
 	}
 	agentCmd.AddCommand(
@@ -110,7 +110,7 @@ func newAgentEnrollCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&masterURL, "master", "", "中控伺服器 HTTPS 網址（例如 https://tg-archive.example.com）")
+	cmd.Flags().StringVar(&masterURL, "master", "", "中控伺服器 HTTPS 網址（例如 https://omniarchive.example.com）")
 	cmd.Flags().StringVar(&token, "token", "", "中控 Web 產生的一次性註冊權杖（enroll_...）")
 	cmd.Flags().StringVar(&name, "name", "", "可選：覆寫節點顯示名稱")
 	cmd.Flags().StringVar(&cfgPath, "config", "/opt/tg-agent/agent.yaml", "輸出子節點設定檔路徑")

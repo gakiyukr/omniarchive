@@ -11,9 +11,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // newDownloadCmd 建立下載任務並前台執行。
@@ -103,7 +103,7 @@ func newDownloadCmd(f *globalFlags) *cobra.Command {
 			}
 
 			if noRun {
-				fmt.Printf("未執行（--no-run）；執行 tg-archive tasks run %d 以開始下載。\n", task.ID)
+				fmt.Printf("未執行（--no-run）；執行 omniarchive tasks run %d 以開始下載。\n", task.ID)
 				return nil
 			}
 			return runTaskForeground(cmd.Context(), app, task.ID)
@@ -180,7 +180,7 @@ func runTaskForegroundWithManager(ctx context.Context, app *App, mgr *telegram.M
 		if err := svc.Pause(context.Background(), taskID); err != nil {
 			return err
 		}
-		fmt.Println("任務已暫停；執行 tg-archive tasks resume --run 續跑。")
+		fmt.Println("任務已暫停；執行 omniarchive tasks resume --run 續跑。")
 	}
 
 	printTaskSummary(t.ID, svc)
@@ -214,7 +214,7 @@ func printTaskSummary(taskID int64, svc *tasks.Service) {
 		fmt.Printf("  錯誤: %s\n", t.Error)
 	}
 	if t.Status == tasks.StatusFailed {
-		fmt.Println("  以 tg-archive tasks retry 重試（僅重跑失敗項，已完成項不重下載）。")
+		fmt.Println("  以 omniarchive tasks retry 重試（僅重跑失敗項，已完成項不重下載）。")
 	}
 }
 
@@ -411,7 +411,7 @@ func newTasksResumeCmd(f *globalFlags) *cobra.Command {
 			if run {
 				return runTaskForeground(cmd.Context(), app, taskID)
 			}
-			fmt.Printf("執行 tg-archive tasks run %d 以開始執行。\n", taskID)
+			fmt.Printf("執行 omniarchive tasks run %d 以開始執行。\n", taskID)
 			return nil
 		},
 	}
@@ -452,7 +452,7 @@ func newTasksRetryCmd(f *globalFlags) *cobra.Command {
 			if run {
 				return runTaskForeground(cmd.Context(), app, taskID)
 			}
-			fmt.Printf("執行 tg-archive tasks run %d 以執行。\n", taskID)
+			fmt.Printf("執行 omniarchive tasks run %d 以執行。\n", taskID)
 			return nil
 		},
 	}

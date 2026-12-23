@@ -7,9 +7,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gakiyukr/tg-archive/internal/service"
-	"github.com/gakiyukr/tg-archive/internal/tasks"
-	"github.com/gakiyukr/tg-archive/internal/telegram"
+	"github.com/gakiyukr/omniarchive/internal/service"
+	"github.com/gakiyukr/omniarchive/internal/tasks"
+	"github.com/gakiyukr/omniarchive/internal/telegram"
 )
 
 // newLinkCmd t.me 連結解析、轉發溯源反查、相冊組與評論區下載入口。
@@ -341,7 +341,7 @@ func newLinkGetCmd(f *globalFlags) *cobra.Command {
 			}
 
 			if noRun {
-				fmt.Println("未執行（--no-run）；執行 tg-archive tasks resume --run 以開始下載。")
+				fmt.Println("未執行（--no-run）；執行 omniarchive tasks resume --run 以開始下載。")
 				return nil
 			}
 			return runTaskForegroundWithManager(cmd.Context(), app, mgr, task.ID)

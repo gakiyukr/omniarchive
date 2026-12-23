@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/database"
+	"github.com/gakiyukr/omniarchive/internal/database"
 )
 
 func TestEngineValidateAndTimeout(t *testing.T) {

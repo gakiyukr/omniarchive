@@ -603,7 +603,7 @@ func (m *ToolInstallerManager) resolveLatestReleaseAsset(ctx context.Context, sp
 		return "", "", "", err
 	}
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
-	httpReq.Header.Set("User-Agent", "tg-archive-tool-installer")
+	httpReq.Header.Set("User-Agent", "omniarchive-tool-installer")
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return "", "", "", fmt.Errorf("external: 查詢 %s Release 失敗: %w", spec.label, err)
@@ -664,7 +664,7 @@ func (m *ToolInstallerManager) downloadAsset(ctx context.Context, rawURL, dstPat
 	if err != nil {
 		return err
 	}
-	httpReq.Header.Set("User-Agent", "tg-archive-tool-installer")
+	httpReq.Header.Set("User-Agent", "omniarchive-tool-installer")
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("external: 下載工具安裝包失敗: %w", err)

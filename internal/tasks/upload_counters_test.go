@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gakiyukr/tg-archive/internal/upload"
+	"github.com/gakiyukr/omniarchive/internal/upload"
 )
 
 // 上傳進度欄位必須出現在 Get 與 List 兩個視圖中（任務列表靠 List）。

@@ -286,7 +286,7 @@ export default function SystemPage() {
       <ConfirmDialog
         open={restartOpen}
         title="重啟進程"
-        description="確定要立即重啟 tg-archive 服務嗎？進行中的下載與上傳任務會保留斷點並在重啟後自動恢復。"
+        description="確定要立即重啟 omniarchive 服務嗎？進行中的下載與上傳任務會保留斷點並在重啟後自動恢復。"
         confirmLabel="確認重啟"
         busy={restarting}
         onConfirm={confirmRestart}
