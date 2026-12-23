@@ -185,6 +185,9 @@ export default function Setup({
                       onChange={(e) => setIssuer(e.target.value)}
                       placeholder="https://auth.example.com/application/o/omniarchive/"
                     />
+                    <p className="text-[11px] leading-relaxed text-dim">
+                      可填 Issuer URL，或完整 discovery 網址（結尾 /.well-known/openid-configuration）。
+                    </p>
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">

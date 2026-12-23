@@ -206,6 +206,7 @@ auth:
 
 `client_secret` 可設於 config.yaml、環境變數 `OMNIARCHIVE_OIDC_CLIENT_SECRET`，或在 Web 設定（AES-256-GCM 加密存 `settings`）。其他環境變數：`OMNIARCHIVE_OIDC_ENABLED/ISSUER/CLIENT_ID/REDIRECT_URL/SCOPES/USERNAME_CLAIM/ALLOWED_EMAILS`、`OMNIARCHIVE_LOCAL_LOGIN_ENABLED`、`OMNIARCHIVE_RESCUE_PASSWORD`。
 
+- **Issuer 寫法**：可填 issuer URL（如 `https://auth.nekomusume.uk/application/o/omniarchive/`），也可直接貼完整 discovery 網址（結尾 `/.well-known/openid-configuration`，例如 Authentik 應用程式頁顯示的設定網址）；程式會自動還原成 issuer base，並自動嘗試尾斜線的有無（不同 IdP 慣例不同）。
 - **IdP 端必須先註冊 Redirect URL**（`https://<你的網域>/api/auth/oidc/callback`）。保存設定時無法驗證這一項，第一次登入才會發現。
 - 登入流程：Authorization Code + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽、iss/aud/exp/nonce 全部比對。
 - **救援路徑**：若 IdP 設定錯誤導致無法登入，把 `auth.local_login_enabled` 設回 `true`（config 或 `OMNIARCHIVE_LOCAL_LOGIN_ENABLED=true`）重啟服務，即可用本地密碼登入；`admin reset-password` 仍可重設密碼。OIDC 未啟用時本地登入一律可用（不會被鎖死）。

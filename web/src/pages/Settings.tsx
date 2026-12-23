@@ -1854,7 +1854,7 @@ export default function SettingsPage() {
                     </label>
 
                     <div className="grid max-w-3xl gap-4 md:grid-cols-2">
-                      <SettingField label="Issuer" hint="IdP 的 issuer URL，必須與 discovery 文件完全一致。">
+                      <SettingField label="Issuer" hint="可填 Issuer URL，或完整 discovery 網址（結尾 /.well-known/openid-configuration）；尾斜線差異會自動嘗試。">
                         <Input
                           value={oidcForm.issuer}
                           onChange={(e) => setOidcForm({ ...oidcForm, issuer: e.target.value })}

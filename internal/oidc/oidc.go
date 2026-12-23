@@ -45,11 +45,37 @@ type Config struct {
 	AllowedEmails []string
 }
 
+// normalizeIssuer 接受兩種寫法：issuer URL 本身，或完整的 discovery 網址
+//（結尾為 /.well-known/openid-configuration，例如 Authentik 控制台顯示的設定網址）。
+// 後者去掉後綴還原成 issuer base，讓使用者可直接貼上 discovery 網址。
+func normalizeIssuer(raw string) string {
+	v := strings.TrimSpace(raw)
+	const suffix = "/.well-known/openid-configuration"
+	if base, ok := strings.CutSuffix(v, suffix); ok && base != "" {
+		return base
+	}
+	return v
+}
+
+// issuerCandidates 回傳 discovery 時可嘗試的 issuer 寫法：原樣優先，再試尾斜線變體。
+// 不同 IdP 對 issuer 尾斜線慣例不同（Authentik 帶 /、Google 不帶），而 go-oidc 要求
+// discovery 文件的 issuer 與傳入字串完全一致，因此兩種寫法都嘗試。
+func issuerCandidates(raw string) []string {
+	v := normalizeIssuer(raw)
+	if v == "" {
+		return nil
+	}
+	if strings.HasSuffix(v, "/") {
+		return []string{v, strings.TrimSuffix(v, "/")}
+	}
+	return []string{v, v + "/"}
+}
+
 // Normalize 補齊預設值並在啟用時驗證必填欄位。
 // 未啟用時不驗證，讓既有部署不受影響；client_secret 允許為空（public client）。
 // config 檔載入與 Web 保存共用同一套規則，避免兩邊行為漂移。
 func Normalize(c *Config) error {
-	c.Issuer = strings.TrimSpace(c.Issuer)
+	c.Issuer = normalizeIssuer(c.Issuer)
 	c.ClientID = strings.TrimSpace(c.ClientID)
 	c.ClientSecret = strings.TrimSpace(c.ClientSecret)
 	c.RedirectURL = strings.TrimSpace(c.RedirectURL)
@@ -109,6 +135,8 @@ type Provider struct {
 	provider *gooidc.Provider
 	verifier *gooidc.IDTokenVerifier
 	oauth2   *oauth2.Config
+	// issuer 為實際與 discovery 文件相符的 issuer（可能補上或去除尾斜線）。
+	issuer string
 	// jwksURI / tokenEndpoint 供連線測試回報與 client 認證探測使用。
 	jwksURI       string
 	tokenEndpoint string
@@ -193,9 +221,26 @@ func NewProvider(ctx context.Context, cfg Config, httpClient *http.Client) (*Pro
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	ctx = gooidc.ClientContext(ctx, httpClient)
-	provider, err := gooidc.NewProvider(ctx, cfg.Issuer)
-	if err != nil {
-		return nil, fmt.Errorf("oidc: 無法取得 IdP 設定（%s）: %w", cfg.Issuer, err)
+	// 依序嘗試 issuer 候選（含尾斜線變體）；discovery 文件的 issuer 必須與候選
+	// 完全一致，因此只會有一個候選成功。
+	var (
+		provider     *gooidc.Provider
+		matched      string
+		firstErr     error
+	)
+	for _, cand := range issuerCandidates(cfg.Issuer) {
+		p, err := gooidc.NewProvider(ctx, cand)
+		if err == nil {
+			provider = p
+			matched = cand
+			break
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if provider == nil {
+		return nil, fmt.Errorf("oidc: 無法取得 IdP 設定（%s）: %w", cfg.Issuer, firstErr)
 	}
 	var discovery struct {
 		AuthEndpoint  string `json:"authorization_endpoint"`
@@ -216,6 +261,7 @@ func NewProvider(ctx context.Context, cfg Config, httpClient *http.Client) (*Pro
 	return &Provider{
 		cfg:      cfg,
 		provider: provider,
+		issuer:   matched,
 		verifier: provider.Verifier(&gooidc.Config{ClientID: cfg.ClientID}),
 		oauth2: &oauth2.Config{
 			ClientID:     cfg.ClientID,
@@ -344,7 +390,7 @@ func TestConnection(ctx context.Context, cfg Config, httpClient *http.Client) (*
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	res := &TestResult{
-		Issuer:        cfg.Issuer,
+		Issuer:        p.issuer,
 		AuthEndpoint:  p.oauth2.Endpoint.AuthURL,
 		TokenEndpoint: p.tokenEndpoint,
 	}

@@ -45,15 +45,16 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 }
 
 func (f *fakeIdP) handle(w http.ResponseWriter, r *http.Request) {
+	base := strings.TrimSuffix(f.issuer, "/")
 	switch r.URL.Path {
 	case "/.well-known/openid-configuration":
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"issuer":                 f.issuer,
-			"authorization_endpoint": f.issuer + "/authorize",
-			"token_endpoint":         f.issuer + "/token",
-			"jwks_uri":               f.issuer + "/jwks",
-			"response_types_supported": []string{"code"},
-			"subject_types_supported":  []string{"public"},
+			"authorization_endpoint": base + "/authorize",
+			"token_endpoint":         base + "/token",
+			"jwks_uri":               base + "/jwks",
+			"response_types_supported":               []string{"code"},
+			"subject_types_supported":                []string{"public"},
 			"id_token_signing_alg_values_supported": []string{"RS256"},
 		})
 	case "/jwks":
@@ -365,4 +366,64 @@ func srvURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return fmt.Sprintf("%s://%s", scheme, r.Host)
+}
+
+// Normalize 接受完整 discovery 網址（.well-known/openid-configuration），
+// 去掉後綴還原成 issuer base。
+func TestNormalizeAcceptsDiscoveryURL(t *testing.T) {
+	c := Config{
+		Enabled:     true,
+		Issuer:      "https://auth.nekomusume.uk/application/o/omniarchive/.well-known/openid-configuration",
+		ClientID:    "omniarchive",
+		RedirectURL: "https://tg.example.com/api/auth/oidc/callback",
+	}
+	if err := Normalize(&c); err != nil {
+		t.Fatalf("Normalize 失敗: %v", err)
+	}
+	if want := "https://auth.nekomusume.uk/application/o/omniarchive"; c.Issuer != want {
+		t.Fatalf("discovery 網址應還原成 issuer base %q，得 %q", want, c.Issuer)
+	}
+	// 已是 issuer 的寫法不變
+	c2 := Config{Enabled: true, Issuer: "https://idp.example.com/", ClientID: "c", RedirectURL: "https://x/cb"}
+	if err := Normalize(&c2); err != nil {
+		t.Fatal(err)
+	}
+	if c2.Issuer != "https://idp.example.com/" {
+		t.Fatalf("issuer 不應被改寫，得 %q", c2.Issuer)
+	}
+}
+
+// 設定直接貼 discovery 網址也能連線（issuer 無尾斜線的 IdP）。
+func TestProviderAcceptsDiscoveryURL(t *testing.T) {
+	idp := newFakeIdP(t)
+	cfg := idp.config()
+	cfg.Issuer = idp.issuer + "/.well-known/openid-configuration"
+	res, err := TestConnection(context.Background(), cfg, idp.srv.Client())
+	if err != nil {
+		t.Fatalf("discovery 網址應可測試成功: %v", err)
+	}
+	if res.Issuer != idp.issuer {
+		t.Fatalf("應回報實際 issuer %q，得 %q", idp.issuer, res.Issuer)
+	}
+}
+
+// issuer 帶尾斜線的 IdP（如 Authentik）：discovery 網址與 issuer 寫法都能連線。
+func TestProviderAcceptsTrailingSlashIssuer(t *testing.T) {
+	idp := newFakeIdP(t)
+	idp.issuer = idp.srv.URL + "/"
+
+	cfg := idp.config()
+	cfg.Issuer = idp.issuer + ".well-known/openid-configuration"
+	if _, err := TestConnection(context.Background(), cfg, idp.srv.Client()); err != nil {
+		t.Fatalf("帶尾斜線 issuer 的 discovery 網址應成功: %v", err)
+	}
+
+	cfg2 := idp.config()
+	res, err := TestConnection(context.Background(), cfg2, idp.srv.Client())
+	if err != nil {
+		t.Fatalf("帶尾斜線 issuer 應成功: %v", err)
+	}
+	if res.Issuer != idp.issuer {
+		t.Fatalf("應回報實際 issuer %q，得 %q", idp.issuer, res.Issuer)
+	}
 }
