@@ -171,10 +171,12 @@ type Provider struct {
 }
 
 // State 為一次授權請求的伺服器端狀態（單次使用、帶過期）。
+// Next 保存登入成功後要導向的同源相對路徑，隨 state 單次取出後立即清除。
 type State struct {
 	Nonce    string
 	Verifier string
 	Expires  time.Time
+	Next     string
 }
 
 // StateStore 保存進行中的授權請求。單實例部署下記憶體即可；重啟會丟失
@@ -189,8 +191,8 @@ func NewStateStore() *StateStore {
 	return &StateStore{states: make(map[string]State)}
 }
 
-// Issue 產生新的 state、nonce 與 PKCE verifier。
-func (s *StateStore) Issue() (string, State, error) {
+// Issue 產生新的 state、nonce 與 PKCE verifier；next 由呼叫端驗證過的同源路徑傳入（可為空）。
+func (s *StateStore) Issue(next ...string) (string, State, error) {
 	state, err := randomURLToken(32)
 	if err != nil {
 		return "", State{}, err
@@ -204,6 +206,9 @@ func (s *StateStore) Issue() (string, State, error) {
 		return "", State{}, err
 	}
 	st := State{Nonce: nonce, Verifier: verifier, Expires: time.Now().Add(10 * time.Minute)}
+	if len(next) > 0 {
+		st.Next = next[0]
+	}
 	s.mu.Lock()
 	s.cleanupLocked(time.Now())
 	s.states[state] = st

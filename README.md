@@ -211,6 +211,7 @@ auth:
 - **Issuer 寫法**：可填 issuer URL（如 `https://auth.nekomusume.uk/application/o/omniarchive/`），也可直接貼完整 discovery 網址（結尾 `/.well-known/openid-configuration`，例如 Authentik 應用程式頁顯示的設定網址）；程式會自動還原成 issuer base，並自動嘗試尾斜線的有無（不同 IdP 慣例不同）。
 - **IdP 端必須先註冊 Redirect URL**（`https://<你的網域>/api/auth/oidc/callback`）。保存設定時無法驗證這一項，第一次登入才會發現。
 - 登入流程：Authorization Code + PKCE(S256) + nonce + state（伺服器端單次使用、10 分鐘過期）；ID Token 驗簽、iss/aud/exp/nonce 全部比對。
+- **IdP 卡片直連（Launch URL）**：將 IdP Application 的 Launch URL 設為 `https://<你的網域>/api/auth/oidc/start`。此端點採「方案 B」：不論是否已有本地 session，每次造訪都重新發起 OIDC 授權（不加 `prompt=none`）並 302 導向 authentik，讓在 authentik 切換帳號後點擊卡片能同步切換身分；直接開首頁 `/` 則仍沿用本地 session。支援可選 `?next=/path`（僅允許單一 `/` 開頭同源路徑，拒絕外部 URL、`//`、反斜線與登入路由自身），暫存於伺服器記憶體 `State.Next` 並隨 state 單次消費清除。callback 成功時會撤銷請求攜帶的舊本地 session、簽發全新 session ID（防 session fixation），失敗（含 `?error=access_denied`）只導回 `/?login_error=<固定碼>` 停在登入頁，不會轉址迴圈。Authentik 建議搭配 Authorization flow `default-provider-authorization-implicit-consent`（免停在授權確認頁）。
 - **郵箱與身分比對**：所有 email 比對與 `sessions.email` 寫入前一律去空白轉小寫。ID Token 缺 email、或開啟 `require_email_verified` 但缺 `email_verified` 鍵時，呼叫 UserInfo 端點補抓（核對 sub 一致，且 `email_verified` 嚴格要求 JSON 布林 `true`）。`owner_email` 不符回 `owner_mismatch`、未驗證回 `email_unverified`。
 - **`owner_sub` TOFU 鎖定**：首次 SSO 成功登入時在單一事務內鎖定 IdP 的 `sub`；之後必須同時符合 `owner_email` 與 `owner_sub`（不符回 `sub_mismatch`）。於 Web 修改 `owner_email`（正規化後實質變更）會自動清空鎖定並記錄 warn 事件；也可在設定頁按「清除鎖定」或執行 `omniarchive admin reset-sub`（只輸出舊值前 8 碼）。設定頁僅顯示「已鎖定（前 8 碼）」或「未鎖定」。
 - **登出**只撤銷本地會話，不導向 IdP 登出端點。

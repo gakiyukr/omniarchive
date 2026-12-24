@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -110,7 +111,55 @@ func oidcLoginErrorRedirect(w http.ResponseWriter, r *http.Request, code string)
 // 皆為無需認證的瀏覽器入口，需防止被用來灌爆 state store 或暴力嘗試 token。
 var oidcPublicLimiter = &ipWindowLimiter{counts: make(map[string][]int64)}
 
-// handleOIDCStart 發起授權：產生 state/nonce/PKCE 後重定向至 IdP。
+// oidcStartPath 與 oidcCallbackPath 為不得作為 next 導回目標的登入路由，
+// 避免把登入流程導回自身造成迴圈。
+const (
+	oidcStartPath    = "/api/auth/oidc/start"
+	oidcCallbackPath = "/api/auth/oidc/callback"
+)
+
+// sanitizeNext 將 next 限制為同源相對路徑：
+// 必須以單一 '/' 開頭，拒絕 '//'、反斜線（含編碼後解出的反斜線）、scheme/host、
+// 控制字元，以及 /api/auth/oidc/start 與 /api/auth/oidc/callback（含帶查詢字串或尾斜線的變體）。
+// 任何不合規一律回傳 '/'。
+func sanitizeNext(raw string) string {
+	if raw == "" || raw == "/" {
+		return "/"
+	}
+	// 拒絕任何控制字元、空白與反斜線（原始或 URL 解碼後皆檢查）
+	decoded, err := url.PathUnescape(raw)
+	if err != nil {
+		return "/"
+	}
+	for _, candidate := range []string{raw, decoded} {
+		if !strings.HasPrefix(candidate, "/") || strings.HasPrefix(candidate, "//") || strings.Contains(candidate, `\`) {
+			return "/"
+		}
+		for _, r := range candidate {
+			if r <= 0x20 || r == 0x7f || r == '\\' {
+				return "/"
+			}
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.IsAbs() || u.Host != "" || u.Scheme != "" || u.User != nil {
+		return "/"
+	}
+	trimmed := strings.TrimRight(u.Path, "/")
+	if trimmed == oidcStartPath || trimmed == oidcCallbackPath {
+		return "/"
+	}
+	// 只保留 path 與 query（不帶 fragment）
+	out := u.Path
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out
+}
+
+// handleOIDCStart 發起授權（方案 B）：不論瀏覽器是否已有本地 session，
+// 每次造訪都產生新的 state/nonce/PKCE 並 302 導向 authentik（不加 prompt=none），
+// 讓在 IdP 切換帳號後點擊卡片能同步切換身分。next 經 sanitizeNext 驗證後存入 State.Next。
 func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg := s.oidcConfig(ctx)
@@ -128,7 +177,8 @@ func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 		oidcLoginErrorRedirect(w, r, oidcErrFailed)
 		return
 	}
-	state, st, err := s.stateStore().Issue()
+	next := sanitizeNext(r.URL.Query().Get("next"))
+	state, st, err := s.stateStore().Issue(next)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "無法建立登入狀態")
 		return
@@ -138,7 +188,8 @@ func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 
 // handleOIDCCallback 處理 IdP 回呼：驗證 state → 交換授權碼 → 驗證 ID Token
 // → 必要時以 UserInfo 補抓 email/email_verified → owner_email / email_verified
-// → owner_sub TOFU 鎖定 → 建立會話（auth_method='oidc'）→ 回到首頁。
+// → owner_sub TOFU 鎖定 → 撤銷請求攜帶的舊本地 session → 建立全新會話（防 session fixation）
+// → 302 導向經再次 sanitizeNext 驗證的 next（預設 '/'）。
 // 任何失敗都以 302 帶固定錯誤碼回登入頁（瀏覽器流程沒有 JSON 消費者），
 // 不將 err.Error() 原文放進 URL；詳細原因只寫伺服器日誌。
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
@@ -250,6 +301,15 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ip := s.clientIP(r)
+	// 撤銷請求中既有的本地 session（切換帳號或防 session fixation），
+	// 只影響這一個 Cookie 對應的 session，不影響其他裝置的 session。
+	if c, cerr := r.Cookie(sessionCookie); cerr == nil && c.Value != "" {
+		if _, rerr := s.db.ExecContext(ctx,
+			`UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL`,
+			time.Now().UnixMilli(), hashToken(c.Value)); rerr != nil {
+			s.log.Warn("撤銷舊本地 session 失敗", "error", rerr)
+		}
+	}
 	token, csrf, err := s.createSession(ip, "oidc", claims.Subject, claims.Email)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "建立會話失敗")
@@ -265,7 +325,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO events (ts, level, task_id, type, payload) VALUES (?, 'info', NULL, 'auth_oidc_login', ?)`,
 		time.Now().UnixMilli(), string(payload))
 	s.log.Info("SSO 登入成功", "email", claims.Email, "username", claims.Username, "ip", ip)
-	http.Redirect(w, r, "/", http.StatusFound)
+	http.Redirect(w, r, sanitizeNext(st.Next), http.StatusFound)
 }
 
 // bindOwnerSub 在單一交易內完成 owner_sub 的 TOFU 檢查與寫入：

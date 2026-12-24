@@ -567,3 +567,38 @@ func TestNormalizeRequiresOwnerEmail(t *testing.T) {
 		t.Fatalf("owner_email 應正規化，得 %q", ok.OwnerEmail)
 	}
 }
+
+// State.Next 隨 state 單次取出，過期 state 連同 Next 一併清除。
+func TestStateNextSingleUseAndExpiryCleanup(t *testing.T) {
+	store := NewStateStore()
+	state, st, err := store.Issue("/tasks?tab=active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Next != "/tasks?tab=active" {
+		t.Fatalf("Issue 應保存 Next，得 %q", st.Next)
+	}
+	got, ok := store.Take(state)
+	if !ok || got.Next != "/tasks?tab=active" {
+		t.Fatalf("首次取出應含 Next，得 %+v ok=%v", got, ok)
+	}
+	if _, ok := store.Take(state); ok {
+		t.Fatal("state 不可重用")
+	}
+
+	// 過期 state 在 cleanupLocked 中被清除
+	store.mu.Lock()
+	store.states["expired"] = State{
+		Nonce: "n", Verifier: "v", Next: "/tasks",
+		Expires: time.Now().Add(-time.Minute),
+	}
+	store.cleanupLocked(time.Now())
+	_, stillThere := store.states["expired"]
+	store.mu.Unlock()
+	if stillThere {
+		t.Fatal("過期 state 應由 TTL 清理機制移除")
+	}
+	if _, ok := store.Take("expired"); ok {
+		t.Fatal("過期 state 不得通過 Take")
+	}
+}
